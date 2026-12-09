@@ -19,9 +19,35 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked
-      - run: cargo +1.85.0 test --locked --release
+      - run: cargo test --locked
+      - run: cargo test --locked --release
+
+  feature:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --features avx512
+
+  native:
+    if: github.event_name == 'push'
+    runs-on: [self-hosted, linux, x64, avx512f, isolated]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Require SIMD traceback during configured equality replay
+        shell: bash
+        run: |
+          set -eo pipefail
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked --features avx512-audit --test alignment configured_positive_global_paths -- --exact --nocapture 2>&1 | tee "$log"
+          grep -Fq '1 passed' "$log"
+          for role in checkpoint trace; do
+            grep -q "^rust-edlib: executed avx512f $role " "$log" || { echo "missing AVX-512F $role execution" >&2; exit 1; }
+          done
 
   benchmark:
     runs-on: ubuntu-24.04
@@ -42,7 +68,7 @@ jobs:
           EDLIB_SOURCE: ${{ github.workspace }}/target/edlib-upstream
           RUST_BASELINE: 09c70aef239d3e438c8e67d2ed4d2ed7cc174ab0
         run: |
-          rustc +stable --version
+          rustc --version
           c++ --version
           echo '### Release benchmark' >> "$GITHUB_STEP_SUMMARY"
           sh tools/edlib-bench/run.sh --against "$RUST_BASELINE" --sample-size 10 \

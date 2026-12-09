@@ -201,7 +201,7 @@ pub fn assert_snapshot(
             config.additional_equalities,
             span,
             expected.distance,
-            path,
+            path.iter().copied(),
         )
         .unwrap_or_else(|error| panic!("{error}: {} path={path:?}", context()));
         check_cigar(result.standard.as_deref().unwrap(), path, false)
@@ -225,13 +225,13 @@ pub fn replay(
     pairs: &[EqualityPair],
     span: Range<usize>,
     distance: usize,
-    path: &[u8],
+    path: impl Iterator<Item = u8>,
 ) -> Result<(), String> {
     if span.start > span.end || span.end > target.len() {
         return Err(format!("invalid span {span:?}"));
     }
     let (mut q, mut t, mut cost) = (0, span.start, 0);
-    for (index, &op) in path.iter().enumerate() {
+    for (index, op) in path.enumerate() {
         match op {
             0 | 3 => {
                 let (&qb, &tb) = query

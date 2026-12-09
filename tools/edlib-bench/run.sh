@@ -4,8 +4,7 @@ set -eu
 bench=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 EDLIB_SOURCE=${EDLIB_SOURCE:-$bench/../../target/edlib-upstream}
 case "$EDLIB_SOURCE" in /*) ;; *) EDLIB_SOURCE="$PWD/$EDLIB_SOURCE" ;; esac
-RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
-export EDLIB_SOURCE RUSTUP_TOOLCHAIN
+export EDLIB_SOURCE
 
 smoke=false
 against=

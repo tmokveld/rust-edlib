@@ -6,7 +6,7 @@ previous `rust-edlib` revision. Run these commands from the repository root.
 
 ## Setup and quick runs
 
-Use stable Rust and a C++ compiler. Clone upstream Edlib once:
+Use the repository's pinned Rust toolchain and a C++ compiler. Clone upstream Edlib once:
 
 ```sh
 git clone --depth 1 --branch python-1.3.9 \
@@ -50,6 +50,6 @@ Cargo directly:
 
 ```sh
 EDLIB_SOURCE="$PWD/target/edlib-upstream" \
-  cargo +stable bench --locked --manifest-path tools/edlib-bench/Cargo.toml \
+  cargo bench --locked --manifest-path tools/edlib-bench/Cargo.toml \
   --bench compare --features html_reports -- anchored-score
 ```

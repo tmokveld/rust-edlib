@@ -1,15 +1,20 @@
 # rust-edlib
 
-Exact, unit-cost Levenshtein alignment over byte slices in safe Rust.
+Exact, unit-cost Levenshtein alignment over byte slices. The default build uses only safe Rust.
 
 ## Installation
 
-Use Rust 1.85 or later. Add the crate from crates.io:
+Requires Rust 1.89.0 or later. Add it from crates.io:
 
 ```sh
 cargo add rust-edlib
 ```
 
+### Optional AVX-512 global alignment
+
+Build with `--features avx512`. On x86-64, multiword global score and
+traceback passes can use AVX-512F after runtime detection. No special
+`RUSTFLAGS` or API changes are needed.
 ## Examples
 
 Each distance function scores the whole query. `rust_edlib::distance(query, target)`
@@ -159,8 +164,8 @@ Open `target/doc/rust_edlib/index.html` to browse the generated API docs.
 
 ## CI and benchmarks
 
-[GitHub Actions](.github/workflows/ci.yml) tests debug and release builds on Rust
-1.85 with the C and C++ compilers disabled.
+[GitHub Actions](.github/workflows/ci.yml) tests portable debug and release
+builds with the C and C++ compilers disabled. It also tests the `avx512` feature.
 
 See the [benchmark guide](tools/edlib-bench/README.md) to compare performance.
 

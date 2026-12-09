@@ -1,4 +1,4 @@
-//! Native, safe Rust Levenshtein alignment using banded Myers bit vectors.
+//! Native Rust Levenshtein alignment using banded Myers bit vectors.
 //!
 //! Use [`distance`], [`prefix_distance`], [`suffix_distance`], or [`infix_distance`]
 //! for a score alone. Their bounded variants, [`distance_at_most`],
@@ -9,7 +9,8 @@
 //! [`AlignmentTask::Distance`]. Use [`prefix_locate`], [`suffix_locate`], or
 //! [`infix_locate`] to get just one score and span. Their bounded variants
 //! return `Ok(None)` when the best span exceeds the cutoff.
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "avx512"), forbid(unsafe_code))]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod aligner;

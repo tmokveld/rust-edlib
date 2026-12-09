@@ -5,6 +5,7 @@ use rust_edlib::aligner::{
     AlignConfig, Alignment, AlignmentMode, AlignmentTask, CigarFormat, EditOperation, EqualityPair,
     align,
 };
+use rust_edlib::{distance_at_most, distance_with_hint};
 
 fn exercise(query: &[u8], target: &[u8], pairs: &[EqualityPair]) {
     for mode in MODES {
@@ -63,7 +64,11 @@ fn score_only_distances_match_scalar_dp() {
         assert_eq!(prefix_distance(q, t), Ok(prefix));
         assert_eq!(suffix_distance(q, t), Ok(suffix));
         assert_eq!(infix_distance(q, t), Ok(infix));
-        let scorers = [prefix_distance_at_most, suffix_distance_at_most, infix_distance_at_most];
+        let scorers = [
+            prefix_distance_at_most,
+            suffix_distance_at_most,
+            infix_distance_at_most,
+        ];
         for (score, d) in scorers.into_iter().zip([prefix, suffix, infix]) {
             for k in limits(d).into_iter().flatten() {
                 assert_eq!(score(q, t, k), Ok((d <= k).then_some(d)));
@@ -107,33 +112,71 @@ fn anchored_locations_are_pinned_and_cutoffs_are_inclusive() {
         Location, prefix_locate, prefix_locate_at_most, suffix_locate, suffix_locate_at_most,
     };
     for (locate, bounded, target, span) in [
-        (prefix_locate as fn(&[u8], &[u8]) -> _, prefix_locate_at_most as fn(&[u8], &[u8], usize) -> _, b"AXC__", 0..3),
+        (
+            prefix_locate as fn(&[u8], &[u8]) -> _,
+            prefix_locate_at_most as fn(&[u8], &[u8], usize) -> _,
+            b"AXC__",
+            0..3,
+        ),
         (suffix_locate, suffix_locate_at_most, b"__AXC", 2..5),
     ] {
-        let hit = Location { score: 1, target: span };
+        let hit = Location {
+            score: 1,
+            target: span,
+        };
         assert_eq!(locate(b"ABC", target), Ok(hit.clone()));
         assert_eq!(bounded(b"ABC", target, usize::MAX), Ok(Some(hit.clone())));
         assert_eq!(bounded(b"ABC", target, 1), Ok(Some(hit)));
         assert_eq!(bounded(b"ABC", target, 0), Ok(None));
         assert_eq!(bounded(b"ABC", b"_ABC_", 0), Ok(None));
         assert_eq!(bounded(b"ABC", b"", 2), Ok(None));
-        assert_eq!(bounded(b"ABC", b"", 3), Ok(Some(Location { score: 3, target: 0..0 })));
+        assert_eq!(
+            bounded(b"ABC", b"", 3),
+            Ok(Some(Location {
+                score: 3,
+                target: 0..0
+            }))
+        );
     }
 
     let query = [0, 255];
     let left = [0, 255, 128];
     let right = [128, 0, 255];
-    let prefix = Location { score: 0, target: 0..2 };
-    let suffix = Location { score: 0, target: 1..3 };
-    assert_eq!(prefix_locate_at_most(&query, &left, 0), Ok(Some(prefix.clone())));
-    assert_eq!(suffix_locate_at_most(&query, &right, 0), Ok(Some(suffix.clone())));
+    let prefix = Location {
+        score: 0,
+        target: 0..2,
+    };
+    let suffix = Location {
+        score: 0,
+        target: 1..3,
+    };
+    assert_eq!(
+        prefix_locate_at_most(&query, &left, 0),
+        Ok(Some(prefix.clone()))
+    );
+    assert_eq!(
+        suffix_locate_at_most(&query, &right, 0),
+        Ok(Some(suffix.clone()))
+    );
     // The absolute length gap isn't a lower bound when the target is longer.
     assert_eq!(prefix_locate_at_most(&query, &left, 1), Ok(Some(prefix)));
     assert_eq!(suffix_locate_at_most(&query, &right, 1), Ok(Some(suffix)));
     assert_eq!(prefix_locate_at_most(&query, &right, 0), Ok(None));
     assert_eq!(suffix_locate_at_most(&query, &left, 0), Ok(None));
-    assert_eq!(prefix_locate_at_most(b"", &left, 0), Ok(Some(Location { score: 0, target: 0..0 })));
-    assert_eq!(suffix_locate_at_most(b"", &right, 0), Ok(Some(Location { score: 0, target: 3..3 })));
+    assert_eq!(
+        prefix_locate_at_most(b"", &left, 0),
+        Ok(Some(Location {
+            score: 0,
+            target: 0..0
+        }))
+    );
+    assert_eq!(
+        suffix_locate_at_most(b"", &right, 0),
+        Ok(Some(Location {
+            score: 0,
+            target: 3..3
+        }))
+    );
 }
 
 #[test]
@@ -144,31 +187,55 @@ fn anchored_locations_handle_ties_without_collecting_them() {
     assert_eq!(prefix.score, 1);
     assert_eq!(prefix.target.start, 0);
     assert!((2..=4).contains(&prefix.target.end)); // AB, ABX and ABXC all cost one.
-    assert_eq!(suffix_locate(b"ABC", b"AXBC"), Ok(Location { score: 1, target: 0..4 }));
+    assert_eq!(
+        suffix_locate(b"ABC", b"AXBC"),
+        Ok(Location {
+            score: 1,
+            target: 0..4
+        })
+    );
 }
 
 #[test]
 fn anchored_exact_query_gap_requires_a_literal_subsequence() {
     use rust_edlib::{
-        Location, align_runs, prefix_distance_at_most, prefix_locate_at_most, suffix_distance_at_most,
-        suffix_locate_at_most,
+        Location, align_runs, prefix_distance_at_most, prefix_locate_at_most,
+        suffix_distance_at_most, suffix_locate_at_most,
     };
     let query = b"AXBXC";
     let gap = 2;
     let pairs = [EqualityPair::new(b'C', b'D')];
     let cases = [
-        (AlignmentMode::Prefix, prefix_distance_at_most as fn(&[u8], &[u8], usize) -> _,
-         prefix_locate_at_most as fn(&[u8], &[u8], usize) -> _),
-        (AlignmentMode::Suffix, suffix_distance_at_most, suffix_locate_at_most),
+        (
+            AlignmentMode::Prefix,
+            prefix_distance_at_most as fn(&[u8], &[u8], usize) -> _,
+            prefix_locate_at_most as fn(&[u8], &[u8], usize) -> _,
+        ),
+        (
+            AlignmentMode::Suffix,
+            suffix_distance_at_most,
+            suffix_locate_at_most,
+        ),
     ];
     for (mode, distance, locate) in cases {
         let target = b"ABC";
         assert_eq!(distance(query, target, gap - 1), Ok(None));
         assert_eq!(locate(query, target, gap - 1), Ok(None));
-        assert_eq!(align_runs(query, target, mode, Some(gap - 1), &[]), Ok(None));
+        assert_eq!(
+            align_runs(query, target, mode, Some(gap - 1), &[]),
+            Ok(None)
+        );
         assert_eq!(distance(query, target, gap), Ok(Some(gap)));
-        assert_eq!(locate(query, target, gap), Ok(Some(Location { score: gap, target: 0..3 })));
-        let hit = align_runs(query, target, mode, Some(gap), &[]).unwrap().unwrap();
+        assert_eq!(
+            locate(query, target, gap),
+            Ok(Some(Location {
+                score: gap,
+                target: 0..3
+            }))
+        );
+        let hit = align_runs(query, target, mode, Some(gap), &[])
+            .unwrap()
+            .unwrap();
         assert_eq!((hit.score, hit.target.clone()), (gap, 0..3));
         assert_eq!(hit.cigar(CigarFormat::Extended).to_string(), "1=1I1=1I1=");
 
@@ -177,9 +244,20 @@ fn anchored_exact_query_gap_requires_a_literal_subsequence() {
         assert_eq!(locate(query, target, gap), Ok(None));
         assert_eq!(align_runs(query, target, mode, Some(gap), &[]), Ok(None));
         assert_eq!(distance(query, target, gap + 1), Ok(Some(gap + 1)));
-        assert_eq!(locate(query, target, gap + 1).unwrap().unwrap().score, gap + 1);
-        assert_eq!(align_runs(query, target, mode, Some(gap + 1), &[]).unwrap().unwrap().score, gap + 1);
-        let hit = align_runs(query, target, mode, Some(gap), &pairs).unwrap().unwrap();
+        assert_eq!(
+            locate(query, target, gap + 1).unwrap().unwrap().score,
+            gap + 1
+        );
+        assert_eq!(
+            align_runs(query, target, mode, Some(gap + 1), &[])
+                .unwrap()
+                .unwrap()
+                .score,
+            gap + 1
+        );
+        let hit = align_runs(query, target, mode, Some(gap), &pairs)
+            .unwrap()
+            .unwrap();
         assert_eq!((hit.score, hit.target), (gap, 0..3));
     }
 }
@@ -195,19 +273,28 @@ fn unbounded_infix_recovers_an_early_optimum_after_a_narrow_band_miss() {
     // The first run costs 97 deletions, the last costs 112. A wider pass
     // must reconsider the first run, not resume at the end of the target.
     assert_eq!(infix_distance(&query, &target), Ok(97));
-    assert_eq!(infix_distance_at_most(&query, &target, usize::MAX), Ok(Some(97)));
+    assert_eq!(
+        infix_distance_at_most(&query, &target, usize::MAX),
+        Ok(Some(97))
+    );
     assert_eq!(infix_distance_at_most(&query, &target, 96), Ok(None));
 
     let disjoint = [b'x'; 300];
     assert_eq!(infix_distance(&query, &disjoint), Ok(query.len()));
-    assert_eq!(infix_distance_at_most(&query, &disjoint, query.len() - 1), Ok(None));
+    assert_eq!(
+        infix_distance_at_most(&query, &disjoint, query.len() - 1),
+        Ok(None)
+    );
 }
 
 #[cfg(target_pointer_width = "32")]
 #[test]
 fn infix_large_query_sizes_profile_by_used_rows() {
     let query = vec![b'x'; 64 << 20];
-    assert_eq!(rust_edlib::infix_distance(&query, b"x"), Ok(query.len() - 1));
+    assert_eq!(
+        rust_edlib::infix_distance(&query, b"x"),
+        Ok(query.len() - 1)
+    );
 }
 
 #[test]
@@ -236,9 +323,18 @@ fn score_only_anchored_block_pruning_tracks_the_last_real_row() {
         }
         target[len - 1] = b'B';
         let differences = target.iter().filter(|&&b| b == b'B').count();
-        assert_eq!(rust_edlib::prefix_distance(&query, &target), Ok(differences));
-        assert_eq!(rust_edlib::suffix_distance(&query, &target), Ok(differences));
-        for score in [rust_edlib::prefix_distance_at_most, rust_edlib::suffix_distance_at_most] {
+        assert_eq!(
+            rust_edlib::prefix_distance(&query, &target),
+            Ok(differences)
+        );
+        assert_eq!(
+            rust_edlib::suffix_distance(&query, &target),
+            Ok(differences)
+        );
+        for score in [
+            rust_edlib::prefix_distance_at_most,
+            rust_edlib::suffix_distance_at_most,
+        ] {
             assert_eq!(score(&query, &target, differences - 1), Ok(None));
             assert_eq!(score(&query, &target, differences), Ok(Some(differences)));
         }
@@ -525,7 +621,9 @@ fn cigar_literals_preserve_orientation_and_merge_standard_diagonals() {
             result.cigar(CigarFormat::Standard).unwrap().to_string(),
             standard
         );
-        let runs = rust_edlib::align_runs(query, target, AlignmentMode::Global, None, &[]).unwrap().unwrap();
+        let runs = rust_edlib::align_runs(query, target, AlignmentMode::Global, None, &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(runs.cigar(CigarFormat::Extended).to_string(), extended);
         assert_eq!(runs.cigar(CigarFormat::Standard).to_string(), standard);
     }
@@ -583,32 +681,174 @@ fn adaptive_distance_and_strong_band_transitions_have_closed_form_answers() {
     exercise(&query, &target, &[]);
 }
 
-#[test]
-fn global_tied_deletions_keep_the_selected_forward_paths() {
-    use EditOperation::{Delete, Match};
+// The longer input embeds the shorter one, so the length difference is both
+// a lower bound and attainable. Replay each public path independently: the
+// coalesced and unit APIs need not choose the same embedding on a tie.
+fn check_global_embedding(query: &[u8], target: &[u8], limit: Option<usize>) {
+    let gap = query.len().abs_diff(target.len());
+    check_global_paths(query, target, &[], gap, limit);
+}
 
-    for (query_len, target_len, matches_before_deletions) in [
-        (1_617, 1_618, 1_617), // Whole traceback prefers a deletion over a diagonal.
-        (1_617, 2_049, 592),   // The root split puts deletions in the left half.
-        (4_094, 4_097, 1_021), // An ambiguous descendant still needs its local split.
-    ] {
-        let query = vec![b'A'; query_len];
-        let target = vec![b'A'; target_len];
-        let distance = target_len - query.len();
-        let result = align(
-            &query,
-            &target,
-            &AlignConfig {
-                task: AlignmentTask::Path,
-                max_distance: Some(distance),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut expected = vec![Match; target_len];
-        expected[matches_before_deletions..matches_before_deletions + distance].fill(Delete);
-        assert_eq!(result.edit_distance(), Some(distance));
-        assert_eq!(result.path(), Some(expected.as_slice()), "target_len={target_len}");
+fn check_global_paths(
+    query: &[u8],
+    target: &[u8],
+    pairs: &[EqualityPair],
+    score: usize,
+    limit: Option<usize>,
+) {
+    let expected = limit.is_none_or(|k| score <= k).then_some(score);
+    let config = AlignConfig {
+        task: AlignmentTask::Path,
+        max_distance: limit,
+        additional_equalities: pairs,
+        ..Default::default()
+    };
+    let unit = align(query, target, &config).unwrap();
+    let runs = rust_edlib::align_runs(query, target, AlignmentMode::Global, limit, pairs).unwrap();
+    assert_eq!(unit.edit_distance(), expected);
+    assert_eq!(runs.as_ref().map(|hit| hit.score), expected);
+    let Some(hit) = runs else {
+        assert!(
+            unit.path().is_none()
+                && unit.start_locations().is_none()
+                && unit.end_locations().is_empty()
+        );
+        return;
+    };
+    let span = 0..target.len();
+    assert!(unit.locations().unwrap().eq([span.clone()]));
+    assert_eq!(hit.target, span);
+    if score == 0 && !query.is_empty() {
+        assert_eq!(hit.runs.len(), 1);
+    }
+    replay(
+        query,
+        target,
+        pairs,
+        span.clone(),
+        score,
+        unit.path().unwrap().iter().map(|&op| op as u8),
+    )
+    .unwrap();
+    assert!(hit.runs.windows(2).all(|w| w[0].op != w[1].op));
+    replay(
+        query,
+        target,
+        pairs,
+        span,
+        score,
+        hit.runs.iter().flat_map(|run| {
+            assert!(run.len > 0);
+            std::iter::repeat_n(run.op as u8, run.len)
+        }),
+    )
+    .unwrap();
+}
+
+fn check_global_band_edges(mut query: Vec<u8>, mut target: Vec<u8>) {
+    let score = quadratic(&query, &target, AlignmentMode::Global, &[]).distance;
+    let check = |query: &[u8], target: &[u8]| {
+        assert_eq!(distance_at_most(query, target, score - 1), Ok(None));
+        assert_eq!(distance_at_most(query, target, score), Ok(Some(score)));
+        assert_eq!(distance_with_hint(query, target, 0), Ok(score));
+        for (query, target) in [(query, target), (target, query)] {
+            for limit in [Some(score - 1), Some(score), None] {
+                check_global_paths(query, target, &[], score, limit);
+            }
+        }
+    };
+    check(&query, &target);
+    // Reversing both inputs preserves the optimum but reverses which edits
+    // must be accounted for early in the search.
+    query.reverse();
+    target.reverse();
+    check(&query, &target);
+}
+
+#[test]
+fn global_band_edges_follow_alternating_indel_excursions() {
+    let (a, b, c, d) = ([b'A'; 63], [b'B'; 97], [b'C'; 97], [b'D'; 131]);
+    // Opposing gaps cross both sides of the main diagonal. The shared blocks
+    // make it cheaper to realign than to substitute across the excursions.
+    let query = [&[b'Q'; 33][..], &a, &b, &[b'Q'; 67], &c, &d, b"Q"].concat();
+    let target = [&a[..], &[b'T'; 65], &b, &c, &[b'T'; 37], &d, b"T"].concat();
+    check_global_band_edges(query, target);
+}
+
+#[test]
+fn global_band_edges_keep_row_zero_across_a_hostile_flank() {
+    let (a, b, c) = ([b'A'; 127], [b'B'; 641], [b'C'; 899]);
+    // The longer input's midpoint lies in its unmatched flank, before any
+    // query byte can match. The distinct shared blocks separate this flank
+    // from the opposing gap. The last mismatch keeps trimming from hiding
+    // the long cheap suffix, or the cheap prefix when reversed.
+    let query = [&a[..], &b, &[b'Q'; 67], &c, b"Q"].concat();
+    let target = [&[b'T'; 2_049][..], &a, &b, &c, b"T"].concat();
+    check_global_band_edges(query, target);
+}
+
+#[test]
+fn fixed_prefix_inclusive_paths() {
+    let query = vec![b'A'; 8192];
+    let mut target = query.clone();
+    target[..512].fill(b'B');
+    for k in [None, Some(511), Some(512), Some(513)] {
+        check_global_paths(&query, &target, &[], 512, k);
+    }
+}
+
+#[test]
+fn configured_zero_global_paths() {
+    check_global_paths(
+        &[b'A'; 8192],
+        &[b'B'; 8192],
+        &[EqualityPair::new(b'A', b'B')],
+        0,
+        None,
+    );
+}
+
+#[test]
+fn configured_positive_global_paths() {
+    let query = vec![0; 8192];
+    let mut target = vec![255; query.len()];
+    for byte in target.iter_mut().step_by(16) {
+        *byte = 128;
+    }
+    let pairs = [EqualityPair::new(0, 255)];
+    for (q, t) in [(&query, &target), (&target, &query)] {
+        for k in [None, Some(511), Some(512)] {
+            check_global_paths(q, t, &pairs, 512, k);
+        }
+    }
+}
+
+#[test]
+fn global_tied_indels_replay_at_inclusive_bounds() {
+    for (m, n) in [(1_617, 1_618), (1_617, 2_049), (4_094, 4_097)] {
+        let long = vec![b'A'; n];
+        let short = &long[..m];
+        let gap = n - m;
+        for (q, t) in [(short, long.as_slice()), (long.as_slice(), short)] {
+            for limit in [Some(gap - 1), Some(gap), Some(gap + 1), None] {
+                check_global_embedding(q, t, limit);
+            }
+        }
+    }
+}
+
+#[test]
+fn global_trace_recovers_forced_gaps_across_split_columns() {
+    // Only the B bytes can be skipped at optimum. The first gap straddles
+    // column 1024. The larger case crosses both 2048 and 4096, even when
+    // a thin band would have allowed the smaller trace to fit in one leaf.
+    for (n, begin, gap) in [(2_049, 808, 432), (8_193, 1_920, 2_304)] {
+        let short = vec![b'A'; n - gap];
+        let mut long = vec![b'A'; n];
+        long[begin..begin + gap].fill(b'B');
+        for (q, t) in [(&short, &long), (&long, &short)] {
+            check_global_embedding(q, t, Some(gap));
+        }
     }
 }
 
@@ -618,18 +858,7 @@ fn exhausted_global_history_still_returns_the_inclusive_hit() {
     // checkpoints cannot coexist in 1 MiB, but this score is attainable.
     let query = vec![b'A'; 1 << 20];
     let target = [b'A'; 64];
-    let distance = query.len() - target.len();
-    let config = AlignConfig {
-        task: AlignmentTask::Path,
-        max_distance: Some(distance),
-        ..Default::default()
-    };
-    let hit = align(&query, &target, &config).unwrap();
-    assert_eq!(hit.edit_distance(), Some(distance));
-    let path = hit.path().unwrap();
-    assert_eq!(&path[..target.len()], &[EditOperation::Match; 64]);
-    assert_eq!(path.len(), query.len());
-    assert!(path[target.len()..].iter().all(|&op| op == EditOperation::Insert));
+    check_global_embedding(&query, &target, Some(query.len() - target.len()));
 }
 
 #[test]

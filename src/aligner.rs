@@ -96,7 +96,9 @@ fn check_lengths(m: usize, n: usize) -> Result<(), AlignError> {
 }
 
 pub(crate) fn search_distance<T>(
-    upper: usize, limit: Option<usize>, mut search: impl FnMut(usize) -> Option<T>,
+    upper: usize,
+    limit: Option<usize>,
+    mut search: impl FnMut(usize) -> Option<T>,
 ) -> Option<T> {
     if let Some(k) = limit {
         return search(k);
@@ -192,7 +194,9 @@ pub fn prefix_distance(query: &[u8], target: &[u8]) -> Result<usize, AlignError>
 /// # Ok::<(), rust_edlib::AlignError>(())
 /// ```
 pub fn prefix_distance_at_most(
-    query: &[u8], target: &[u8], k: usize,
+    query: &[u8],
+    target: &[u8],
+    k: usize,
 ) -> Result<Option<usize>, AlignError> {
     anchored_distance::<false>(query, target, k)
 }
@@ -226,7 +230,9 @@ pub fn suffix_distance(query: &[u8], target: &[u8]) -> Result<usize, AlignError>
 /// # Ok::<(), rust_edlib::AlignError>(())
 /// ```
 pub fn suffix_distance_at_most(
-    query: &[u8], target: &[u8], k: usize,
+    query: &[u8],
+    target: &[u8],
+    k: usize,
 ) -> Result<Option<usize>, AlignError> {
     anchored_distance::<true>(query, target, k)
 }
@@ -245,7 +251,12 @@ fn anchored_distance<const REVERSE: bool>(
         return global::distance_at_most(query, target, k);
     }
     let shared = if REVERSE {
-        query.iter().rev().zip(target.iter().rev()).take_while(|(a, b)| a == b).count()
+        query
+            .iter()
+            .rev()
+            .zip(target.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count()
     } else {
         query.iter().zip(target).take_while(|(a, b)| a == b).count()
     };
@@ -334,7 +345,12 @@ pub fn infix_distance_at_most(
     let mut blocks = Vec::new();
     loop {
         let score = kernel::semiglobal(
-            &profile, target.iter().copied(), bound, true, None, &mut blocks,
+            &profile,
+            target.iter().copied(),
+            bound,
+            true,
+            None,
+            &mut blocks,
         );
         if score.is_some() || bound == limit {
             return Ok(score.or(empty));
@@ -359,7 +375,8 @@ pub struct Location {
 /// # Errors
 /// Returns [`AlignError::InputTooLong`] if required dimensions or buffers cannot be accommodated.
 pub fn infix_locate(query: &[u8], target: &[u8]) -> Result<Location, AlignError> {
-    Ok(infix_locate_at_most(query, target, query.len())?.expect("the empty substring is within the bound"))
+    Ok(infix_locate_at_most(query, target, query.len())?
+        .expect("the empty substring is within the bound"))
 }
 
 /// Returns one optimal [`Location`] at or below the inclusive cutoff `k`.
@@ -374,7 +391,11 @@ pub fn infix_locate(query: &[u8], target: &[u8]) -> Result<Location, AlignError>
 /// assert_eq!(rust_edlib::infix_locate_at_most(b"abc", b"__axc__", 0)?, None);
 /// # Ok::<(), rust_edlib::AlignError>(())
 /// ```
-pub fn infix_locate_at_most(query: &[u8], target: &[u8], k: usize) -> Result<Option<Location>, AlignError> {
+pub fn infix_locate_at_most(
+    query: &[u8],
+    target: &[u8],
+    k: usize,
+) -> Result<Option<Location>, AlignError> {
     locate_at_most(query, target, AlignmentMode::Infix, k)
 }
 
@@ -395,7 +416,9 @@ pub fn prefix_locate(query: &[u8], target: &[u8]) -> Result<Location, AlignError
 /// # Errors
 /// Returns [`AlignError::InputTooLong`] if required dimensions or buffers cannot be accommodated.
 pub fn prefix_locate_at_most(
-    query: &[u8], target: &[u8], k: usize,
+    query: &[u8],
+    target: &[u8],
+    k: usize,
 ) -> Result<Option<Location>, AlignError> {
     locate_at_most(query, target, AlignmentMode::Prefix, k)
 }
@@ -418,13 +441,18 @@ pub fn suffix_locate(query: &[u8], target: &[u8]) -> Result<Location, AlignError
 /// # Errors
 /// Returns [`AlignError::InputTooLong`] if required dimensions or buffers cannot be accommodated.
 pub fn suffix_locate_at_most(
-    query: &[u8], target: &[u8], k: usize,
+    query: &[u8],
+    target: &[u8],
+    k: usize,
 ) -> Result<Option<Location>, AlignError> {
     locate_at_most(query, target, AlignmentMode::Suffix, k)
 }
 
 fn locate_at_most(
-    query: &[u8], target: &[u8], mode: AlignmentMode, k: usize,
+    query: &[u8],
+    target: &[u8],
+    mode: AlignmentMode,
+    k: usize,
 ) -> Result<Option<Location>, AlignError> {
     let limit = (k < query.len()).then_some(k); // The empty span always costs query.len().
     semiglobal_location(query, target, mode, limit, &[], None)
@@ -488,11 +516,13 @@ pub fn align(
         if empty_infix {
             result.ends = (0..=n).map(|i| i as isize - 1).collect();
         } else {
-            result.ends.push(if suffix || config.mode == AlignmentMode::Global {
-                n as isize - 1
-            } else {
-                -1
-            });
+            result
+                .ends
+                .push(if suffix || config.mode == AlignmentMode::Global {
+                    n as isize - 1
+                } else {
+                    -1
+                });
         }
         if config.task != AlignmentTask::Distance {
             result.starts = Some(if empty_infix {
@@ -576,10 +606,18 @@ pub fn align(
     }
     let profile = Profile::new(Sequence::new(query), config.additional_equalities)?;
     let mut blocks = Vec::new();
-    let search = |k| {
-        if config.mode == AlignmentMode::Global {
-            kernel::distance_global(&profile, Sequence::new(target), k, &mut blocks)
-        } else {
+    let sequence = Sequence::new(target);
+    result.distance = if config.mode == AlignmentMode::Global {
+        kernel::search_global(
+            &profile,
+            sequence,
+            limit,
+            kernel::initial_slack(m.abs_diff(n), m.min(n)),
+            true,
+            |k| kernel::distance_global(&profile, sequence, k, &mut blocks),
+        )
+    } else {
+        search_distance(upper, limit, |k| {
             kernel::semiglobal(
                 &profile,
                 target.iter().copied(),
@@ -588,9 +626,8 @@ pub fn align(
                 Some(&mut result.ends),
                 &mut blocks,
             )
-        }
+        })
     };
-    result.distance = search_distance(upper, limit, search);
     let Some(distance) = result.distance else {
         return Ok(result);
     };
@@ -673,14 +710,24 @@ pub fn align_runs(
         if m == 0 || n == 0 {
             let score = m.max(n);
             let runs = crate::path::reconstruct(query, target, additional_equalities, score, None)?;
-            return Ok(Some(RunAlignment { score, target: 0..n, runs }));
+            return Ok(Some(RunAlignment {
+                score,
+                target: 0..n,
+                runs,
+            }));
         }
         let limit = max_distance.map(|k| k.min(m.max(n)));
         let hit = crate::path::find_global(query, target, additional_equalities, limit, 0)?;
-        return Ok(hit.map(|(score, runs)| RunAlignment { score, target: 0..n, runs }));
+        return Ok(hit.map(|(score, runs)| RunAlignment {
+            score,
+            target: 0..n,
+            runs,
+        }));
     }
 
-    if additional_equalities.is_empty() && matches!(mode, AlignmentMode::Prefix | AlignmentMode::Suffix) {
+    if additional_equalities.is_empty()
+        && matches!(mode, AlignmentMode::Prefix | AlignmentMode::Suffix)
+    {
         let gap = query.len().saturating_sub(target.len());
         if gap != 0 && max_distance == Some(gap) {
             // The full target is the only span that can fit the cutoff.
@@ -689,25 +736,54 @@ pub fn align_runs(
     }
 
     let mut forward = None;
-    let Some(Location { score, target: span }) =
-        semiglobal_location(query, target, mode, max_distance, additional_equalities, Some(&mut forward))?
-    else { return Ok(None) };
+    let Some(Location {
+        score,
+        target: span,
+    }) = semiglobal_location(
+        query,
+        target,
+        mode,
+        max_distance,
+        additional_equalities,
+        Some(&mut forward),
+    )?
+    else {
+        return Ok(None);
+    };
     let runs = if score == 0 && !query.is_empty() {
         let mut runs = Vec::new();
-        runs.try_reserve_exact(1).map_err(|_| AlignError::InputTooLong)?;
-        runs.push(Run { op: EditOperation::Match, len: query.len() });
+        runs.try_reserve_exact(1)
+            .map_err(|_| AlignError::InputTooLong)?;
+        runs.push(Run {
+            op: EditOperation::Match,
+            len: query.len(),
+        });
         runs
     } else {
-        crate::path::reconstruct(query, &target[span.clone()], additional_equalities, score, forward)?
+        crate::path::reconstruct(
+            query,
+            &target[span.clone()],
+            additional_equalities,
+            score,
+            forward,
+        )?
     };
-    Ok(Some(RunAlignment { score, target: span, runs }))
+    Ok(Some(RunAlignment {
+        score,
+        target: span,
+        runs,
+    }))
 }
 
 // Select a single span. Only traceback retains the forward query profile; a
 // range-only caller releases it before allocating a reverse profile for the start.
 fn semiglobal_location(
-    query: &[u8], target: &[u8], mode: AlignmentMode, max_distance: Option<usize>,
-    additional_equalities: &[EqualityPair], save_forward: Option<&mut Option<Profile>>,
+    query: &[u8],
+    target: &[u8],
+    mode: AlignmentMode,
+    max_distance: Option<usize>,
+    additional_equalities: &[EqualityPair],
+    save_forward: Option<&mut Option<Profile>>,
 ) -> Result<Option<Location>, AlignError> {
     debug_assert_ne!(mode, AlignmentMode::Global);
     let (m, n) = (query.len(), target.len());
@@ -720,12 +796,18 @@ fn semiglobal_location(
     let infix = mode == AlignmentMode::Infix;
     if m == 0 || n == 0 {
         let end = if suffix { n } else { 0 };
-        return Ok(Some(Location { score: m, target: end..end }));
+        return Ok(Some(Location {
+            score: m,
+            target: end..end,
+        }));
     }
     if additional_equalities.is_empty() {
         if limit == Some(0) {
             if infix {
-                return Ok(infix::find_exact(query, target)?.map(|i| Location { score: 0, target: i..i + m }));
+                return Ok(infix::find_exact(query, target)?.map(|i| Location {
+                    score: 0,
+                    target: i..i + m,
+                }));
             }
             let span = if suffix {
                 target.ends_with(query).then(|| n - m..n)
@@ -736,14 +818,26 @@ fn semiglobal_location(
         }
         if !infix && lower != 0 && limit == Some(lower) {
             // Only the full target can fit, and only by embedding in the query.
-            return Ok(global::distance_at_most(query, target, lower)?
-                .map(|score| Location { score, target: 0..n }));
+            return Ok(
+                global::distance_at_most(query, target, lower)?.map(|score| Location {
+                    score,
+                    target: 0..n,
+                }),
+            );
         }
     }
     // A longer anchored span cannot meet the bound even on length alone.
-    let extent = if infix { n } else { n.min(m.saturating_add(limit.unwrap_or(m))) };
+    let extent = if infix {
+        n
+    } else {
+        n.min(m.saturating_add(limit.unwrap_or(m)))
+    };
     check_lengths(m, extent)?;
-    let sequence = if suffix { Sequence::reversed(query) } else { Sequence::new(query) };
+    let sequence = if suffix {
+        Sequence::reversed(query)
+    } else {
+        Sequence::new(query)
+    };
     let profile = Profile::new(sequence, additional_equalities)?;
     let mut blocks = Vec::new();
     let hit = search_distance(m, limit, |k| {
@@ -755,10 +849,18 @@ fn semiglobal_location(
             kernel::anchored_last(&profile, window, k, &mut blocks)
         } else {
             let end = if infix { n } else { n.min(m + k) };
-            kernel::semiglobal_first(&profile, target[..end].iter().copied(), k, infix, &mut blocks)
+            kernel::semiglobal_first(
+                &profile,
+                target[..end].iter().copied(),
+                k,
+                infix,
+                &mut blocks,
+            )
         }
     });
-    let Some((score, consumed)) = hit else { return Ok(None) };
+    let Some((score, consumed)) = hit else {
+        return Ok(None);
+    };
     if let Some(slot) = save_forward.filter(|_| !suffix && score != 0 && consumed != 0) {
         *slot = Some(profile);
     } else {
@@ -781,7 +883,10 @@ fn semiglobal_location(
         };
         start..consumed
     };
-    Ok(Some(Location { score, target: span }))
+    Ok(Some(Location {
+        score,
+        target: span,
+    }))
 }
 
 /// A positive number of consecutive operations of the same kind.
@@ -852,7 +957,10 @@ impl Alignment {
     }
     /// Borrowed, allocation-free CIGAR formatter, absent if no path was computed.
     pub fn cigar(&self, format: CigarFormat) -> Option<Cigar<'_>> {
-        self.path().map(|path| Cigar { path: CigarPath::Units(path), format })
+        self.path().map(|path| Cigar {
+            path: CigarPath::Units(path),
+            format,
+        })
     }
 }
 
@@ -894,14 +1002,19 @@ impl<'a> Cigar<'a> {
     /// Borrows a run path for display. Formatting takes time proportional to the
     /// number of runs, not their total length. An empty path formats as `""`.
     pub fn from_runs(runs: &'a [Run], format: CigarFormat) -> Self {
-        Self { path: CigarPath::Runs(runs), format }
+        Self {
+            path: CigarPath::Runs(runs),
+            format,
+        }
     }
 }
 
 impl fmt::Display for Cigar<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fn write_runs(
-            f: &mut fmt::Formatter<'_>, format: CigarFormat, runs: impl Iterator<Item = Run>,
+            f: &mut fmt::Formatter<'_>,
+            format: CigarFormat,
+            runs: impl Iterator<Item = Run>,
         ) -> fmt::Result {
             let mut codes = runs.map(|Run { op, len }| {
                 let code = match (op, format) {
@@ -913,7 +1026,9 @@ impl fmt::Display for Cigar<'_> {
                 };
                 (code, len)
             });
-            let Some((mut previous, len)) = codes.next() else { return Ok(()) };
+            let Some((mut previous, len)) = codes.next() else {
+                return Ok(());
+            };
             // A caller-provided run slice can merge lengths beyond a single usize.
             let mut count = len as u128;
             for (code, len) in codes {
@@ -928,7 +1043,9 @@ impl fmt::Display for Cigar<'_> {
             write!(f, "{count}{previous}")
         }
         match self.path {
-            CigarPath::Units(path) => write_runs(f, self.format, path.iter().map(|&op| Run { op, len: 1 })),
+            CigarPath::Units(path) => {
+                write_runs(f, self.format, path.iter().map(|&op| Run { op, len: 1 }))
+            }
             CigarPath::Runs(runs) => write_runs(f, self.format, runs.iter().copied()),
         }
     }

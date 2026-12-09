@@ -12,7 +12,10 @@ struct Column {
 }
 
 impl Column {
-    const INITIAL: Self = Self { positive: u64::MAX, negative: 0 };
+    const INITIAL: Self = Self {
+        positive: u64::MAX,
+        negative: 0,
+    };
 
     #[inline]
     fn advance(&mut self, eq: u64) -> (u64, u64) {
@@ -146,7 +149,11 @@ pub(super) fn sliding(query: &[u8], target: &[u8]) -> Option<usize> {
     let (mut base, mut start, mut top) = (0, 0, 0);
     loop {
         let remaining = query.len() - base;
-        let end = if remaining == WIDTH { target.len() } else { base + WIDTH - below };
+        let end = if remaining == WIDTH {
+            target.len()
+        } else {
+            base + WIDTH - below
+        };
         let rotation = (base % WIDTH) as u32;
         for &byte in &target[start..end] {
             col.advance(masks[byte as usize].rotate_right(rotation));
@@ -163,7 +170,8 @@ pub(super) fn sliding(query: &[u8], target: &[u8]) -> Option<usize> {
         col.positive = !(!col.positive >> shift);
         col.negative >>= shift;
         let mut bit = 1u64.rotate_left(rotation);
-        for (&old, &new) in query[base..base + shift].iter()
+        for (&old, &new) in query[base..base + shift]
+            .iter()
             .zip(&query[base + WIDTH..base + WIDTH + shift])
         {
             masks[old as usize] &= !bit;

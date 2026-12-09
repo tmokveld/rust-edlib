@@ -38,7 +38,9 @@ pub(crate) fn distance<const REVERSE: bool>(
     let mut bound = if limit < m {
         limit
     } else {
-        (gap + initial_slack(gap, target.len())).max(lower).min(upper)
+        (gap + initial_slack(gap, target.len()))
+            .max(lower)
+            .min(upper)
     };
     loop {
         let reach = match banded::<REVERSE>(&profile, target, lower, bound, &mut blocks) {
@@ -57,7 +59,13 @@ pub(crate) fn distance<const REVERSE: bool>(
 #[inline]
 fn bytes<const REVERSE: bool>(slice: &[u8]) -> impl Iterator<Item = u8> + '_ {
     let mut iter = slice.iter().copied();
-    std::iter::from_fn(move || if REVERSE { iter.next_back() } else { iter.next() })
+    std::iter::from_fn(move || {
+        if REVERSE {
+            iter.next_back()
+        } else {
+            iter.next()
+        }
+    })
 }
 
 struct Profile {
@@ -142,7 +150,10 @@ impl Profile {
 }
 
 fn single<const REVERSE: bool>(
-    query: &[u8], target: &[u8], lower: usize, limit: usize,
+    query: &[u8],
+    target: &[u8],
+    lower: usize,
+    limit: usize,
 ) -> Option<usize> {
     let mut row = [0u64; 256];
     for (i, symbol) in bytes::<REVERSE>(query).enumerate() {
@@ -200,15 +211,15 @@ fn banded<const REVERSE: bool>(
         let mut end = blocks.len();
         let full_end = end.min(last);
         let mut carry = Deltas::ANCHORED;
-        let last_score =
-            advance_words(&mut blocks[first..full_end], &row[first..full_end], &mut carry);
+        let last_score = advance_words(
+            &mut blocks[first..full_end],
+            &row[first..full_end],
+            &mut carry,
+        );
         if end == count {
             blocks[last].advance(row[last], carry, tail - 1);
         }
-        if end < count
-            && last_score - carry.value() <= k
-            && (row[end] & 1 != 0 || carry.m != 0)
-        {
+        if end < count && last_score - carry.value() <= k && (row[end] & 1 != 0 || carry.m != 0) {
             // The inactive next word starts as deletions from the previous
             // column's bottom cell. A match or -1 carry can open that word.
             let previous = last_score - carry.value();

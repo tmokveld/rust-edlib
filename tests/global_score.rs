@@ -14,7 +14,11 @@ fn check(a: &[u8], b: &[u8], d: usize) {
             assert_eq!(distance_with_hint(a, b, hint), Ok(d), "hint={hint}");
         }
         for k in [0, d.saturating_sub(1), d, d + 1, usize::MAX] {
-            assert_eq!(distance_at_most(a, b, k), Ok((d <= k).then_some(d)), "k={k}");
+            assert_eq!(
+                distance_at_most(a, b, k),
+                Ok((d <= k).then_some(d)),
+                "k={k}"
+            );
         }
     }
 }

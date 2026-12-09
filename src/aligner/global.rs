@@ -19,7 +19,10 @@ impl<'a> GlobalProbe<'a> {
     /// Borrows both inputs and eagerly tries the diagonal proof, without allocating.
     pub fn new(query: &'a [u8], target: &'a [u8]) -> Self {
         let core = Core::new(query, target);
-        Self { core, diagonal: certified_diagonal::<true>(core.query, core.target) }
+        Self {
+            core,
+            diagonal: certified_diagonal::<true>(core.query, core.target),
+        }
     }
 
     /// The proven optimal score, or `None` if the diagonal proof was inconclusive.
@@ -54,11 +57,19 @@ impl<'a> GlobalProbe<'a> {
     }
 }
 
-pub(super) fn distance(query: &[u8], target: &[u8], hint: Option<usize>) -> Result<usize, AlignError> {
+pub(super) fn distance(
+    query: &[u8],
+    target: &[u8],
+    hint: Option<usize>,
+) -> Result<usize, AlignError> {
     Core::new(query, target).distance(hint)
 }
 
-pub(super) fn distance_at_most(query: &[u8], target: &[u8], k: usize) -> Result<Option<usize>, AlignError> {
+pub(super) fn distance_at_most(
+    query: &[u8],
+    target: &[u8],
+    k: usize,
+) -> Result<Option<usize>, AlignError> {
     if k == 0 {
         return Ok((query == target).then_some(0));
     }
@@ -69,7 +80,9 @@ pub(super) fn distance_at_most(query: &[u8], target: &[u8], k: usize) -> Result<
 }
 
 pub(super) fn align_runs(
-    query: &[u8], target: &[u8], k: Option<usize>,
+    query: &[u8],
+    target: &[u8],
+    k: Option<usize>,
 ) -> Result<Option<RunAlignment>, AlignError> {
     if k.is_some_and(|k| query.len().abs_diff(target.len()) > k) {
         return Ok(None);
@@ -101,7 +114,11 @@ impl<'a> Core<'a> {
     }
 
     fn shorter_first(self) -> (&'a [u8], &'a [u8]) {
-        if self.query.len() <= self.target.len() { (self.query, self.target) } else { (self.target, self.query) }
+        if self.query.len() <= self.target.len() {
+            (self.query, self.target)
+        } else {
+            (self.target, self.query)
+        }
     }
 
     fn distance(self, hint: Option<usize>) -> Result<usize, AlignError> {
@@ -132,13 +149,12 @@ impl<'a> Core<'a> {
         let profile = Profile::new(Sequence::new(short), &[])?;
         let target = Sequence::new(long);
         let mut blocks = Vec::new();
-        loop {
-            if let Some(d) = kernel::distance_global(&profile, target, gap + slack, &mut blocks) {
-                return Ok(d);
-            }
-            // Grow only the allowance above the mandatory length gap.
-            slack = slack.saturating_mul(2).max(default_slack).min(short.len());
-        }
+        Ok(
+            kernel::search_global(&profile, target, None, slack, hint.is_none(), |k| {
+                kernel::distance_global(&profile, target, k, &mut blocks)
+            })
+            .expect("the maximum bound admits every global alignment"),
+        )
     }
 
     fn bounded<const AUTO_PROBE: bool>(self, k: usize) -> Result<Option<usize>, AlignError> {
@@ -158,7 +174,9 @@ impl<'a> Core<'a> {
         if k == gap {
             // Attaining the gap allows only indels in one direction. The
             // nonempty equal-length core starts at a mismatch, so gap=0 misses.
-            return Ok((gap != 0 && subsequence_blocks(short, long, |_, _| {}).is_some()).then_some(gap));
+            return Ok(
+                (gap != 0 && subsequence_blocks(short, long, |_, _| {}).is_some()).then_some(gap),
+            );
         }
         if AUTO_PROBE {
             if let Some(diagonal) = self.maybe_diagonal::<false>(k) {
@@ -171,22 +189,36 @@ impl<'a> Core<'a> {
         }
         // No global score exceeds long.len(), but k itself need not fit in isize.
         let profile = Profile::new(Sequence::new(short), &[])?;
-        Ok(kernel::distance_global(&profile, Sequence::new(long), k.min(long.len()), &mut Vec::new()))
+        Ok(kernel::distance_global(
+            &profile,
+            Sequence::new(long),
+            k.min(long.len()),
+            &mut Vec::new(),
+        ))
     }
 
-    fn align_runs<const AUTO_PROBE: bool>(self, limit: Option<usize>) -> Result<Option<RunAlignment>, AlignError> {
+    fn align_runs<const AUTO_PROBE: bool>(
+        self,
+        limit: Option<usize>,
+    ) -> Result<Option<RunAlignment>, AlignError> {
         let (m, n) = (self.query.len(), self.target.len());
         let gap = m.abs_diff(n);
         if limit.is_some_and(|k| k < gap) {
             return Ok(None);
         }
         if m == 0 || n == 0 {
-            let op = if m == 0 { EditOperation::Delete } else { EditOperation::Insert };
-            return self.framed_runs(gap, usize::from(gap != 0), |runs| {
-                if gap != 0 {
-                    runs.push(Run { op, len: gap });
-                }
-            }).map(Some);
+            let op = if m == 0 {
+                EditOperation::Delete
+            } else {
+                EditOperation::Insert
+            };
+            return self
+                .framed_runs(gap, usize::from(gap != 0), |runs| {
+                    if gap != 0 {
+                        runs.push(Run { op, len: gap });
+                    }
+                })
+                .map(Some);
         }
         if limit == Some(0) {
             return Ok(None); // The trimmed core starts at a mismatch.
@@ -197,7 +229,9 @@ impl<'a> Core<'a> {
             if limit.is_some_and(|k| score > k) {
                 return Ok(None);
             }
-            return self.framed_runs(score, single.run_count(), |runs| runs.extend(single.runs())).map(Some);
+            return self
+                .framed_runs(score, single.run_count(), |runs| runs.extend(single.runs()))
+                .map(Some);
         }
         if limit == Some(gap) || (gap > 32 && gap >= m.min(n).div_ceil(2)) {
             if let Some(hit) = self.subsequence_runs(gap)? {
@@ -215,8 +249,15 @@ impl<'a> Core<'a> {
         }
         check_lengths(m, n)?;
         let Some((score, mut runs)) = path::find_global::<Vec<Run>>(
-            self.query, self.target, &[], limit.map(|k| k.min(m.max(n))), self.prefix,
-        )? else { return Ok(None) };
+            self.query,
+            self.target,
+            &[],
+            limit.map(|k| k.min(m.max(n))),
+            self.prefix,
+        )?
+        else {
+            return Ok(None);
+        };
         runs.append_run(0, EditOperation::Match, self.suffix)?;
         Ok(Some(self.result(score, runs)))
     }
@@ -230,7 +271,11 @@ impl<'a> Core<'a> {
         }
     }
 
-    fn finish_diagonal(self, diagonal: Diagonal, limit: Option<usize>) -> Result<Option<RunAlignment>, AlignError> {
+    fn finish_diagonal(
+        self,
+        diagonal: Diagonal,
+        limit: Option<usize>,
+    ) -> Result<Option<RunAlignment>, AlignError> {
         if limit.is_some_and(|k| diagonal.score > k) {
             return Ok(None);
         }
@@ -240,54 +285,91 @@ impl<'a> Core<'a> {
             let mut i = 0;
             while i < self.query.len() {
                 // Trimming (or the preceding match block) already found this mismatch.
-                let changed = 1 + self.query[i + 1..].iter().zip(&self.target[i + 1..]).take_while(|(x, y)| x != y).count();
-                runs.push(Run { op: EditOperation::Mismatch, len: changed });
+                let changed = 1 + self.query[i + 1..]
+                    .iter()
+                    .zip(&self.target[i + 1..])
+                    .take_while(|(x, y)| x != y)
+                    .count();
+                runs.push(Run {
+                    op: EditOperation::Mismatch,
+                    len: changed,
+                });
                 i += changed;
                 let matched = common_end::<false>(&self.query[i..], &self.target[i..]);
                 if matched != 0 {
-                    runs.push(Run { op: EditOperation::Match, len: matched });
+                    runs.push(Run {
+                        op: EditOperation::Match,
+                        len: matched,
+                    });
                     i += matched;
                 }
             }
-        }).map(Some)
+        })
+        .map(Some)
     }
 
     fn subsequence_runs(self, gap: usize) -> Result<Option<RunAlignment>, AlignError> {
         let (short, long) = self.shorter_first();
-        let op = if self.query.len() < self.target.len() { EditOperation::Delete } else { EditOperation::Insert };
+        let op = if self.query.len() < self.target.len() {
+            EditOperation::Delete
+        } else {
+            EditOperation::Insert
+        };
         // Confirm the embedding and count exact runs before allocating anything.
         let mut blocks = 0;
-        let Some(trailing) = subsequence_blocks(short, long, |_, _| blocks += 1) else { return Ok(None) };
+        let Some(trailing) = subsequence_blocks(short, long, |_, _| blocks += 1) else {
+            return Ok(None);
+        };
         debug_assert!(trailing > 0);
         self.framed_runs(gap, 2 * blocks + 1, |runs| {
             let end = subsequence_blocks(short, long, |skip, matched| {
                 debug_assert!(skip > 0);
                 runs.push(Run { op, len: skip });
-                runs.push(Run { op: EditOperation::Match, len: matched });
+                runs.push(Run {
+                    op: EditOperation::Match,
+                    len: matched,
+                });
             });
             debug_assert_eq!(end, Some(trailing));
             runs.push(Run { op, len: trailing });
-        }).map(Some)
+        })
+        .map(Some)
     }
 
-    fn framed_runs(self, score: usize, core_runs: usize, emit: impl FnOnce(&mut Vec<Run>)) -> Result<RunAlignment, AlignError> {
+    fn framed_runs(
+        self,
+        score: usize,
+        core_runs: usize,
+        emit: impl FnOnce(&mut Vec<Run>),
+    ) -> Result<RunAlignment, AlignError> {
         // Every proven run consumes at least one byte of the original longer input.
         let count = usize::from(self.prefix != 0) + core_runs + usize::from(self.suffix != 0);
         let mut runs = Vec::new();
-        runs.try_reserve_exact(count).map_err(|_| AlignError::InputTooLong)?;
+        runs.try_reserve_exact(count)
+            .map_err(|_| AlignError::InputTooLong)?;
         if self.prefix != 0 {
-            runs.push(Run { op: EditOperation::Match, len: self.prefix });
+            runs.push(Run {
+                op: EditOperation::Match,
+                len: self.prefix,
+            });
         }
         emit(&mut runs);
         if self.suffix != 0 {
-            runs.push(Run { op: EditOperation::Match, len: self.suffix });
+            runs.push(Run {
+                op: EditOperation::Match,
+                len: self.suffix,
+            });
         }
         debug_assert_eq!(runs.len(), count);
         Ok(self.result(score, runs))
     }
 
     fn result(self, score: usize, runs: Vec<Run>) -> RunAlignment {
-        RunAlignment { score, target: 0..self.prefix + self.target.len() + self.suffix, runs }
+        RunAlignment {
+            score,
+            target: 0..self.prefix + self.target.len() + self.suffix,
+            runs,
+        }
     }
 }
 
@@ -329,7 +411,11 @@ fn certified_diagonal<const COUNT_RUNS: bool>(query: &[u8], target: &[u8]) -> Op
 // Earliest matches leave the most room for all remaining bytes. In a nonempty
 // trimmed core, a successful pass alternates skips and match blocks, then has
 // a trailing skip because the last bytes disagree.
-fn subsequence_blocks(mut short: &[u8], mut long: &[u8], mut block: impl FnMut(usize, usize)) -> Option<usize> {
+fn subsequence_blocks(
+    mut short: &[u8],
+    mut long: &[u8],
+    mut block: impl FnMut(usize, usize),
+) -> Option<usize> {
     while let Some((&first, rest)) = short.split_first() {
         let spare = long.len() - short.len();
         let skip = long[..=spare].iter().position(|&b| b == first)?;
@@ -361,9 +447,14 @@ fn common_end<const REVERSE: bool>(mut a: &[u8], mut b: &[u8]) -> usize {
         matched += x.len();
         (a, b) = (tail_a, tail_b);
     }
-    matched + if REVERSE {
-        a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
-    } else {
-        a.iter().zip(b).take_while(|(x, y)| x == y).count()
-    }
+    matched
+        + if REVERSE {
+            a.iter()
+                .rev()
+                .zip(b.iter().rev())
+                .take_while(|(x, y)| x == y)
+                .count()
+        } else {
+            a.iter().zip(b).take_while(|(x, y)| x == y).count()
+        }
 }

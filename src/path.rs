@@ -8,6 +8,25 @@ mod cuts;
 const WORD_BITS: usize = u64::BITS as usize;
 const TRACE_BYTES: usize = 1024 * 1024;
 
+#[cfg(test)]
+#[test]
+fn configured_zero_saved_recovery() {
+    let q = [b'A'; 8192];
+    let t = [b'B'; 8192];
+    let pairs = [EqualityPair::new(b'A', b'B')];
+    let (score, runs) = find_global::<Vec<Run>>(&q, &t, &pairs, None, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(score, 0);
+    assert_eq!(
+        runs,
+        [Run {
+            op: EditOperation::Match,
+            len: q.len()
+        }]
+    );
+}
+
 /// A monomorphized output of the same forward traversal and backward leaves.
 pub(crate) trait Output: Sized {
     // Unit paths preserve the historical placement across Hirschberg leaves.
@@ -22,7 +41,8 @@ pub(crate) trait Output: Sized {
 
     // Forward appends pass 0. A backward leaf may only coalesce operations
     // written since `first`, until its first forward run is known.
-    fn append_run(&mut self, first: usize, op: EditOperation, len: usize) -> Result<(), AlignError>;
+    fn append_run(&mut self, first: usize, op: EditOperation, len: usize)
+    -> Result<(), AlignError>;
 
     #[inline]
     fn append_step(&mut self, first: usize, op: EditOperation) -> Result<(), AlignError> {
@@ -55,7 +75,10 @@ impl Output for Vec<EditOperation> {
     }
 
     fn append_run(&mut self, _: usize, op: EditOperation, len: usize) -> Result<(), AlignError> {
-        let end = self.len().checked_add(len).ok_or(AlignError::InputTooLong)?;
+        let end = self
+            .len()
+            .checked_add(len)
+            .ok_or(AlignError::InputTooLong)?;
         debug_assert!(end <= self.capacity());
         self.resize(end, op);
         Ok(())
@@ -72,7 +95,11 @@ impl Output for Vec<Run> {
     type Tail = Option<Run>;
 
     fn single(op: EditOperation, len: usize) -> Self {
-        if len == 0 { Vec::new() } else { vec![Run { op, len }] }
+        if len == 0 {
+            Vec::new()
+        } else {
+            vec![Run { op, len }]
+        }
     }
 
     fn buffer(_: usize, _: usize, _: usize) -> Result<Self, AlignError> {
@@ -96,7 +123,12 @@ impl Output for Vec<Run> {
     }
 
     #[inline]
-    fn append_run(&mut self, first: usize, op: EditOperation, len: usize) -> Result<(), AlignError> {
+    fn append_run(
+        &mut self,
+        first: usize,
+        op: EditOperation,
+        len: usize,
+    ) -> Result<(), AlignError> {
         if len == 0 {
             return Ok(());
         }
@@ -153,7 +185,11 @@ impl OneByte {
         };
         Self {
             gap,
-            diagonal: if matched { EditOperation::Match } else { EditOperation::Mismatch },
+            diagonal: if matched {
+                EditOperation::Match
+            } else {
+                EditOperation::Mismatch
+            },
             before,
             after: long.len() - 1 - before,
         }
@@ -169,10 +205,21 @@ impl OneByte {
 
     pub(crate) fn runs(self) -> impl Iterator<Item = Run> {
         [
-            Run { op: self.gap, len: self.before },
-            Run { op: self.diagonal, len: 1 },
-            Run { op: self.gap, len: self.after },
-        ].into_iter().filter(|run| run.len != 0)
+            Run {
+                op: self.gap,
+                len: self.before,
+            },
+            Run {
+                op: self.diagonal,
+                len: 1,
+            },
+            Run {
+                op: self.gap,
+                len: self.after,
+            },
+        ]
+        .into_iter()
+        .filter(|run| run.len != 0)
     }
 }
 
@@ -180,7 +227,10 @@ fn one_byte_position(long: &[u8], equal: impl Fn(&u8) -> bool, split: bool) -> (
     // Backward traceback prefers gaps over a diagonal, leaving the first
     // match (or the first byte on a miss) inside a leaf.
     if !split {
-        return long.iter().position(equal).map_or((0, false), |i| (i, true));
+        return long
+            .iter()
+            .position(equal)
+            .map_or((0, false), |i| (i, true));
     }
 
     // Hirschberg tries row 0 before row 1: the right half wins if it has a
@@ -199,7 +249,10 @@ fn one_byte_position(long: &[u8], equal: impl Fn(&u8) -> bool, split: bool) -> (
         }
     }
     match last {
-        Some(i) => (start + long[start..i].iter().position(equal).unwrap_or(i - start), true),
+        Some(i) => (
+            start + long[start..i].iter().position(equal).unwrap_or(i - start),
+            true,
+        ),
         None => (start, false),
     }
 }
@@ -207,7 +260,11 @@ fn one_byte_position(long: &[u8], equal: impl Fn(&u8) -> bool, split: bool) -> (
 /// Score and recover one global path. Never called for a locations or distance task.
 /// `prefix` prepends already matched bytes without shifting the recovered output.
 pub(crate) fn find_global<O: Output>(
-    query: &[u8], target: &[u8], pairs: &[EqualityPair], limit: Option<usize>, prefix: usize,
+    query: &[u8],
+    target: &[u8],
+    pairs: &[EqualityPair],
+    limit: Option<usize>,
+    prefix: usize,
 ) -> Result<Option<(usize, O)>, AlignError> {
     let (m, n) = (query.len(), target.len());
     let buffer = |d| {
@@ -240,13 +297,18 @@ pub(crate) fn find_global<O: Output>(
     }
     let profile = Profile::new(Sequence::new(query), pairs)?;
     let seq = Sequence::new(target);
+    let gap = m.abs_diff(n);
+    let initial = crate::kernel::initial_slack(gap, m.min(n)).min(m.min(n));
+    let first_bound = limit.unwrap_or(gap + initial);
     if trace_fits(profile.blocks, n) {
         if let Some(k) = limit {
             // A concrete diagonal path (plus the length gap) certifies a hit.
             // A failed certificate says nothing about an alignment with indels
             // or extra equalities: score first, then reconstruct *every* hit.
             if k == 0 || (k < m.max(n) && diagonal_cost(query, target) > k) {
-                let Some(d) = distance_global(&profile, seq, k, &mut Vec::new()) else { return Ok(None) };
+                let Some(d) = distance_global(&profile, seq, k, &mut Vec::new()) else {
+                    return Ok(None);
+                };
                 let mut output = buffer(d)?;
                 append_alignment(query, target, pairs, d, Some(profile), &mut output)?;
                 return Ok(Some((d, output)));
@@ -277,12 +339,36 @@ pub(crate) fn find_global<O: Output>(
         return Ok(Some((d, output)));
     }
 
-    let mut cuts = cuts::Cuts::new(m, n);
-    let distance = search_distance(m.max(n), limit, |k| cuts.score(&profile, seq, k));
+    // A long thin band can fit as a single saved trace even when its bounding
+    // rectangle cannot. Account for column metadata and cap the allocation
+    // before starting. On a miss discard it; do not trace speculative retries.
+    let (width, headroom) = crate::kernel::trace_capacity(&profile, n, first_bound);
+    let mut cuts = None;
+    let mut single_trace = None;
+    let distance = crate::kernel::search_global(&profile, seq, limit, initial, true, |k| {
+        if k == first_bound && trace_fits(width, n) {
+            let mut trace = Trace::new(width, n).expect("the trace fits the byte budget");
+            // Only an unbounded first trace may spend the rounding slack. It
+            // reserves no additional words; a miss keeps the normal score retry.
+            let k = limit.unwrap_or_else(|| (k + headroom).min(m.max(n)));
+            let d = global(&profile, seq, k, n, Some(&mut trace))?.distance(m, k)?;
+            single_trace = Some(trace);
+            Some(d)
+        } else {
+            cuts.get_or_insert_with(|| cuts::Cuts::new(m, n))
+                .score(&profile, seq, k)
+        }
+    });
     let Some(d) = distance else { return Ok(None) };
     if d == 0 {
         return Ok(Some((0, O::single(EditOperation::Match, prefix + m))));
     }
+    if let Some(trace) = single_trace {
+        let mut output = buffer(d)?;
+        append_traceback(m, n, d, &trace, &mut output)?;
+        return Ok(Some((d, output)));
+    }
+    let mut cuts = cuts.unwrap();
     let mut output = buffer(d)?;
     if cuts.is_empty() {
         append_alignment(query, target, pairs, d, Some(profile), &mut output)?;
@@ -322,7 +408,8 @@ fn operation_buffer(m: usize, n: usize, distance: usize) -> Result<Vec<EditOpera
         .expect("an optimal distance is at least the length difference");
     // A path has at most floor((m + n + distance) / 2) operations. This
     // equivalent expression avoids overflowing m + n and reserves only once.
-    let capacity = m.max(n)
+    let capacity = m
+        .max(n)
         .checked_add(excess / 2)
         .ok_or(AlignError::InputTooLong)?;
     checked_allocation::<EditOperation>(capacity)?;
@@ -453,11 +540,14 @@ fn append_traceback<O: Output>(
                 let diagonal =
                     diagonal.expect("an optimal traceback must have a retained predecessor");
                 debug_assert!(diagonal == score || Some(diagonal) == lower_score);
-                output.append_step(first, if diagonal == score {
-                    EditOperation::Match
-                } else {
-                    EditOperation::Mismatch
-                })?;
+                output.append_step(
+                    first,
+                    if diagonal == score {
+                        EditOperation::Match
+                    } else {
+                        EditOperation::Mismatch
+                    },
+                )?;
                 row -= 1;
                 column -= 1;
                 score = diagonal;
@@ -498,15 +588,31 @@ fn split(
     .expect("a known optimal path must cross the reverse split column");
     drop(reverse_profile);
 
-    Ok(split_rows(query.len(), target.len(), middle, distance, left.band(), right.band())
-        .next().expect("an optimum crosses the retained split columns"))
+    Ok(split_rows(
+        query.len(),
+        target.len(),
+        middle,
+        distance,
+        left.band(),
+        right.band(),
+    )
+    .next()
+    .expect("an optimum crosses the retained split columns"))
 }
 
 fn split_rows<'a>(
-    m: usize, n: usize, middle: usize, distance: usize, left: Band<'a>, right: Band<'a>,
+    m: usize,
+    n: usize,
+    middle: usize,
+    distance: usize,
+    left: Band<'a>,
+    right: Band<'a>,
 ) -> impl Iterator<Item = (usize, usize)> + 'a {
     let rows = |band: Band<'_>| {
-        (band.first * WORD_BITS + 1, ((band.first + band.blocks.len()) * WORD_BITS).min(m))
+        (
+            band.first * WORD_BITS + 1,
+            ((band.first + band.blocks.len()) * WORD_BITS).min(m),
+        )
     };
     let (lf, ll) = rows(left);
     let (rf, rl) = rows(right);
@@ -514,9 +620,16 @@ fn split_rows<'a>(
     let last = ll.min(m - rf).min(m - 1);
     // Original Hirschberg tie order: increasing interior rows, then 0, then m.
     (first..=last).chain([0, m]).filter_map(move |row| {
-        let f = if row == 0 { middle } else { left.value(row)? as usize };
-        let r = if row == m { n - middle } else { right.value(m - row)? as usize };
+        let f = if row == 0 {
+            middle
+        } else {
+            left.value(row)? as usize
+        };
+        let r = if row == m {
+            n - middle
+        } else {
+            right.value(m - row)? as usize
+        };
         (f <= distance && r == distance - f).then_some((row, f))
     })
 }
-

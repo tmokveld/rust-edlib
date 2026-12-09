@@ -1,13 +1,24 @@
 [package]
 name = "rust-edlib"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89.0"
 license = "MIT"
 description = "Native Rust bit-parallel Levenshtein alignment with Edlib semantics"
 repository = "https://github.com/tmokveld/rust-edlib"
 readme = "README.md"
-include = ["/src/**", "/tests/**", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/README.md"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/README.md",
+]
+
+[features]
+avx512 = []
+avx512-audit = ["avx512"]
 
 [lib]
 name = "rust_edlib"

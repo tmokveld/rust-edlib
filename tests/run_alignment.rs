@@ -38,17 +38,28 @@ fn check(query: &[u8], target: &[u8], pairs: &[EqualityPair]) {
         let expected = quadratic(query, target, mode, pairs);
         for bound in limits(expected.distance) {
             let result = align_runs(query, target, mode, bound, pairs).unwrap();
-            assert_eq!(result.as_ref().map(|hit| hit.score),
-                bound.is_none_or(|k| expected.distance <= k).then_some(expected.distance),
-                "mode={mode:?}, bound={bound:?}, query={query:?}, target={target:?}");
+            assert_eq!(
+                result.as_ref().map(|hit| hit.score),
+                bound
+                    .is_none_or(|k| expected.distance <= k)
+                    .then_some(expected.distance),
+                "mode={mode:?}, bound={bound:?}, query={query:?}, target={target:?}"
+            );
             if mode == AlignmentMode::Infix && pairs.is_empty() {
                 let location = match bound {
                     Some(k) => infix_locate_at_most(query, target, k).unwrap(),
                     None => Some(infix_locate(query, target).unwrap()),
                 };
-                assert_eq!(location.as_ref().map(|l| l.score), result.as_ref().map(|hit| hit.score));
+                assert_eq!(
+                    location.as_ref().map(|l| l.score),
+                    result.as_ref().map(|hit| hit.score)
+                );
                 if let Some(hit) = location {
-                    assert_eq!(quadratic(query, &target[hit.target], AlignmentMode::Global, pairs).distance, expected.distance);
+                    assert_eq!(
+                        quadratic(query, &target[hit.target], AlignmentMode::Global, pairs)
+                            .distance,
+                        expected.distance
+                    );
                 }
             }
             let Some(alignment) = result else { continue };
@@ -90,24 +101,47 @@ fn handles_empty_spans_and_tied_ends() {
     let query = [b'a'; 64];
     let target = b"bbbb";
     for mode in [AlignmentMode::Prefix, AlignmentMode::Infix] {
-        assert_eq!(align_runs(&query, target, mode, Some(usize::MAX), &[]).unwrap(),
+        assert_eq!(
+            align_runs(&query, target, mode, Some(usize::MAX), &[]).unwrap(),
             Some(RunAlignment {
-                score: query.len(), target: 0..0,
-                runs: vec![Run { op: EditOperation::Insert, len: query.len() }],
-            }));
+                score: query.len(),
+                target: 0..0,
+                runs: vec![Run {
+                    op: EditOperation::Insert,
+                    len: query.len()
+                }],
+            })
+        );
     }
-    let suffix = align_runs(&query, target, AlignmentMode::Suffix, None, &[]).unwrap().unwrap();
+    let suffix = align_runs(&query, target, AlignmentMode::Suffix, None, &[])
+        .unwrap()
+        .unwrap();
     assert_eq!(suffix.target, 0..target.len()); // Longest of five tied suffixes.
     replay(&query, target, &[], &suffix);
-    assert_eq!(align_runs(b"", target, AlignmentMode::Suffix, Some(0), &[]).unwrap(),
-        Some(RunAlignment { score: 0, target: target.len()..target.len(), runs: vec![] }));
+    assert_eq!(
+        align_runs(b"", target, AlignmentMode::Suffix, Some(0), &[]).unwrap(),
+        Some(RunAlignment {
+            score: 0,
+            target: target.len()..target.len(),
+            runs: vec![]
+        })
+    );
 
     let target = [b'a'; 4096];
-    let hit = align_runs(&query, &target, AlignmentMode::Infix, None, &[]).unwrap().unwrap();
-    assert_eq!(hit, RunAlignment {
-        score: 0, target: 0..query.len(),
-        runs: vec![Run { op: EditOperation::Match, len: query.len() }],
-    });
+    let hit = align_runs(&query, &target, AlignmentMode::Infix, None, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hit,
+        RunAlignment {
+            score: 0,
+            target: 0..query.len(),
+            runs: vec![Run {
+                op: EditOperation::Match,
+                len: query.len()
+            }],
+        }
+    );
 }
 
 #[test]
@@ -115,22 +149,41 @@ fn zero_cutoff_infix_finds_overlapping_binary_matches() {
     use rust_edlib::infix_distance_at_most;
 
     for len in [7, 8, 9, 25] {
-        let query: Vec<_> = [0, 255].into_iter().cycle().take(len - 1).chain([128]).collect();
+        let query: Vec<_> = [0, 255]
+            .into_iter()
+            .cycle()
+            .take(len - 1)
+            .chain([128])
+            .collect();
         for repeats in [1, 64] {
             let mut target = [0, 255].repeat(repeats);
             let start = target.len();
             // The unique hit overlaps failed candidates and ends at the last byte.
             target.extend_from_slice(&query);
             assert_eq!(infix_distance_at_most(&query, &target, 0), Ok(Some(0)));
-            let hit = align_runs(&query, &target, AlignmentMode::Infix, Some(0), &[]).unwrap().unwrap();
+            let hit = align_runs(&query, &target, AlignmentMode::Infix, Some(0), &[])
+                .unwrap()
+                .unwrap();
             assert_eq!((hit.score, &hit.target), (0, &(start..target.len())));
-            assert_eq!(hit.runs, [Run { op: EditOperation::Match, len }]);
+            assert_eq!(
+                hit.runs,
+                [Run {
+                    op: EditOperation::Match,
+                    len
+                }]
+            );
 
             *target.last_mut().unwrap() = 129;
             assert_eq!(infix_distance_at_most(&query, &target, 0), Ok(None));
-            assert_eq!(align_runs(&query, &target, AlignmentMode::Infix, Some(0), &[]), Ok(None));
+            assert_eq!(
+                align_runs(&query, &target, AlignmentMode::Infix, Some(0), &[]),
+                Ok(None)
+            );
             let pairs = [EqualityPair::new(128, 129)];
-            assert_eq!(align_runs(&query, &target, AlignmentMode::Infix, Some(0), &pairs), Ok(Some(hit)));
+            assert_eq!(
+                align_runs(&query, &target, AlignmentMode::Infix, Some(0), &pairs),
+                Ok(Some(hit))
+            );
         }
     }
 }
@@ -141,15 +194,30 @@ fn coalesces_a_run_across_checkpoint_and_traceback_leaves() {
     let mut target = query.clone();
     target[0] = b'b';
     target[query.len() - 1] = b'b';
-    let hit = align_runs(&query, &target, AlignmentMode::Global, Some(2), &[]).unwrap().unwrap();
-    assert_eq!(hit, RunAlignment {
-        score: 2, target: 0..target.len(),
-        runs: vec![
-            Run { op: EditOperation::Mismatch, len: 1 },
-            Run { op: EditOperation::Match, len: query.len() - 2 },
-            Run { op: EditOperation::Mismatch, len: 1 },
-        ],
-    });
+    let hit = align_runs(&query, &target, AlignmentMode::Global, Some(2), &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hit,
+        RunAlignment {
+            score: 2,
+            target: 0..target.len(),
+            runs: vec![
+                Run {
+                    op: EditOperation::Mismatch,
+                    len: 1
+                },
+                Run {
+                    op: EditOperation::Match,
+                    len: query.len() - 2
+                },
+                Run {
+                    op: EditOperation::Mismatch,
+                    len: 1
+                },
+            ],
+        }
+    );
 }
 
 #[test]
@@ -166,15 +234,35 @@ fn skewed_trimmed_runs_hit_the_gap_and_retry_a_failed_embedding() {
         (&target, &query, &miss, &query, EditOperation::Insert),
     ] {
         for bound in [Some(gap), None] {
-            let hit = align_runs(query, target, AlignmentMode::Global, bound, &[]).unwrap().unwrap();
+            let hit = align_runs(query, target, AlignmentMode::Global, bound, &[])
+                .unwrap()
+                .unwrap();
             assert_eq!((hit.score, hit.target.clone()), (gap, 0..target.len()));
             replay(query, target, &[], &hit);
-            assert_eq!(hit.runs.iter().filter(|r| r.op == indel).map(|r| r.len).sum::<usize>(), gap);
+            assert_eq!(
+                hit.runs
+                    .iter()
+                    .filter(|r| r.op == indel)
+                    .map(|r| r.len)
+                    .sum::<usize>(),
+                gap
+            );
         }
         // Replacing C by X defeats the embedding in both directions.
-        assert_eq!(align_runs(miss_query, miss_target, AlignmentMode::Global, Some(gap), &[]), Ok(None));
+        assert_eq!(
+            align_runs(
+                miss_query,
+                miss_target,
+                AlignmentMode::Global,
+                Some(gap),
+                &[]
+            ),
+            Ok(None)
+        );
         for bound in [Some(gap + 1), None] {
-            let hit = align_runs(miss_query, miss_target, AlignmentMode::Global, bound, &[]).unwrap().unwrap();
+            let hit = align_runs(miss_query, miss_target, AlignmentMode::Global, bound, &[])
+                .unwrap()
+                .unwrap();
             assert_eq!(hit.score, gap + 1);
             replay(miss_query, miss_target, &[], &hit);
         }
@@ -187,10 +275,15 @@ fn literal_shortcuts_preserve_legacy_ties_and_do_not_use_custom_equalities() {
 
     let query = b"ba";
     let target = b"bbaa";
-    let config = AlignConfig { task: AlignmentTask::Path, ..Default::default() };
+    let config = AlignConfig {
+        task: AlignmentTask::Path,
+        ..Default::default()
+    };
     let legacy = align(query, target, &config).unwrap();
     assert_eq!(legacy.path(), Some(&[Match, Delete, Match, Delete][..]));
-    let hit = align_runs(query, target, AlignmentMode::Global, Some(2), &[]).unwrap().unwrap();
+    let hit = align_runs(query, target, AlignmentMode::Global, Some(2), &[])
+        .unwrap()
+        .unwrap();
     assert_eq!(hit.score, 2);
     replay(query, target, &[], &hit);
 
@@ -199,14 +292,32 @@ fn literal_shortcuts_preserve_legacy_ties_and_do_not_use_custom_equalities() {
     let gap = target.len() - query.len();
     let pairs = [EqualityPair::new(b'A', b'a')];
     for (query, target) in [(&query[..], &target[..]), (&target[..], &query[..])] {
-        assert_eq!(align_runs(query, target, AlignmentMode::Global, Some(gap), &[]), Ok(None));
-        let hit = align_runs(query, target, AlignmentMode::Global, Some(gap), &pairs).unwrap().unwrap();
+        assert_eq!(
+            align_runs(query, target, AlignmentMode::Global, Some(gap), &[]),
+            Ok(None)
+        );
+        let hit = align_runs(query, target, AlignmentMode::Global, Some(gap), &pairs)
+            .unwrap()
+            .unwrap();
         assert_eq!(hit.score, gap);
         replay(query, target, &pairs, &hit);
     }
-    let hit = align_runs(&[b'A'; 384], &[b'a'; 384], AlignmentMode::Global, Some(32), &pairs)
-        .unwrap().unwrap();
-    assert_eq!(hit.runs, [Run { op: Match, len: 384 }]);
+    let hit = align_runs(
+        &[b'A'; 384],
+        &[b'a'; 384],
+        AlignmentMode::Global,
+        Some(32),
+        &pairs,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        hit.runs,
+        [Run {
+            op: Match,
+            len: 384
+        }]
+    );
 }
 
 #[test]
@@ -224,18 +335,36 @@ fn one_byte_literal_runs_preserve_trim_and_inclusive_bounds() {
         ] {
             let mut runs = vec![Run { op: Match, len: 1 }];
             if before != 0 {
-                runs.push(Run { op: gap, len: before });
+                runs.push(Run {
+                    op: gap,
+                    len: before,
+                });
             }
             runs.extend([
-                Run { op: diagonal, len: 1 },
-                Run { op: gap, len: after },
+                Run {
+                    op: diagonal,
+                    len: 1,
+                },
+                Run {
+                    op: gap,
+                    len: after,
+                },
                 Run { op: Match, len: 1 },
             ]);
-            let expected = RunAlignment { score, target: 0..target.len(), runs };
+            let expected = RunAlignment {
+                score,
+                target: 0..target.len(),
+                runs,
+            };
             let probe = GlobalProbe::new(query, target);
             for bound in limits(score) {
                 let expected = bound.is_none_or(|k| score <= k).then_some(&expected);
-                assert_eq!(align_runs(query, target, AlignmentMode::Global, bound, &[]).unwrap().as_ref(), expected);
+                assert_eq!(
+                    align_runs(query, target, AlignmentMode::Global, bound, &[])
+                        .unwrap()
+                        .as_ref(),
+                    expected
+                );
                 assert_eq!(probe.align_runs(bound).unwrap().as_ref(), expected);
             }
         }
@@ -245,7 +374,10 @@ fn one_byte_literal_runs_preserve_trim_and_inclusive_bounds() {
     assert_eq!(probe.diagonal_score(), Some(1));
     assert_eq!(probe.align_runs(Some(0)), Ok(None));
     let hit = probe.align_runs(Some(1)).unwrap().unwrap();
-    assert_eq!(hit.cigar(rust_edlib::CigarFormat::Extended).to_string(), "1=1X1=");
+    assert_eq!(
+        hit.cigar(rust_edlib::CigarFormat::Extended).to_string(),
+        "1=1X1="
+    );
 }
 
 #[test]
@@ -253,7 +385,11 @@ fn one_byte_shared_trace_uses_direct_symmetric_equalities() {
     use EditOperation::{Delete, Insert, Match, Mismatch};
 
     let short = [255];
-    let pairs = [EqualityPair::new(0, 255), EqualityPair::new(0, 128), EqualityPair::new(255, 127)];
+    let pairs = [
+        EqualityPair::new(0, 255),
+        EqualityPair::new(0, 128),
+        EqualityPair::new(255, 127),
+    ];
     for (long, before, diagonal) in [
         (&[128, 0, 255, 0, 128][..], 1, Match),
         (&[128, 255, 128][..], 1, Match),
@@ -263,28 +399,53 @@ fn one_byte_shared_trace_uses_direct_symmetric_equalities() {
         (&[128][..], 0, Mismatch),
     ] {
         let score = long.len() - usize::from(diagonal == Match);
-        for (query, target, gap) in [
-            (&short[..], long, Delete),
-            (long, &short[..], Insert),
-        ] {
+        for (query, target, gap) in [(&short[..], long, Delete), (long, &short[..], Insert)] {
             let after = long.len() - 1 - before;
             let runs: Vec<_> = [
-                Run { op: gap, len: before },
-                Run { op: diagonal, len: 1 },
-                Run { op: gap, len: after },
-            ].into_iter().filter(|run| run.len != 0).collect();
-            let unit: Vec<_> = runs.iter().flat_map(|r| std::iter::repeat_n(r.op, r.len)).collect();
-            let expected = RunAlignment { score, target: 0..target.len(), runs };
+                Run {
+                    op: gap,
+                    len: before,
+                },
+                Run {
+                    op: diagonal,
+                    len: 1,
+                },
+                Run {
+                    op: gap,
+                    len: after,
+                },
+            ]
+            .into_iter()
+            .filter(|run| run.len != 0)
+            .collect();
+            let unit: Vec<_> = runs
+                .iter()
+                .flat_map(|r| std::iter::repeat_n(r.op, r.len))
+                .collect();
+            let expected = RunAlignment {
+                score,
+                target: 0..target.len(),
+                runs,
+            };
             for bound in limits(score) {
                 let found = bound.is_none_or(|k| score <= k);
-                assert_eq!(align_runs(query, target, AlignmentMode::Global, bound, &pairs).unwrap().as_ref(),
-                    found.then_some(&expected));
-                let legacy = align(query, target, &AlignConfig {
-                    task: AlignmentTask::Path,
-                    max_distance: bound,
-                    additional_equalities: &pairs,
-                    ..Default::default()
-                }).unwrap();
+                assert_eq!(
+                    align_runs(query, target, AlignmentMode::Global, bound, &pairs)
+                        .unwrap()
+                        .as_ref(),
+                    found.then_some(&expected)
+                );
+                let legacy = align(
+                    query,
+                    target,
+                    &AlignConfig {
+                        task: AlignmentTask::Path,
+                        max_distance: bound,
+                        additional_equalities: &pairs,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
                 assert_eq!(legacy.edit_distance(), found.then_some(score));
                 assert_eq!(legacy.path(), found.then_some(unit.as_slice()));
             }
@@ -300,11 +461,27 @@ fn one_byte_trace_avoids_a_wide_profile_and_preserves_legacy_split_ties() {
     let mut long: Vec<_> = (0..255u8).cycle().take(40_000).collect();
     let len = long.len();
     let gap = len - 1;
-    assert_eq!(align_runs(&long, &short, AlignmentMode::Global, Some(gap), &[]), Ok(None));
-    assert_eq!(align_runs(&long, &short, AlignmentMode::Global, Some(len), &[]), Ok(Some(RunAlignment {
-        score: len, target: 0..1,
-        runs: vec![Run { op: Mismatch, len: 1 }, Run { op: Insert, len: gap }],
-    })));
+    assert_eq!(
+        align_runs(&long, &short, AlignmentMode::Global, Some(gap), &[]),
+        Ok(None)
+    );
+    assert_eq!(
+        align_runs(&long, &short, AlignmentMode::Global, Some(len), &[]),
+        Ok(Some(RunAlignment {
+            score: len,
+            target: 0..1,
+            runs: vec![
+                Run {
+                    op: Mismatch,
+                    len: 1
+                },
+                Run {
+                    op: Insert,
+                    len: gap
+                }
+            ],
+        }))
+    );
 
     let middle = len / 2; // One split; both halves fit the legacy trace budget.
     for (new_matches, chosen, diagonal) in [
@@ -317,13 +494,22 @@ fn one_byte_trace_avoids_a_wide_profile_and_preserves_legacy_split_ties() {
         }
         let score = len - usize::from(diagonal == Match);
         for max_distance in [None, Some(score)] {
-            let config = AlignConfig { task: AlignmentTask::Path, max_distance, ..Default::default() };
+            let config = AlignConfig {
+                task: AlignmentTask::Path,
+                max_distance,
+                ..Default::default()
+            };
             let result = align(&short, &long, &config).unwrap();
             assert_eq!(result.edit_distance(), Some(score));
             let path = result.path().unwrap();
             assert_eq!(path.len(), len);
             assert_eq!(path[chosen], diagonal);
-            assert!(path[..chosen].iter().chain(&path[chosen + 1..]).all(|&op| op == Delete));
+            assert!(
+                path[..chosen]
+                    .iter()
+                    .chain(&path[chosen + 1..])
+                    .all(|&op| op == Delete)
+            );
         }
     }
 }
@@ -341,7 +527,10 @@ fn cached_diagonal_or_myers_builds_one_full_span() {
     assert_eq!(hit.target, 0..target.len());
     assert_eq!(hit.runs.len(), 5);
     replay(&query, &target, &[], &hit);
-    assert_eq!(align_runs(&query, &target, AlignmentMode::Global, Some(40), &[]), Ok(Some(hit)));
+    assert_eq!(
+        align_runs(&query, &target, AlignmentMode::Global, Some(40), &[]),
+        Ok(Some(hit))
+    );
 
     // Pin matching ends around a shifted, rather than substituted, core.
     let query = [&b"start"[..], &b"ab".repeat(192), b"end"].concat();

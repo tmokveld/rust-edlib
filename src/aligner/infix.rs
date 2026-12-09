@@ -44,7 +44,9 @@ fn kmp(query: &[u8], target: &[u8]) -> Result<Option<usize>, AlignError> {
         n + usize::from(query[n] == byte)
     };
     let mut borders = Vec::new();
-    borders.try_reserve_exact(query.len()).map_err(|_| AlignError::InputTooLong)?;
+    borders
+        .try_reserve_exact(query.len())
+        .map_err(|_| AlignError::InputTooLong)?;
     borders.push(0);
     let mut matched = 0;
     for &byte in &query[1..] {
