@@ -53,3 +53,103 @@ EDLIB_SOURCE="$PWD/target/edlib-upstream" \
   cargo bench --locked --manifest-path tools/edlib-bench/Cargo.toml \
   --bench compare --features html_reports -- anchored-score
 ```
+
+## Rust-only controls
+
+`tools/controls.sh` builds the same consumer against one or more trusted
+source directories using the pinned `rustc -O`, without Criterion or C++.
+It defaults to the portable backend. With no directories it uses this checkout.
+Unlike the historical CI comparison, these controls require the location,
+hint and run interfaces in rust-edlib 0.6.0.
+
+```sh
+sh tools/controls.sh --smoke
+# Use a fresh output directory. Freeze the baseline library without changing HEAD.
+out=$(mktemp -d)
+mkdir "$out/before"
+git archive aadc681 src | tar -x -C "$out/before"
+sh tools/controls.sh --repeat 3 "$out/before" . . > "$out/time.tsv"
+sh tools/controls.sh --heap "$out/before" . > "$out/heap.tsv"
+sh tools/controls.sh --counters . > "$out/work.tsv"
+sh tools/controls.sh --panel profiles --heap "$out/before" . > "$out/profiles.tsv"
+sh tools/controls.sh --panel shortcuts --repeat 3 "$out/before" . > "$out/shortcuts.tsv"
+sh tools/controls.sh --panel budgets --counters . > "$out/budgets.tsv"
+sh tools/controls.sh --panel trace --heap . > "$out/trace.tsv"
+sh tools/controls.sh --panel history --counters . > "$out/history.tsv"
+sh tools/controls.sh --panel reuse --repeat 4 . > "$out/reuse.tsv"
+sh tools/controls.sh --panel width --repeat 3 . > "$out/portable.tsv"
+# Only on x86-64 with AVX-512F:
+sh tools/controls.sh --panel width --native --repeat 3 . > "$out/native.tsv" 2>"$out/audit.log"
+```
+
+Source IDs are positional. Repeating a directory gives an identical-source
+control. Each replicate rotates the starting source and launches a separate
+process per source. Keep runs serial on an idle machine. The runner checks
+workload dimensions, realized distances, hit/miss status and result counts
+across builds. The consumer validates locations and replays paths outside
+timing. The checksum also captures tied choices; a change deserves inspection
+but need not indicate an error.
+
+The panels include shared versus disjoint substitution alphabets, mixed
+indels, loose and vacuous cutoffs, low and high hints, 1:4 and 1:256 length
+ratios in both directions, repeated queries, and separate score, single
+location, all-end, all-location, unit-path and run calls. Compare `exact`
+and `approx` for start recovery. Compare `late` with `plateau` to distinguish
+discarded provisional ends from ties the caller actually needs.
+
+Use `--panel profiles` to compare anchored and general searches across word
+boundaries and alphabet sizes, including irrelevant equality pairs.
+`--panel shortcuts` covers embeddings, failures at either end, and mandatory
+gaps with sparse and dense edits. `--panel budgets` varies the estimate and
+cutoff on identical inputs, including a cutoff made vacuous by trimming.
+Compare early, late and distributed misses around the sliding band with hits.
+`--panel trace` spans the one-word leaf boundary and early/late bounded
+failures. `--panel history` covers retries, shifted matches, and checkpoint
+exhaustion. `--smoke` reduces the larger variable-size cases.
+
+`--panel reuse` requires `InfixQuery`. It compares one-shot and prepared
+infix scoring for 1, 8, 64 and 1,024 distinct targets per query, including
+preparation and destruction once per batch. Times and allocations are per
+target. Peak bytes include the prepared masks; work counts are per batch.
+
+`--panel width` varies the nominal band at a fixed query length, with both
+local and propagating carries. Compare `words / columns` in `--counters`
+runs for actual mean update widths. The `widen` cases exercise multiple
+passes on one profile. `--native` is restricted to this panel. It first
+runs a separate audit build and requires observed AVX-512F score and trace
+execution for both carry cases. Individual passes can still be portable:
+inspect the audit log before attributing results to SIMD. The timing build
+has no audit logging.
+
+- **Time** reports the median of five calibrated batches in ns/call, including
+  result destruction. No heap or work instrumentation is compiled in.
+- **Heap** uses a counting system allocator in the driver only. Allocations
+  (including reallocations) and retained bytes are per call. Peak is the
+  largest additional live allocation total across individual calls. Fixtures
+  and validation are excluded. These are requested bytes, not RSS.
+- **Counters** compiles both sides with `--cfg edlib_counters` and skips
+  sources without the hooks. Counts are totals over the target set. Attempts
+  are Myers passes, not shortcut hits. Word and column updates include
+  projection samples. Trace bytes count payload written; checkpoint bytes
+  count saved blocks retained for the reverse sweep. Recomputed columns are
+  reconstruction passes over a known-score span. Where available, `passes`
+  lists scheduled bounds and word counts in order: `64-2590,321+20579`
+  means a miss at 64 after 2,590 word updates, then a hit at 321 after 20,579.
+  This list excludes sampling and work outside the pass scheduler, so it
+  need not sum to the totals. Never time these builds.
+
+## Portable and native agreement
+
+```sh
+bash tools/differential.sh                 # current portable vs avx512; fallback allowed
+bash tools/differential.sh current native  # require real AVX-512F execution
+bash tools/differential.sh /path/to/pristine-v0.5.1 default
+```
+
+Strict native mode requires runtime support and observed SIMD updates for
+distance, checkpoint and trace passes, including custom equalities. The
+comparison checks scores, ordered endpoints and starts, and independently
+replays paths. Legacy leaf and one-byte split fixtures require exact unit
+operations. Other optimal unit-path differences are reported separately,
+including the 2,048 versus 2,049 repeated-byte tie. Coalesced runs need not
+match the unit path.

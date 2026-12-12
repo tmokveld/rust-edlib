@@ -1,7 +1,8 @@
 use std::mem::size_of;
 
-use crate::aligner::{AlignError, EditOperation, EqualityPair, Run, search_distance};
+use crate::aligner::{AlignError, EditOperation, EqualityPair, Run};
 use crate::kernel::{Band, Profile, Sequence, Trace, distance_global, global, trace_single};
+use crate::search::Budget;
 
 mod cuts;
 
@@ -14,7 +15,8 @@ fn configured_zero_saved_recovery() {
     let q = [b'A'; 8192];
     let t = [b'B'; 8192];
     let pairs = [EqualityPair::new(b'A', b'B')];
-    let (score, runs) = find_global::<Vec<Run>>(&q, &t, &pairs, None, 0)
+    let budget = Budget::global(q.len(), t.len(), None);
+    let (score, runs) = find_global::<Vec<Run>>(&q, &t, &pairs, budget, 0)
         .unwrap()
         .unwrap();
     assert_eq!(score, 0);
@@ -34,7 +36,7 @@ pub(crate) trait Output: Sized {
 
     type Tail;
 
-    fn single(operation: EditOperation, count: usize) -> Self;
+    fn single(operation: EditOperation, count: usize) -> Result<Self, AlignError>;
     fn buffer(m: usize, n: usize, distance: usize) -> Result<Self, AlignError>;
     fn begin_leaf(&mut self) -> (usize, Self::Tail);
     fn finish_leaf(&mut self, first: usize, tail: Self::Tail) -> Result<(), AlignError>;
@@ -55,8 +57,10 @@ impl Output for Vec<EditOperation> {
 
     type Tail = ();
 
-    fn single(operation: EditOperation, count: usize) -> Self {
-        vec![operation; count]
+    fn single(operation: EditOperation, count: usize) -> Result<Self, AlignError> {
+        let mut path = crate::kernel::buffer(count)?;
+        path.resize(count, operation);
+        Ok(path)
     }
 
     fn buffer(m: usize, n: usize, distance: usize) -> Result<Self, AlignError> {
@@ -94,12 +98,12 @@ impl Output for Vec<EditOperation> {
 impl Output for Vec<Run> {
     type Tail = Option<Run>;
 
-    fn single(op: EditOperation, len: usize) -> Self {
-        if len == 0 {
-            Vec::new()
-        } else {
-            vec![Run { op, len }]
+    fn single(op: EditOperation, len: usize) -> Result<Self, AlignError> {
+        let mut runs = crate::kernel::buffer(usize::from(len != 0))?;
+        if len != 0 {
+            runs.push(Run { op, len });
         }
+        Ok(runs)
     }
 
     fn buffer(_: usize, _: usize, _: usize) -> Result<Self, AlignError> {
@@ -263,10 +267,11 @@ pub(crate) fn find_global<O: Output>(
     query: &[u8],
     target: &[u8],
     pairs: &[EqualityPair],
-    limit: Option<usize>,
+    budget: Budget,
     prefix: usize,
 ) -> Result<Option<(usize, O)>, AlignError> {
     let (m, n) = (query.len(), target.len());
+    let limit = budget.cutoff;
     let buffer = |d| {
         let mut output = O::buffer(prefix + m, prefix + n, d)?;
         if prefix != 0 {
@@ -282,7 +287,7 @@ pub(crate) fn find_global<O: Output>(
             return Ok(None);
         }
         if score == 0 {
-            return Ok(Some((0, O::single(EditOperation::Match, prefix + m))));
+            return Ok(Some((0, O::single(EditOperation::Match, prefix + m)?)));
         }
         let mut output = buffer(score)?;
         for Run { op, len } in single.runs() {
@@ -293,46 +298,42 @@ pub(crate) fn find_global<O: Output>(
     // Distance zero has no DP replay to save. Literal equality suffices even
     // with extra equality pairs; differing bytes must still go through Myers.
     if query == target {
-        return Ok(Some((0, O::single(EditOperation::Match, prefix + m))));
+        return Ok(Some((0, O::single(EditOperation::Match, prefix + m)?)));
     }
     let profile = Profile::new(Sequence::new(query), pairs)?;
     let seq = Sequence::new(target);
-    let gap = m.abs_diff(n);
-    let initial = crate::kernel::initial_slack(gap, m.min(n)).min(m.min(n));
-    let first_bound = limit.unwrap_or(gap + initial);
+    let mut blocks = profile.scratch()?;
     if trace_fits(profile.blocks, n) {
         if let Some(k) = limit {
             // A concrete diagonal path (plus the length gap) certifies a hit.
             // A failed certificate says nothing about an alignment with indels
             // or extra equalities: score first, then reconstruct *every* hit.
-            if k == 0 || (k < m.max(n) && diagonal_cost(query, target) > k) {
-                let Some(d) = distance_global(&profile, seq, k, &mut Vec::new()) else {
+            if k == 0 || !diagonal_fits(query, target, k - budget.lower) {
+                let Some(d) = distance_global(&profile, seq, k, &mut blocks) else {
                     return Ok(None);
                 };
+                drop(blocks);
                 let mut output = buffer(d)?;
                 append_alignment(query, target, pairs, d, Some(profile), &mut output)?;
                 return Ok(Some((d, output)));
             }
         }
-        let mut trace = Trace::new(profile.blocks, n)?;
-        let distance = search_distance(m.max(n), limit, |k| {
-            if m.abs_diff(n) > k {
-                return None;
-            }
-            // Failed attempts overwrite this storage, never append to an old pass.
-            trace.blocks.clear();
-            trace.columns.clear();
-            if profile.blocks == 1 {
-                let score = trace_single(&profile, seq, &mut trace) as usize;
-                (score <= k).then_some(score)
-            } else {
-                global(&profile, seq, k, n, Some(&mut trace))?.distance(m, k)
-            }
-        });
+        let mut trace = Trace::leaf(profile.blocks, n)?;
+        let distance = if profile.blocks == 1 {
+            // The complete column recurrence is exact, independently of k.
+            let score = trace_single(&profile, seq, &mut trace) as usize;
+            (score <= budget.ceiling()).then_some(score)
+        } else {
+            budget.trace_leaf(|k| {
+                trace.clear();
+                global(&profile, seq, k, n, &mut blocks, Some(&mut trace))?.distance(m, k)
+            })
+        };
         let Some(d) = distance else { return Ok(None) };
+        drop(blocks);
         drop(profile);
         if d == 0 {
-            return Ok(Some((0, O::single(EditOperation::Match, prefix + m))));
+            return Ok(Some((0, O::single(EditOperation::Match, prefix + m)?)));
         }
         let mut output = buffer(d)?;
         append_traceback(m, n, d, &trace, &mut output)?;
@@ -342,28 +343,39 @@ pub(crate) fn find_global<O: Output>(
     // A long thin band can fit as a single saved trace even when its bounding
     // rectangle cannot. Account for column metadata and cap the allocation
     // before starting. On a miss discard it; do not trace speculative retries.
-    let (width, headroom) = crate::kernel::trace_capacity(&profile, n, first_bound);
+    let first_bound = budget.global_start(None);
+    let capacity = crate::kernel::trace_capacity(&profile, n, first_bound);
     let mut cuts = None;
     let mut single_trace = None;
-    let distance = crate::kernel::search_global(&profile, seq, limit, initial, true, |k| {
-        if k == first_bound && trace_fits(width, n) {
-            let mut trace = Trace::new(width, n).expect("the trace fits the byte budget");
+    let distance = budget.search_global(&profile, seq, None, |k| {
+        // Avoid writing a portable trace on tight misses. A failed cheap
+        // script is inconclusive: still score with the checkpoint plan.
+        // Strip recording keeps its existing admission and rounding policy.
+        if k == first_bound
+            && trace_fits(capacity.words, n)
+            && (capacity.strip_slack.is_some()
+                || limit.is_none_or(|bound| diagonal_fits(query, target, bound - budget.lower)))
+            && let Ok(mut trace) = Trace::new(capacity.words, n)
+        {
             // Only an unbounded first trace may spend the rounding slack. It
             // reserves no additional words; a miss keeps the normal score retry.
-            let k = limit.unwrap_or_else(|| (k + headroom).min(m.max(n)));
-            let d = global(&profile, seq, k, n, Some(&mut trace))?.distance(m, k)?;
+            let k =
+                limit.unwrap_or_else(|| (k + capacity.strip_slack.unwrap_or(0)).min(budget.upper));
+            let d = global(&profile, seq, k, n, &mut blocks, Some(&mut trace))?.distance(m, k)?;
             single_trace = Some(trace);
             Some(d)
         } else {
             cuts.get_or_insert_with(|| cuts::Cuts::new(m, n))
-                .score(&profile, seq, k)
+                .score(&profile, seq, k, &mut blocks)
         }
     });
     let Some(d) = distance else { return Ok(None) };
     if d == 0 {
-        return Ok(Some((0, O::single(EditOperation::Match, prefix + m))));
+        return Ok(Some((0, O::single(EditOperation::Match, prefix + m)?)));
     }
     if let Some(trace) = single_trace {
+        drop(blocks);
+        drop(profile);
         let mut output = buffer(d)?;
         append_traceback(m, n, d, &trace, &mut output)?;
         return Ok(Some((d, output)));
@@ -371,17 +383,28 @@ pub(crate) fn find_global<O: Output>(
     let mut cuts = cuts.unwrap();
     let mut output = buffer(d)?;
     if cuts.is_empty() {
+        drop(blocks);
         append_alignment(query, target, pairs, d, Some(profile), &mut output)?;
     } else {
         drop(profile);
-        cuts.resolve(query, target, pairs, d)?;
+        cuts.resolve(query, target, pairs, d, &mut blocks)?;
+        drop(blocks);
         cuts.append(query, target, pairs, d, (0, 0, 0), &mut output)?;
     }
     Ok(Some((d, output)))
 }
 
-fn diagonal_cost(query: &[u8], target: &[u8]) -> usize {
-    query.len().abs_diff(target.len()) + query.iter().zip(target).filter(|(a, b)| a != b).count()
+// The mandatory gap has already been charged. Compare complete chunks
+// so the mismatch count can vectorize, but stop once the script is too dear.
+fn diagonal_fits(query: &[u8], target: &[u8], mut slack: usize) -> bool {
+    for (a, b) in query.chunks(64).zip(target.chunks(64)) {
+        let edits = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        if edits > slack {
+            return false;
+        }
+        slack -= edits;
+    }
+    true
 }
 
 /// Reconstructs an optimal global path for the selected query/target span.
@@ -412,15 +435,7 @@ fn operation_buffer(m: usize, n: usize, distance: usize) -> Result<Vec<EditOpera
         .max(n)
         .checked_add(excess / 2)
         .ok_or(AlignError::InputTooLong)?;
-    checked_allocation::<EditOperation>(capacity)?;
-    Ok(Vec::with_capacity(capacity))
-}
-
-fn checked_allocation<T>(count: usize) -> Result<(), AlignError> {
-    match count.checked_mul(size_of::<T>()) {
-        Some(bytes) if bytes <= isize::MAX as usize => Ok(()),
-        _ => Err(AlignError::InputTooLong),
-    }
+    crate::kernel::buffer(capacity)
 }
 
 /// `profile`, when present, is the forward profile of exactly `query` and
@@ -448,12 +463,13 @@ fn append_alignment<O: Output>(
     // A one-column matrix cannot be divided further. Its trace is linear in
     // the query even when it exceeds the usual small-trace memory threshold.
     if target.len() == 1 || trace_fits(blocks, target.len()) {
+        count!(recomputed_columns: target.len());
         let profile = match profile {
             Some(profile) => profile,
             None => Profile::new(Sequence::new(query), pairs)?,
         };
         debug_assert_eq!(profile.len, query.len());
-        let mut trace = Trace::new(blocks, target.len())?;
+        let mut trace = Trace::leaf(blocks, target.len())?;
         let score = if blocks == 1 {
             Some(trace_single(&profile, Sequence::new(target), &mut trace))
         } else {
@@ -462,6 +478,7 @@ fn append_alignment<O: Output>(
                 Sequence::new(target),
                 distance,
                 target.len(),
+                &mut profile.scratch()?,
                 Some(&mut trace),
             )
             .expect("a known optimal path must remain in the global band")
@@ -501,9 +518,8 @@ fn trace_fits(blocks: usize, columns: usize) -> bool {
 }
 
 fn trace_fits_budget(blocks: usize, columns: usize, budget: usize) -> bool {
-    // Trace stores compact active blocks, but using the full-width upper bound
-    // keeps its allocation bounded without depending on the eventual band.
-    // Rust's isize scores/ranges make this threshold differ slightly from C.
+    // This logical leaf threshold also fixes the legacy split tie rules.
+    // Charge the original index even for physically implicit one-word columns.
     size_of::<crate::kernel::Block>()
         .checked_mul(blocks)
         .and_then(|bytes| bytes.checked_add(size_of::<(usize, std::ops::Range<usize>)>()))
@@ -573,9 +589,20 @@ fn split(
         None => Profile::new(Sequence::new(query), pairs)?,
     };
     let middle = target.len() / 2;
+    count!(recomputed_columns: target.len());
     // Keep the full target length: pruning depends on the far endpoint.
-    let left = global(&profile, Sequence::new(target), distance, middle, None)
-        .expect("a known optimal path must cross the forward split column");
+    // Even one-word split passes retain their column for split_rows.
+    let mut forward_blocks = crate::kernel::buffer(profile.blocks)?;
+    let mut reverse_blocks = crate::kernel::buffer(profile.blocks)?;
+    let left = global(
+        &profile,
+        Sequence::new(target),
+        distance,
+        middle,
+        &mut forward_blocks,
+        None,
+    )
+    .expect("a known optimal path must cross the forward split column");
     drop(profile);
     let reverse_profile = Profile::new(Sequence::reversed(query), pairs)?;
     let right = global(
@@ -583,21 +610,17 @@ fn split(
         Sequence::reversed(target),
         distance,
         target.len() - middle,
+        &mut reverse_blocks,
         None,
     )
     .expect("a known optimal path must cross the reverse split column");
     drop(reverse_profile);
 
-    Ok(split_rows(
-        query.len(),
-        target.len(),
-        middle,
-        distance,
-        left.band(),
-        right.band(),
+    Ok(
+        split_rows(query.len(), target.len(), middle, distance, left, right)
+            .next()
+            .expect("an optimum crosses the retained split columns"),
     )
-    .next()
-    .expect("an optimum crosses the retained split columns"))
 }
 
 fn split_rows<'a>(

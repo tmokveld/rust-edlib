@@ -1,5 +1,5 @@
-use crate::aligner::{AlignError, EqualityPair};
-use std::{mem::size_of, ops::Range};
+use crate::aligner::{AlignError, EqualityPair, inclusive_end};
+use std::ops::Range;
 
 #[cfg(all(
     feature = "avx512",
@@ -9,16 +9,12 @@ use std::{mem::size_of, ops::Range};
 #[allow(unsafe_code)]
 mod avx512;
 
-pub(crate) fn check_buffer<T>(len: usize) -> Result<(), AlignError> {
-    len.checked_mul(size_of::<T>())
-        .filter(|&n| n <= isize::MAX as usize)
-        .map(|_| ())
-        .ok_or(AlignError::InputTooLong)
-}
-
-/// Initial budget above the mandatory gap for unbounded score-only searches.
-pub(crate) fn initial_slack(gap: usize, overlap: usize) -> usize {
-    (gap.min(overlap) / 4).max(64)
+pub(crate) fn buffer<T>(len: usize) -> Result<Vec<T>, AlignError> {
+    let mut storage = Vec::new();
+    storage
+        .try_reserve_exact(len)
+        .map_err(|_| AlignError::InputTooLong)?;
+    Ok(storage)
 }
 
 /// Reversed traversal without copying input bytes.
@@ -66,53 +62,92 @@ pub(crate) struct Profile {
 }
 
 impl Profile {
-    // Keep construction in the caller: out-of-line Result returns copied the
-    // profile index twice in short alignments (see results/profile-short).
     #[inline(always)]
     pub fn new(query: Sequence<'_>, pairs: &[EqualityPair]) -> Result<Self, AlignError> {
+        Self::build::<true>(query, pairs)
+    }
+
+    // Anchored scoring tracks the last real row and leaves all higher bits zero.
+    #[inline(always)]
+    pub fn anchored<const REVERSE: bool>(bytes: &[u8]) -> Result<Self, AlignError> {
+        Self::build::<false>(
+            Sequence {
+                bytes,
+                reverse: REVERSE,
+            },
+            &[],
+        )
+    }
+
+    // Keep construction in the caller: out-of-line Result returns copied the
+    // profile index twice in short alignments.
+    #[inline(always)]
+    fn build<const WILDCARDS: bool>(
+        query: Sequence<'_>,
+        pairs: &[EqualityPair],
+    ) -> Result<Self, AlignError> {
+        count!(profiles: 1);
         let blocks = query.len().div_ceil(64);
         let mut indices = [0u16; 256];
         let mut rows = 1;
-        let mut add = |byte: u8| {
-            if indices[byte as usize] == 0 {
-                indices[byte as usize] = rows as u16;
-                rows += 1;
+        let add = |id: &mut u16, rows: &mut usize| {
+            if *id == 0 {
+                *id = *rows as u16;
+                *rows += 1;
             }
         };
+        // Row IDs are independent of traversal direction. Indexed traversal
+        // measured faster than slice iteration on arm64 with rustc 1.89.
         for i in 0..query.len() {
-            add(query.at(i));
+            add(&mut indices[query.bytes[i] as usize], &mut rows);
         }
+        // Only original IDs can introduce a partner. In particular, adding
+        // B for A=B must not admit C through a subsequent B=C.
+        let original = 1..rows as u16;
+        let mut extend = false;
         for pair in pairs {
-            add(pair.first);
-            add(pair.second);
+            let (a, b) = (pair.first as usize, pair.second as usize);
+            let partner = if original.contains(&indices[a]) {
+                b
+            } else if original.contains(&indices[b]) {
+                a
+            } else {
+                continue;
+            };
+            extend = true;
+            add(&mut indices[partner], &mut rows);
         }
         let size = blocks.checked_mul(rows).ok_or(AlignError::InputTooLong)?;
-        let mut words = Vec::new();
-        words
-            .try_reserve_exact(size)
-            .map_err(|_| AlignError::InputTooLong)?;
-        words.resize(size, 0);
-        // Row IDs below `rows` need `bits` bits. Tiny alphabets use bit planes
-        // in registers; others scatter. The scatter's read-modify-write chains
-        // serialize through memory whenever a symbol repeats closely.
-        let bits = usize::BITS - (rows - 1).leading_zeros();
-        match bits {
-            1 => Self::planes::<1>(&mut words, &indices, blocks, rows, query),
-            2 => Self::planes::<2>(&mut words, &indices, blocks, rows, query),
-            3 => Self::planes::<3>(&mut words, &indices, blocks, rows, query),
-            _ => {
-                for i in 0..query.len() {
-                    words[indices[query.at(i) as usize] as usize * blocks + i / 64] |=
-                        1u64 << (i % 64);
+        let mut words = buffer(size)?;
+        let used = query.len() % 64;
+        if original.len() == 1 {
+            // The sole symbol and its direct partners match every real
+            // position. Only the unknown row is empty, even in reverse.
+            words.resize(blocks, 0);
+            words.resize(size, u64::MAX);
+            if !WILDCARDS && used != 0 {
+                // Anchored profiles have no extra equality partners.
+                words[size - 1] = (1 << used) - 1;
+            }
+        } else {
+            words.resize(size, 0);
+            // Small row IDs fit in register bit planes. Scatter otherwise.
+            match rows {
+                3..=4 => Self::planes::<2>(&mut words, &indices, blocks, rows, query),
+                5..=8 => Self::planes::<3>(&mut words, &indices, blocks, rows, query),
+                _ => {
+                    for i in 0..query.len() {
+                        words[indices[query.at(i) as usize] as usize * blocks + i / 64] |=
+                            1u64 << (i % 64);
+                    }
                 }
             }
-        }
-        if !pairs.is_empty() {
-            Self::add_equalities(&mut words, &indices, blocks, query, pairs);
+            if extend {
+                Self::add_equalities(&mut words, &indices, blocks, query, pairs);
+            }
         }
         // A suffix of wildcard padding cannot influence any real query row.
-        let used = query.len() % 64;
-        if used != 0 {
+        if WILDCARDS && used != 0 {
             let padding = u64::MAX << used;
             for row in words.chunks_exact_mut(blocks) {
                 row[blocks - 1] |= padding;
@@ -186,10 +221,24 @@ impl Profile {
         }
     }
 
+    /// Score passes and full leaves keep a single word in registers.
+    pub fn scratch(&self) -> Result<Vec<Block>, AlignError> {
+        buffer(if self.blocks == 1 { 0 } else { self.blocks })
+    }
+
     #[inline]
     fn row(&self, symbol: u8) -> &[u64] {
         let offset = self.indices[symbol as usize] as usize * self.blocks;
         &self.words[offset..offset + self.blocks]
+    }
+
+    #[inline]
+    pub fn width(&self, block: usize) -> usize {
+        if block < self.len / 64 {
+            64
+        } else {
+            self.len % 64
+        }
     }
 }
 
@@ -256,7 +305,7 @@ impl Block {
 #[derive(Clone, Copy)]
 pub(crate) struct Deltas {
     p: u64,
-    pub(crate) m: u64,
+    m: u64,
 }
 
 impl Deltas {
@@ -264,7 +313,7 @@ impl Deltas {
     pub(crate) const ANCHORED: Self = Self { p: 1, m: 0 };
 
     #[inline]
-    pub(crate) fn value(self) -> isize {
+    fn value(self) -> isize {
         self.p as isize - self.m as isize
     }
 }
@@ -285,7 +334,7 @@ pub(super) fn horizontal(eq: u64, pv: u64, mv: u64) -> (u64, u64) {
 /// delivers it directly to the next half; bits 63 and 127 still give the
 /// two separate bottom-score deltas needed by pruning and traceback.
 #[inline]
-pub(crate) fn advance_words(blocks: &mut [Block], row: &[u64], carry: &mut Deltas) -> isize {
+fn advance_words(blocks: &mut [Block], row: &[u64], carry: &mut Deltas) -> isize {
     debug_assert_eq!(blocks.len(), row.len());
     let join = |a: u64, b: u64| u128::from(a) | (u128::from(b) << 64);
     let mut pairs = blocks.chunks_exact_mut(2);
@@ -337,29 +386,6 @@ fn advance_single<const FREE: bool>(
     *mv = ph & xv;
 }
 
-pub(crate) struct Column {
-    blocks: Vec<Block>,
-    first: usize,
-    last: usize,
-}
-
-impl Column {
-    pub fn band(&self) -> Band<'_> {
-        Band {
-            first: self.first,
-            blocks: &self.blocks[self.first..=self.last],
-        }
-    }
-
-    pub fn value(&self, row: usize) -> Option<isize> {
-        self.band().value(row)
-    }
-
-    pub fn distance(&self, row: usize, k: usize) -> Option<usize> {
-        self.band().distance(row, k)
-    }
-}
-
 /// A borrowed active column, in absolute block coordinates.
 #[derive(Clone, Copy)]
 pub(crate) struct Band<'a> {
@@ -373,30 +399,54 @@ impl Band<'_> {
         self.blocks.get(b).map(|block| block.value((row - 1) % 64))
     }
 
-    fn distance(self, row: usize, k: usize) -> Option<usize> {
+    pub fn distance(self, row: usize, k: usize) -> Option<usize> {
         self.value(row)
             .filter(|&s| s <= k as isize)
             .map(|s| s as usize)
     }
 }
 
-/// Saved active blocks and their absolute row ranges, one entry per target column.
+/// Saved active blocks. A complete one-word trace has implicit column
+/// addresses: column j (1-based) is block zero at offset j - 1.
 pub(crate) struct Trace {
-    pub blocks: Vec<Block>,
-    pub columns: Vec<(usize, Range<usize>)>,
+    blocks: Vec<Block>,
+    columns: Vec<(usize, Range<usize>)>,
 }
 
 impl Trace {
+    pub fn leaf(blocks: usize, columns: usize) -> Result<Self, AlignError> {
+        if blocks == 1 {
+            Ok(Self {
+                blocks: buffer(columns)?,
+                columns: Vec::new(),
+            })
+        } else {
+            Self::new(blocks, columns)
+        }
+    }
+
     pub fn new(max_blocks: usize, columns: usize) -> Result<Self, AlignError> {
         let count = max_blocks
             .checked_mul(columns)
             .ok_or(AlignError::InputTooLong)?;
-        check_buffer::<Block>(count)?;
-        check_buffer::<(usize, Range<usize>)>(columns)?;
         Ok(Self {
-            blocks: Vec::with_capacity(count),
-            columns: Vec::with_capacity(columns),
+            blocks: buffer(count)?,
+            columns: buffer(columns)?,
         })
+    }
+
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.columns.clear();
+    }
+
+    #[inline]
+    fn column(&self, col: usize) -> (usize, Range<usize>) {
+        if self.columns.is_empty() {
+            (0, col - 1..col)
+        } else {
+            self.columns[col - 1].clone()
+        }
     }
 
     /// Scores at a positive row and the row above it in one saved column.
@@ -405,9 +455,9 @@ impl Trace {
         if col == 0 {
             return (Some(row as isize), Some(row as isize - 1));
         }
-        let (first, range) = &self.columns[col - 1];
+        let (first, range) = self.column(col);
         let block = |b: usize| {
-            (*first..*first + range.len())
+            (first..first + range.len())
                 .contains(&b)
                 .then(|| &self.blocks[range.start + b - first])
         };
@@ -432,7 +482,7 @@ impl Trace {
     /// On a retained traceback cell, a positive vertical delta means the cell
     /// above costs one less. Avoid decoding that score with two popcounts.
     pub fn can_insert(&self, row: usize, col: usize) -> bool {
-        let (first, range) = &self.columns[col - 1];
+        let (first, range) = self.column(col);
         let local = (row - 1) / 64 - first;
         // At a block boundary the predecessor may have been pruned. Row zero
         // is the implicit matrix boundary and is always available.
@@ -443,26 +493,26 @@ impl Trace {
     }
 
     fn push(&mut self, band: Band<'_>) {
+        count!(trace_bytes: size_of_val(band.blocks) + size_of::<(usize, Range<usize>)>());
         let start = self.blocks.len();
+        debug_assert!(start + band.blocks.len() <= self.blocks.capacity());
         self.blocks.extend_from_slice(band.blocks);
         self.columns.push((band.first, start..self.blocks.len()));
     }
 }
 
-/// The traced `global` for a one-block query, with the exact optimal distance
-/// as its bound. With one block, any band shrink in `global` empties the band
-/// and fails, which a known optimal path rules out. So every column retains
-/// exactly block zero, and band arithmetic, strong reductions and slice copies
-/// cannot change the trace. This records the identical blocks and column
-/// ranges and returns the final score.
+/// No band decisions are needed: every column of a successful one-word
+/// trace retains exactly block zero. Return the exact last real row.
 pub(crate) fn trace_single(profile: &Profile, target: Sequence<'_>, trace: &mut Trace) -> isize {
+    count!(
+        attempts: 1, columns: target.len(), words: target.len(),
+        trace_bytes: target.len() * size_of::<Block>(),
+    );
     debug_assert_eq!(profile.blocks, 1);
     let mut block = Block::new(64);
     for c in 0..target.len() {
         block.advance(profile.row(target.at(c))[0], Deltas::ANCHORED, 63);
-        let start = trace.blocks.len();
         trace.blocks.push(block);
-        trace.columns.push((0, start..start + 1));
     }
     block.value(profile.len - 1)
 }
@@ -478,9 +528,11 @@ pub(crate) fn distance_global(
     }
 
     if profile.len <= 64 {
+        count!(attempts: 1);
         let (mut pv, mut mv, mut score) = (u64::MAX, 0, profile.len as isize);
         let high = 1 << (profile.len - 1);
         for c in 0..target.len() {
+            count!(columns: 1, words: 1);
             advance_single::<false>(
                 profile.row(target.at(c))[0],
                 high,
@@ -496,7 +548,7 @@ pub(crate) fn distance_global(
         return (score <= k as isize).then_some(score as usize);
     }
 
-    let active = global_band::<false>(
+    global_band::<false>(
         profile,
         target,
         k,
@@ -505,90 +557,130 @@ pub(crate) fn distance_global(
         "distance",
         usize::MAX,
         |_, _| usize::MAX,
-    )?;
-    Band {
-        first: active.start,
-        blocks: &blocks[active],
-    }
+    )?
     .distance(profile.len, k)
 }
 
 /// NW band restricted by both accumulated cost and mandatory remaining length
 /// imbalance. `stop` may be an interior column for Hirschberg, but `target.len`
 /// remains the full dimension: pruning must not mistake the midpoint for an end.
-pub(crate) fn global(
+pub(crate) fn global<'a>(
     profile: &Profile,
     target: Sequence<'_>,
     bound: usize,
     stop: usize,
+    blocks: &'a mut Vec<Block>,
     trace: Option<&mut Trace>,
-) -> Option<Column> {
+) -> Option<Band<'a>> {
     match trace {
-        Some(trace) => collect::<true>(profile, target, bound, stop, "trace", 1, |col, band| {
-            trace.push(band);
-            col + 1
-        }),
-        None => collect::<false>(profile, target, bound, stop, "split", usize::MAX, |_, _| {
-            usize::MAX
-        }),
+        Some(trace) => global_band::<true>(
+            profile,
+            target,
+            bound,
+            stop,
+            blocks,
+            "trace",
+            1,
+            |col, band| {
+                trace.push(band);
+                col + 1
+            },
+        ),
+        None => global_band::<false>(
+            profile,
+            target,
+            bound,
+            stop,
+            blocks,
+            "split",
+            usize::MAX,
+            |_, _| usize::MAX,
+        ),
     }
 }
 
-/// Allocation bound in words per column and extra edit budget covered by
-/// word rounding. The portable band uses its full width and no extra budget.
-pub(crate) fn trace_capacity(profile: &Profile, n: usize, k: usize) -> (usize, usize) {
+pub(crate) struct TraceCapacity {
+    pub words: usize,
+    /// Extra edits covered by strip rounding. None for column-at-a-time
+    /// recording; a strip may also have exactly zero slack.
+    pub strip_slack: Option<usize>,
+}
+
+pub(crate) fn trace_capacity(profile: &Profile, n: usize, k: usize) -> TraceCapacity {
     #[cfg(all(
         feature = "avx512",
         target_arch = "x86_64",
         target_pointer_width = "64"
     ))]
-    if profile.blocks > 1 && n >= 16 && avx512::Kernel::detect().is_some() {
-        return avx512::trace_capacity(profile, k);
-    }
-    let _ = (n, k);
-    (profile.blocks, 0)
-}
-
-/// Bounded calls get one exact pass. Otherwise grow the budget above the
-/// mandatory gap. Samples only schedule exact passes; neither a score nor a
-/// cutoff miss is ever inferred from the sampled windows.
-pub(crate) fn search_global<T>(
-    profile: &Profile,
-    target: Sequence<'_>,
-    limit: Option<usize>,
-    first_slack: usize,
-    mut sample: bool,
-    mut pass: impl FnMut(usize) -> Option<T>,
-) -> Option<T> {
-    if let Some(k) = limit {
-        return pass(k);
-    }
-    let overlap = profile.len.min(target.len());
-    let gap = profile.len.abs_diff(target.len());
-    let mut slack = first_slack.min(overlap);
-    loop {
-        let hit = pass(gap + slack);
-        if hit.is_some() || slack == overlap {
-            return hit;
-        }
-        // A zero-slack user hint can miss. Seed doubling from one edit,
-        // not the length gap; hinted searches never request sampling.
-        let doubled = slack.max(1).saturating_mul(2).min(overlap);
-        slack = if sample {
-            sample = false;
-            doubled
-                .max(retry_projection(profile, target, slack, doubled))
-                .min(overlap)
-        } else {
-            doubled
+    if let Some(kernel) = avx512::Kernel::select(profile, n) {
+        let (words, slack) = kernel.trace_capacity(profile, k);
+        return TraceCapacity {
+            words,
+            strip_slack: Some(slack),
         };
     }
+    let _ = n;
+    // In column j, let r and R be the bottom rows of the first and last
+    // retained words (including padding). Scores are at least |row - j|.
+    // The two cheap edge tests in global_band therefore imply
+    //   2r >= 2j + m - n - k,   2R <= 2j + m - n + k + 127.
+    // Strong pruning only shrinks this interval. R-r is a multiple of 64,
+    // so at most ceil(k/64) words follow the first, even on a failed pass.
+    TraceCapacity {
+        words: profile.blocks.min(1 + k.div_ceil(64)),
+        strip_slack: None,
+    }
+}
+
+// Compare fixed windows using the existing profile. A projected edit rate
+// includes headroom but is never a bound: the windows may not even align.
+fn project<const WORDS: usize>(
+    profile: &Profile,
+    target: Sequence<'_>,
+    first_word: usize,
+    start: usize,
+) -> usize {
+    let window = 64 * WORDS;
+    count!(columns: window, words: window * WORDS);
+    let mut blocks: [Block; WORDS] = std::array::from_fn(|i| Block::new(((i + 1) * 64) as isize));
+    for c in start..start + window {
+        let row = profile.row(target.at(c));
+        let mut carry = Deltas::ANCHORED;
+        advance_words(
+            &mut blocks,
+            &row[first_word..first_word + WORDS],
+            &mut carry,
+        );
+    }
+    let overlap = profile.len.min(target.len());
+    let edits = blocks[WORDS - 1].score as usize;
+    let rate = edits + edits.div_ceil(4);
+    (overlap / window)
+        .saturating_mul(rate)
+        .saturating_add((overlap % window * rate).div_ceil(window))
+}
+
+/// Center a sample in each input, rounding both starts back by the same
+/// amount to keep the query word-aligned.
+pub(crate) fn center_projection<const WORDS: usize>(
+    profile: &Profile,
+    target: Sequence<'_>,
+) -> usize {
+    let window = 64 * WORDS;
+    debug_assert!(profile.len.min(target.len()) >= window + 128);
+    let center = (profile.len - window) / 2;
+    project::<WORDS>(
+        profile,
+        target,
+        center / 64,
+        (target.len() - window) / 2 - center % 64,
+    )
 }
 
 /// Compare word-aligned windows in the existing equality profile. At the far
 /// end, skip the same number of trailing bytes in both inputs so their ends
 /// stay aligned even for unequal lengths. No new profile or heap storage.
-fn retry_projection(
+pub(crate) fn retry_projection(
     profile: &Profile,
     target: Sequence<'_>,
     slack: usize,
@@ -601,43 +693,24 @@ fn retry_projection(
     if overlap < 4 * WINDOW || profile.len.abs_diff(n) >= overlap / 4 || doubled == overlap {
         return doubled;
     }
-    let estimate = |first_word: usize, start: usize| {
-        let mut blocks: [Block; WORDS] =
-            std::array::from_fn(|i| Block::new(((i + 1) * 64) as isize));
-        for c in start..start + WINDOW {
-            let row = profile.row(target.at(c));
-            let mut carry = Deltas::ANCHORED;
-            advance_words(
-                &mut blocks,
-                &row[first_word..first_word + WORDS],
-                &mut carry,
-            );
-        }
-        // Fixed endpoints can disagree with a global alignment. Project the
-        // local distance with some headroom, not as a certified lower bound.
-        let edits = blocks[WORDS - 1].score as usize;
-        let rate = edits + edits.div_ceil(4);
-        (overlap / WINDOW)
-            .saturating_mul(rate)
-            .saturating_add((overlap % WINDOW * rate).div_ceil(WINDOW))
-    };
-    let prefix = estimate(0, 0);
+    let prefix = project::<WORDS>(profile, target, 0, 0);
     let single = slack.saturating_mul(4);
     if prefix <= single {
         return prefix;
     }
-    let suffix = estimate(profile.len / 64 - WORDS, n - profile.len % 64 - WINDOW);
+    let suffix = project::<WORDS>(
+        profile,
+        target,
+        profile.len / 64 - WORDS,
+        n - profile.len % 64 - WINDOW,
+    );
     let ends = single.max(prefix.min(suffix)).min(overlap);
     let pair = single.saturating_mul(4);
     if ends <= pair {
         return ends;
     }
 
-    // Center the third window in each input, rounding both starts back by
-    // the same amount to keep the query word-aligned. The four-window
-    // minimum leaves room on both sides even after rounding.
-    let center = (profile.len - WINDOW) / 2;
-    let middle = estimate(center / 64, (n - WINDOW) / 2 - center % 64);
+    let middle = center_projection::<WORDS>(profile, target);
     // Only the part supported by all three estimates can exceed 16x.
     // Even if every sample is an outlier, slack on a miss was < D - gap.
     pair.max(ends.min(middle)).min(pair.saturating_mul(4))
@@ -645,87 +718,82 @@ fn retry_projection(
 
 /// Visit the requested one-based column. The consumer supplies its next site
 /// (or usize::MAX when done), so a tiled backend need not materialize others.
-pub(crate) fn global_recording(
+pub(crate) fn global_recording<'a>(
     profile: &Profile,
     target: Sequence<'_>,
     bound: usize,
     stop: usize,
+    blocks: &'a mut Vec<Block>,
     next: usize,
     record: impl FnMut(usize, Band<'_>) -> usize,
-) -> Option<Column> {
-    collect::<false>(profile, target, bound, stop, "checkpoint", next, record)
-}
-
-fn collect<const RECORD: bool>(
-    profile: &Profile,
-    target: Sequence<'_>,
-    bound: usize,
-    stop: usize,
-    purpose: &'static str,
-    next: usize,
-    record: impl FnMut(usize, Band<'_>) -> usize,
-) -> Option<Column> {
-    let mut blocks = Vec::new();
-    let active = global_band::<RECORD>(
+) -> Option<Band<'a>> {
+    global_band::<false>(
         profile,
         target,
         bound,
         stop,
-        &mut blocks,
-        purpose,
+        blocks,
+        "checkpoint",
         next,
         record,
-    )?;
-    Some(Column {
-        blocks,
-        first: active.start,
-        last: active.end - 1,
-    })
+    )
 }
 
-fn global_band<const RECORD: bool>(
+fn global_band<'a, const RECORD: bool>(
     profile: &Profile,
     target: Sequence<'_>,
     bound: usize,
     stop: usize,
-    blocks: &mut Vec<Block>,
+    blocks: &'a mut Vec<Block>,
     _purpose: &'static str,
     mut next: usize,
     mut record: impl FnMut(usize, Band<'_>) -> usize,
-) -> Option<Range<usize>> {
+) -> Option<Band<'a>> {
     let (m, n, count) = (profile.len as isize, target.len() as isize, profile.blocks);
     if profile.len.abs_diff(target.len()) > bound {
         return None;
     }
+    count!(attempts: 1);
     #[cfg(all(
         feature = "avx512",
         target_arch = "x86_64",
         target_pointer_width = "64"
     ))]
-    if count > 1 && stop >= 16 {
-        if let Some(kernel) = avx512::Kernel::detect() {
-            return kernel
-                .run::<RECORD>(profile, target, bound, stop, blocks, _purpose, next, record);
-        }
+    if let Some(kernel) = avx512::Kernel::select(profile, stop) {
+        let active =
+            kernel.run::<RECORD>(profile, target, bound, stop, blocks, _purpose, next, record)?;
+        return Some(Band {
+            first: active.start,
+            blocks: &blocks[active],
+        });
     }
 
     let mut k = bound.min(profile.len.max(target.len())) as isize;
     let padding = count as isize * 64 - m;
     let mut first = 0;
     let mut end = count.min(((k.min((k + m - n) / 2) + 1) as usize).div_ceil(64));
-    // A retry reuses this column. Reset only its initial band; when the
-    // recurrence admits another block it overwrites that slot before use.
-    let initial = |b: usize| Block::new((b as isize + 1) * 64);
-    if blocks.len() == count {
-        for (b, block) in blocks[..end].iter_mut().enumerate() {
-            *block = initial(b);
-        }
-    } else {
-        *blocks = (0..count).map(initial).collect();
+    // At column j the score at row r is at least r-j. Substitution in
+    // the opening test gives r <= j + (k+m-n)/2 + 63 for the old bottom.
+    // Include the newly admitted word, but never touch rows beyond the
+    // reachable part of a split column. Retries reuse initialized storage.
+    let reach = count.min(1 + (stop + ((k + m - n) / 2) as usize).div_ceil(64));
+    if blocks.len() < reach {
+        blocks.resize(
+            reach,
+            Block {
+                p: 0,
+                m: 0,
+                score: 0,
+            },
+        );
     }
     let blocks = blocks.as_mut_slice();
+    for (b, block) in blocks[..end].iter_mut().enumerate() {
+        *block = Block::new((b as isize + 1) * 64);
+    }
 
     for c in 0..stop {
+        count!(columns: 1, words: end - first);
         let row = profile.row(target.at(c));
         let mut carry = Deltas::ANCHORED;
         // The last block's score stays in a register: the band checks below
@@ -741,6 +809,7 @@ fn global_band<const RECORD: bool>(
         // Whole-block bounds deliberately allow up to 63 extra rows. Every
         // 2048 columns, exact edge-cell bounds recover that slack.
         if end < count && end as isize * 64 - 1 <= k - last_score + 126 - n + c + m {
+            count!(words: 1);
             let mut block = Block::new(last_score + 64 - carry.value());
             block.advance(row[end], carry, 63);
             last_score = block.score;
@@ -810,12 +879,15 @@ fn global_band<const RECORD: bool>(
         }
     }
 
-    Some(first..end)
+    Some(Band {
+        first,
+        blocks: &blocks[first..end],
+    })
 }
 
 enum SemiEnds<'a> {
     ScoreOnly,
-    All(&'a mut Vec<isize>),
+    All(&'a mut Vec<isize>, &'a mut Result<(), AlignError>),
     First(&'a mut usize),
     LastAnchored(&'a mut usize),
 }
@@ -829,22 +901,26 @@ struct SemiBest<'a> {
 impl SemiBest<'_> {
     /// Record an admissible score. Only searches with no more relevant ties stop at zero.
     #[inline]
-    fn report(&mut self, score: isize, end: isize) -> bool {
+    fn report(&mut self, score: isize, offset: usize) -> bool {
         if score > self.k {
             return false;
         }
         self.distance = Some(score as usize);
         match &mut self.ends {
-            SemiEnds::All(ends) => {
+            SemiEnds::All(ends, storage) => {
                 if score < self.k {
                     ends.clear();
                 }
-                ends.push(end);
+                if ends.len() == ends.capacity() && ends.try_reserve(1).is_err() {
+                    **storage = Err(AlignError::InputTooLong);
+                    return true;
+                }
+                ends.push(inclusive_end(offset));
                 self.k = score;
                 false
             }
             SemiEnds::First(consumed) => {
-                **consumed = (end + 1) as usize;
+                **consumed = offset;
                 if score == 0 {
                     return true;
                 }
@@ -852,7 +928,7 @@ impl SemiBest<'_> {
                 false
             }
             SemiEnds::LastAnchored(consumed) => {
-                **consumed = (end + 1) as usize;
+                **consumed = offset;
                 self.k = score;
                 score == 0 // A zero-cost anchored match has exactly one length.
             }
@@ -876,8 +952,9 @@ fn semi_single<const FREE: bool>(
         if !FREE && c >= profile.len + best.k as usize {
             break;
         }
+        count!(columns: 1, words: 1);
         advance_single::<FREE>(profile.row(symbol)[0], high, &mut pv, &mut mv, &mut score);
-        if best.report(score, c as isize) {
+        if best.report(score, c + 1) {
             break;
         }
     }
@@ -888,17 +965,49 @@ pub(crate) fn semiglobal(
     target: impl Iterator<Item = u8>,
     bound: usize,
     free: bool,
-    ends: Option<&mut Vec<isize>>,
     blocks: &mut Vec<Block>,
 ) -> Option<usize> {
-    let ends = match ends {
-        Some(ends) => {
-            ends.clear();
-            SemiEnds::All(ends)
-        }
-        None => SemiEnds::ScoreOnly,
-    };
-    semi_search(profile, target, bound, free, ends, blocks)
+    semi_search(profile, target, bound, free, SemiEnds::ScoreOnly, blocks)
+}
+
+// For nonempty inputs Edlib observes the empty prefix only via the padding
+// of a partial word. This affects reported ends, never the mathematical score.
+fn reports_origin(m: usize) -> bool {
+    m % 64 != 0
+}
+
+pub(crate) fn semiglobal_all(
+    profile: &Profile,
+    target: &[u8],
+    bound: usize,
+    free: bool,
+    ends: &mut Vec<isize>,
+    blocks: &mut Vec<Block>,
+) -> Result<Option<usize>, AlignError> {
+    ends.clear();
+    let mut storage = Ok(());
+    let m = profile.len;
+    // Every infix end admits the empty span at cost m. Seek a strict
+    // improvement before allocating space for potentially temporary ties.
+    // Prefix alignment has no such guarantee at each end.
+    let defer_empty = free && bound >= m;
+    let score = semi_search(
+        profile,
+        target.iter().copied(),
+        if defer_empty { m - 1 } else { bound },
+        free,
+        SemiEnds::All(ends, &mut storage),
+        blocks,
+    );
+    storage?;
+    if defer_empty && score.is_none() {
+        let first = usize::from(!reports_origin(m));
+        ends.try_reserve_exact(target.len() + 1 - first)
+            .map_err(|_| AlignError::InputTooLong)?;
+        ends.extend((first..=target.len()).map(inclusive_end));
+        return Ok(Some(m));
+    }
+    Ok(score)
 }
 
 /// Score and first optimal exclusive end, including the empty prefix.
@@ -948,15 +1057,16 @@ fn semi_search(
     ends: SemiEnds<'_>,
     blocks: &mut Vec<Block>,
 ) -> Option<usize> {
+    count!(attempts: 1);
     let mut best = SemiBest {
         k: bound.min(profile.len) as isize,
         distance: None,
         ends,
     };
-    // Edlib omits boundary zero for a whole-word query and a nonempty target.
-    // That reporting convention does not exclude the empty substring as a score.
-    if profile.len % 64 != 0 || !matches!(best.ends, SemiEnds::All(_)) {
-        best.report(profile.len as isize, -1);
+    if (reports_origin(profile.len) || !matches!(best.ends, SemiEnds::All(..)))
+        && best.report(profile.len as isize, 0)
+    {
+        return best.distance;
     }
     if profile.len <= 64 {
         if free {
@@ -970,6 +1080,49 @@ fn semi_search(
     best.distance
 }
 
+/// Advance one semiglobal column and return the exclusive bottom block.
+/// The caller owns pruning of the leading edge (free starts must keep row
+/// zero), periodic reductions, and the meaning of a last-row hit.
+#[inline(always)]
+pub(crate) fn advance_semi(
+    profile: &Profile,
+    symbol: u8,
+    blocks: &mut Vec<Block>,
+    first: usize,
+    k: isize,
+    mut carry: Deltas,
+) -> usize {
+    let mut end = blocks.len();
+    count!(columns: 1, words: end - first);
+    let row = profile.row(symbol);
+    let full = profile.len / 64;
+    let full_end = end.min(full);
+    let bottom = advance_words(
+        &mut blocks[first..full_end],
+        &row[first..full_end],
+        &mut carry,
+    );
+    if end > full {
+        // Score the last real row directly, regardless of profile padding.
+        blocks[full].advance(row[full], carry, profile.len % 64 - 1);
+    }
+    if end < profile.blocks && bottom - carry.value() <= k && (row[end] & 1 != 0 || carry.m != 0) {
+        // A match or a -1 carry opens the next word. Its previous column
+        // consists of deletions from the preceding bottom cell.
+        let w = profile.width(end);
+        count!(words: 1);
+        let mut block = Block::new(bottom - carry.value() + w as isize);
+        block.advance(row[end], carry, w - 1);
+        blocks.push(block);
+        end += 1;
+    } else {
+        while end > first && blocks[end - 1].score >= k + 64 {
+            end -= 1;
+        }
+    }
+    end
+}
+
 fn semi_blocks(
     profile: &Profile,
     target: impl Iterator<Item = u8>,
@@ -978,45 +1131,19 @@ fn semi_blocks(
     blocks: &mut Vec<Block>,
 ) {
     let count = profile.blocks;
-    let full = profile.len / 64;
-    let tail = profile.len % 64;
-    let width = |b| if b < full { 64 } else { tail };
     let mut first = 0;
-    let mut end = count.min((best.k as usize + 1).div_ceil(64));
+    let end = count.min((best.k as usize + 1).div_ceil(64));
     blocks.clear();
-    blocks.reserve_exact(count);
     blocks.extend((1..=end).map(|b| Block::new((b * 64).min(profile.len) as isize)));
+    let carry = Deltas {
+        p: u64::from(!free),
+        m: 0,
+    };
     for (c, symbol) in target.enumerate() {
         let k = best.k;
-        let row = profile.row(symbol);
-        let mut carry = Deltas {
-            p: u64::from(!free),
-            m: 0,
-        };
-        let full_end = end.min(full);
-        let bottom = advance_words(
-            &mut blocks[first..full_end],
-            &row[first..full_end],
-            &mut carry,
-        );
-        if end > full {
-            // Track the last real row: a zero is final on this column, not
-            // several columns later when it reaches the bottom of the padding.
-            blocks[full].advance(row[full], carry, tail - 1);
-        }
-        if end < count && bottom - carry.value() <= k && (row[end] & 1 != 0 || carry.m != 0) {
-            let w = width(end);
-            let mut block = Block::new(bottom - carry.value() + w as isize);
-            block.advance(row[end], carry, w - 1);
-            blocks.push(block);
-            end += 1;
-        } else {
-            while end > first && blocks[end - 1].score >= k + 64 {
-                end -= 1;
-            }
-        }
+        let mut end = advance_semi(profile, symbol, blocks, first, k, carry);
         if c % 2048 == 0 {
-            while end > first && blocks[end - 1].all_larger(k, width(end - 1)) {
+            while end > first && blocks[end - 1].all_larger(k, profile.width(end - 1)) {
                 end -= 1;
             }
         }
@@ -1028,7 +1155,7 @@ fn semi_blocks(
                 first += 1;
             }
             if c % 2048 == 0 {
-                while first < end && blocks[first].all_larger(k, width(first)) {
+                while first < end && blocks[first].all_larger(k, profile.width(first)) {
                     first += 1;
                 }
             }
@@ -1037,7 +1164,7 @@ fn semi_blocks(
             break;
         }
         blocks.truncate(end);
-        if end == count && best.report(blocks[end - 1].score, c as isize) {
+        if end == count && best.report(blocks[end - 1].score, c + 1) {
             break;
         }
     }
@@ -1058,19 +1185,64 @@ mod tests {
     ) -> Vec<usize> {
         let profile = Profile::new(Sequence::new(query), pairs).unwrap();
         let seq = Sequence::new(target);
-        let initial = super::initial_slack(
-            query.len().abs_diff(target.len()),
-            query.len().min(target.len()),
-        );
+        let budget = crate::search::Budget::global(query.len(), target.len(), None);
         let mut bounds = Vec::new();
         let mut blocks = Vec::new();
-        let score = super::search_global(&profile, seq, None, initial, true, |k| {
+        let score = budget.search_global(&profile, seq, None, |k| {
             bounds.push(k);
             distance_global(&profile, seq, k, &mut blocks)
         });
         assert_eq!(score, Some(distance));
         eprintln!("n={} d={distance} pass bounds={bounds:?}", target.len());
         bounds
+    }
+
+    #[test]
+    fn oversized_trace_returns_a_size_error_before_allocation() {
+        let too_many_blocks = isize::MAX as usize / size_of::<super::Block>() + 1;
+        for (blocks, columns) in [(usize::MAX, 2), (too_many_blocks, 1)] {
+            assert!(matches!(
+                Trace::new(blocks, columns),
+                Err(crate::AlignError::InputTooLong)
+            ));
+        }
+    }
+
+    #[test]
+    fn recording_fits_the_planned_band_across_partial_words_and_strip_edges() {
+        for m in [65usize, 127, 128, 129, 447, 512, 513, 2049] {
+            let q = vec![b'A'; m];
+            let profile = Profile::new(Sequence::new(&q), &[]).unwrap();
+            let mut scratch = profile.scratch().unwrap();
+            for n in [15, 16, 17, 31, 32, 33, m - 1, m, m + 1, m + 63] {
+                let mut t = vec![b'A'; n];
+                let gap = m.abs_diff(n);
+                for slack in [0, 1, 63, 64, 65, 127, 128] {
+                    let k = (gap + slack).min(m.max(n));
+                    let width = super::trace_capacity(&profile, n, k).words;
+                    let mut trace = Trace::new(width, n).unwrap();
+                    for last in [b'A', b'B'] {
+                        t[n - 1] = last;
+                        trace.clear();
+                        let d = gap + usize::from(last == b'B' && n <= m);
+                        let got = global(
+                            &profile,
+                            Sequence::new(&t),
+                            k,
+                            n,
+                            &mut scratch,
+                            Some(&mut trace),
+                        )
+                        .and_then(|b| b.distance(m, k));
+                        assert_eq!(got, (d <= k).then_some(d), "m={m} n={n} k={k}");
+                        assert!(trace.columns.iter().all(|(_, r)| r.len() <= width));
+                        if got.is_some() {
+                            assert_eq!(trace.columns.len(), n);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1164,7 +1336,7 @@ mod tests {
                 let mut columns = 0;
                 let counted = target.iter().copied().inspect(|_| columns += 1);
                 assert_eq!(
-                    semiglobal(&profile, counted, bound, true, None, &mut Vec::new()),
+                    semiglobal(&profile, counted, bound, true, &mut Vec::new()),
                     Some(0)
                 );
                 assert_eq!(columns, len, "query length {len}, cutoff {bound}");
@@ -1193,7 +1365,7 @@ mod tests {
             state % bound
         };
         let pairs = [EqualityPair::new(b'A', b'z'), EqualityPair::new(b'q', b'C')];
-        // 1..=9 distinct symbols span plane counts 1, 2 and 3 and the scatter fallback.
+        // Uniform masks, two and three bit planes, and the scatter fallback.
         for symbols in 1..=9u32 {
             for len in [1, 2, 31, 63, 64, 65, 127, 128, 129, 200, 513] {
                 let query: Vec<u8> = (0..len)
@@ -1208,7 +1380,15 @@ mod tests {
                         };
                         let profile = Profile::new(sequence, extra).unwrap();
                         let mut expected = scatter_words(&profile, sequence);
-                        if !extra.is_empty() {
+                        if extra.is_empty() {
+                            let anchored = if reverse {
+                                Profile::anchored::<true>(&query)
+                            } else {
+                                Profile::anchored::<false>(&query)
+                            }
+                            .unwrap();
+                            assert_eq!(anchored.words, expected);
+                        } else {
                             Profile::add_equalities(
                                 &mut expected,
                                 &profile.indices,
@@ -1305,19 +1485,24 @@ mod tests {
                         )
                         .unwrap();
                         let mut expected = Trace::new(1, n).unwrap();
+                        let mut blocks = Vec::new();
                         let column = global(
                             &profile,
                             Sequence::new(&target),
                             distance,
                             n,
+                            &mut blocks,
                             Some(&mut expected),
                         )
                         .unwrap();
-                        let mut actual = Trace::new(1, n).unwrap();
+                        let mut actual = Trace::leaf(1, n).unwrap();
                         let score = trace_single(&profile, Sequence::new(&target), &mut actual);
                         assert_eq!(Some(score), column.value(len));
                         assert_eq!(score, distance as isize);
-                        assert_eq!(actual.columns, expected.columns);
+                        for col in 1..=n {
+                            assert_eq!(actual.scores(len, col), expected.scores(len, col));
+                            assert_eq!(actual.can_insert(len, col), expected.can_insert(len, col));
+                        }
                         let words = |t: &Trace| {
                             t.blocks
                                 .iter()

@@ -9,21 +9,49 @@
 //! [`AlignmentTask::Distance`]. Use [`prefix_locate`], [`suffix_locate`], or
 //! [`infix_locate`] to get just one score and span. Their bounded variants
 //! return `Ok(None)` when the best span exceeds the cutoff.
+//! [`InfixQuery`] prepares one literal query for scoring many targets.
 #![cfg_attr(not(feature = "avx512"), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
+
+// Neither the counters nor their arguments are compiled into normal builds.
+#[cfg(edlib_counters)]
+#[doc(hidden)]
+pub mod counters;
+
+macro_rules! count {
+    ($($field:ident: $value:expr),+ $(,)?) => {
+        #[cfg(edlib_counters)]
+        crate::counters::record(|work| {
+            $(work.$field += ($value) as u64;)+
+        });
+    };
+}
+
+// Record work inside a scheduled pass, not the forecasting between passes.
+macro_rules! attempt {
+    ($k:expr, $pass:expr) => {{
+        #[cfg(edlib_counters)]
+        let before = crate::counters::snapshot().words;
+        let hit = $pass;
+        #[cfg(edlib_counters)]
+        crate::counters::pass($k, hit.is_some(), before);
+        hit
+    }};
+}
 
 pub mod aligner;
 mod kernel;
 mod myers;
 mod path;
+mod search;
 mod word;
 
 pub use aligner::{
     AlignConfig, AlignError, Alignment, AlignmentMode, AlignmentTask, Cigar, CigarFormat,
-    EditOperation, EqualityPair, GlobalProbe, Location, Run, RunAlignment, align, align_runs,
-    distance, distance_at_most, distance_with_hint, infix_distance, infix_distance_at_most,
-    infix_locate, infix_locate_at_most, prefix_distance, prefix_distance_at_most, prefix_locate,
-    prefix_locate_at_most, suffix_distance, suffix_distance_at_most, suffix_locate,
-    suffix_locate_at_most,
+    EditOperation, EqualityPair, GlobalProbe, InfixQuery, Location, Run, RunAlignment, align,
+    align_runs, distance, distance_at_most, distance_with_hint, infix_distance,
+    infix_distance_at_most, infix_locate, infix_locate_at_most, prefix_distance,
+    prefix_distance_at_most, prefix_locate, prefix_locate_at_most, suffix_distance,
+    suffix_distance_at_most, suffix_locate, suffix_locate_at_most,
 };

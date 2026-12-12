@@ -1,0 +1,175 @@
+//! Score bounds and exact-pass scheduling. Kernels see only one inclusive bound.
+
+use crate::AlignError;
+use crate::kernel::{Profile, Sequence, center_projection, distance_global, retry_projection};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    /// Mandatory cost from the length difference, before any heuristics.
+    pub lower: usize,
+    /// Cost of a feasible alignment, independent of the caller's cutoff.
+    pub upper: usize,
+    /// Only a restrictive inclusive cutoff constrains the search schedule.
+    pub cutoff: Option<usize>,
+}
+
+impl Budget {
+    pub fn global(m: usize, n: usize, cutoff: Option<usize>) -> Self {
+        Self::new(m.abs_diff(n), m.max(n), cutoff)
+    }
+
+    pub fn semiglobal(m: usize, n: usize, cutoff: Option<usize>) -> Self {
+        // No span is longer than n, and the empty span always costs m.
+        Self::new(m.saturating_sub(n), m, cutoff)
+    }
+
+    fn new(lower: usize, upper: usize, cutoff: Option<usize>) -> Self {
+        Self {
+            lower,
+            upper,
+            cutoff: cutoff.filter(|&k| k < upper),
+        }
+    }
+
+    pub fn ceiling(self) -> usize {
+        self.cutoff.unwrap_or(self.upper)
+    }
+
+    pub fn impossible(self) -> bool {
+        self.ceiling() < self.lower
+    }
+
+    /// For semiglobal alignment a positive gap-only cutoff forces the
+    /// entire target: even a one-byte shorter span would cost too much.
+    pub fn gap_only(self) -> bool {
+        self.lower != 0 && self.cutoff == Some(self.lower)
+    }
+
+    /// Semiglobal searches and small traces double the absolute bound.
+    /// Never start below the mandatory gap. An incumbent may make even
+    /// the feasible upper bound uninteresting to a score-only caller.
+    pub fn doubling<T>(self, last: usize, pass: impl FnMut(usize) -> Option<T>) -> Option<T> {
+        self.double_to::<false, _>(last, pass)
+    }
+
+    /// A leaf already has storage for the full rectangle. Avoid recording
+    /// it twice when the remaining widening is less than one word.
+    pub fn trace_leaf<T>(self, pass: impl FnMut(usize) -> Option<T>) -> Option<T> {
+        self.double_to::<true, _>(self.upper, pass)
+    }
+
+    fn double_to<const TRACE: bool, T>(
+        self,
+        last: usize,
+        mut pass: impl FnMut(usize) -> Option<T>,
+    ) -> Option<T> {
+        let last = last.min(self.ceiling());
+        debug_assert!(self.lower <= last);
+        let mut k = self.cutoff.unwrap_or(self.lower + 64).min(last);
+        loop {
+            if TRACE && last - k < 64 {
+                k = last;
+            }
+            let hit = attempt!(k, pass(k));
+            if hit.is_some() || k == last {
+                return hit;
+            }
+            k = k.saturating_mul(2).min(last);
+        }
+    }
+
+    /// An estimate includes the mandatory gap. It can seed the search,
+    /// never restrict acceptance or establish a lower bound by itself.
+    pub fn global_start(self, hint: Option<usize>) -> usize {
+        if let Some(k) = self.cutoff {
+            return k;
+        }
+        let overlap = self.upper - self.lower;
+        match hint {
+            Some(d) => d.clamp(self.lower, self.upper),
+            None => self.lower + initial_slack(self.lower, overlap).min(overlap),
+        }
+    }
+
+    /// Score-only searches can try a narrower pass without reserving trace
+    /// storage. Reuse the same profile and block buffer on a miss. In
+    /// particular, a failed pilot never rejects the caller's hard cutoff.
+    pub fn score_global(
+        self,
+        profile: &Profile,
+        target: Sequence<'_>,
+        hint: Option<usize>,
+    ) -> Result<Option<usize>, AlignError> {
+        let mut blocks = profile.scratch()?;
+        let mut pass = |k| distance_global(profile, target, k, &mut blocks);
+        if let Some(requested) = self.cutoff.or(hint)
+            && let Some(k) = self.pilot(profile, target, requested.min(self.upper))
+            && let Some(score) = attempt!(k, pass(k))
+        {
+            return Ok(Some(score));
+        }
+        Ok(self.search_global(profile, target, hint, pass))
+    }
+
+    /// A very wide request can be expensive even on nearly equal inputs.
+    /// Check a single interior word, independent of any estimate from the
+    /// ends. Only speculate when the proposed band is much narrower.
+    fn pilot(self, profile: &Profile, target: Sequence<'_>, requested: usize) -> Option<usize> {
+        let overlap = self.upper - self.lower;
+        if requested < 512 || overlap < 1024 || self.lower >= requested / 4 {
+            return None;
+        }
+        let k = self.lower + center_projection::<1>(profile, target).max(128);
+        (k <= requested / 4).then_some(k)
+    }
+
+    /// Double global slack above the gap. Only the first retry can use
+    /// samples, and even then the next attempt restarts from column zero.
+    pub fn search_global<T>(
+        self,
+        profile: &Profile,
+        target: Sequence<'_>,
+        hint: Option<usize>,
+        mut pass: impl FnMut(usize) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(k) = self.cutoff {
+            return attempt!(k, pass(k));
+        }
+        let gap = self.lower;
+        let overlap = self.upper - gap;
+        // On nonempty inputs, allow one substitution even for a hint at
+        // or below the gap. The literal skew probe already tried a pure
+        // embedding; a one-edit miss needn't restart at the full seed.
+        debug_assert!(overlap > 0);
+        let mut slack = (self.global_start(hint) - gap).max(1);
+        let mut sample = true;
+        loop {
+            let hit = attempt!(gap + slack, pass(gap + slack));
+            if hit.is_some() || slack == overlap {
+                return hit;
+            }
+            // A severe underestimate needn't replay a ladder of tiny
+            // passes. Never retry below the ordinary seed.
+            let doubled = slack.saturating_mul(2).min(overlap);
+            slack = if sample {
+                sample = false;
+                let seed = initial_slack(gap, overlap);
+                let next = doubled.max(seed).min(overlap);
+                next.max(retry_projection(profile, target, slack.max(seed), next))
+                    .min(overlap)
+            } else {
+                doubled
+            };
+        }
+    }
+}
+
+pub(crate) fn initial_slack(gap: usize, overlap: usize) -> usize {
+    (gap.min(overlap) / 4).max(64)
+}
+
+/// A longer anchored span exceeds k on length difference alone. Also used
+/// before dimensions have been checked, so do not assume m + k fits.
+pub(crate) fn anchored_extent(m: usize, n: usize, k: usize) -> usize {
+    m.saturating_add(k).min(n)
+}

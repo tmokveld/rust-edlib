@@ -17,20 +17,37 @@ fn band_extent(k: usize) -> usize {
     k + STRIP + 65
 }
 
-/// Whole words reserved per column, and the unused rows from rounding up.
-pub(super) fn trace_capacity(profile: &Profile, k: usize) -> (usize, usize) {
-    (
-        max_band_words(profile, k),
-        band_extent(k).wrapping_neg() % 64,
-    )
-}
+// The gather/scatter strides in strip() are in eight-byte fields.
+const _: () = {
+    assert!(size_of::<Block>() == 24);
+    assert!(std::mem::offset_of!(Block, p) == 0);
+    assert!(std::mem::offset_of!(Block, m) == 8);
+    assert!(std::mem::offset_of!(Block, score) == 16);
+};
 
 /// The token can only be constructed after checking both CPU and OS support.
 pub(super) struct Kernel(());
 
 impl Kernel {
-    pub(super) fn detect() -> Option<Self> {
+    fn detect() -> Option<Self> {
         is_x86_feature_detected!("avx512f").then_some(Self(()))
+    }
+
+    // Plan and execute with the same eligibility test. A split processes
+    // only `stop` columns even though its target retains the full dimension.
+    pub(super) fn select(profile: &Profile, stop: usize) -> Option<Self> {
+        if profile.blocks > 1 && stop >= 16 {
+            Self::detect()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn trace_capacity(&self, profile: &Profile, k: usize) -> (usize, usize) {
+        (
+            max_band_words(profile, k),
+            band_extent(k).wrapping_neg() % 64,
+        )
     }
 
     pub(super) fn run<const RECORD: bool>(
@@ -65,6 +82,11 @@ impl Kernel {
         } else {
             STRIP
         };
+        if RECORD && saved.try_reserve_exact(step.min(stop) * max_words).is_err() {
+            // The trace requests each successive column. End each strip
+            // there and report its live band instead of saving a whole tile.
+            return self.run::<false>(profile, target, bound, stop, blocks, purpose, next, record);
+        }
         // Row zero (unknown symbols) cannot generate a minus carry except
         // in the final padded word, which has no successor. All other rows
         // qualify if each word has a match below bit 63. Check once per pass.
@@ -101,6 +123,7 @@ impl Kernel {
             }
             previous_end = end;
             let band = &mut blocks[active.clone()];
+            count!(columns: width, words: width * band.len());
             if RECORD {
                 saved.resize(width * band.len(), Block::new(0));
             }
@@ -120,7 +143,9 @@ impl Kernel {
             }
             #[cfg(feature = "avx512-audit")]
             if start == 0 {
-                eprintln!("rust-edlib: executed avx512f {purpose} m={m} n={n} stop={stop} k={k}");
+                eprintln!(
+                    "rust-edlib: executed avx512f {purpose} m={m} n={n} stop={stop} k={k} local={local_carries}"
+                );
             }
             #[cfg(not(feature = "avx512-audit"))]
             let _ = purpose;

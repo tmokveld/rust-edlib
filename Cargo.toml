@@ -1,6 +1,6 @@
 [package]
 name = "rust-edlib"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.89.0"
 license = "MIT"
@@ -22,6 +22,9 @@ avx512-audit = ["avx512"]
 
 [lib]
 name = "rust_edlib"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(edlib_counters)'] }
 
 [profile.release]
 codegen-units = 1

@@ -1,8 +1,9 @@
 //! Literal global shortcuts and exact continuation after a diagonal probe.
 
 use super::{AlignError, EditOperation, Run, RunAlignment, check_lengths};
-use crate::kernel::{self, Profile, Sequence};
+use crate::kernel::{Profile, Sequence};
 use crate::path::{self, Output};
+use crate::search::Budget;
 use crate::word;
 
 /// Reusable probe for global Levenshtein alignment with literal byte equality.
@@ -62,7 +63,7 @@ pub(super) fn distance(
     target: &[u8],
     hint: Option<usize>,
 ) -> Result<usize, AlignError> {
-    Core::new(query, target).distance(hint)
+    Core::new(query, target).distance::<true>(hint)
 }
 
 pub(super) fn distance_at_most(
@@ -73,7 +74,7 @@ pub(super) fn distance_at_most(
     if k == 0 {
         return Ok((query == target).then_some(0));
     }
-    if query.len().abs_diff(target.len()) > k {
+    if Budget::global(query.len(), target.len(), Some(k)).impossible() {
         return Ok(None);
     }
     Core::new(query, target).bounded::<true>(k)
@@ -84,7 +85,7 @@ pub(super) fn align_runs(
     target: &[u8],
     k: Option<usize>,
 ) -> Result<Option<RunAlignment>, AlignError> {
-    if k.is_some_and(|k| query.len().abs_diff(target.len()) > k) {
+    if Budget::global(query.len(), target.len(), k).impossible() {
         return Ok(None);
     }
     Core::new(query, target).align_runs::<true>(k)
@@ -121,7 +122,10 @@ impl<'a> Core<'a> {
         }
     }
 
-    fn distance(self, hint: Option<usize>) -> Result<usize, AlignError> {
+    fn distance<const AUTO_PROBE: bool>(
+        self,
+        mut hint: Option<usize>,
+    ) -> Result<usize, AlignError> {
         let (short, long) = self.shorter_first();
         match short.len() {
             0 => return Ok(long.len()),
@@ -129,47 +133,53 @@ impl<'a> Core<'a> {
             _ => {}
         }
 
-        let gap = long.len() - short.len();
-        let default_slack = kernel::initial_slack(gap, short.len()).min(short.len());
-        let mut slack = hint.map_or(default_slack, |d| d.saturating_sub(gap).min(short.len()));
-        if let Some(diagonal) = self.maybe_diagonal::<false>(gap + slack) {
-            return Ok(diagonal.score);
+        let budget = Budget::global(short.len(), long.len(), None);
+        let first = budget.global_start(hint);
+        if AUTO_PROBE {
+            if let Some(diagonal) = self.maybe_diagonal::<false>(first) {
+                return Ok(diagonal.score);
+            }
         }
         check_lengths(short.len(), long.len())?;
         if short.len() <= word::WIDTH {
             return Ok(word::short(short, long));
         }
-        if gap + slack <= word::BAND {
-            if let Some(d) = word::sliding(short, long) {
+        if embedded(short, long) {
+            return Ok(budget.lower);
+        }
+        // Reserve speculative sliding for small estimates. An ordinary
+        // search just outside this band would otherwise scan twice.
+        if first <= word::BAND {
+            if let Some(d) = attempt!(word::BAND, word::sliding(short, long, word::BAND)) {
                 return Ok(d);
             }
-            // The sliding pass ruled out the entire small band, not just the hint.
-            slack = default_slack;
+            // The sliding pass ruled out the entire small band. Resume at
+            // the ordinary seed, with the same retry policy as an unhinted call.
+            hint = None;
         }
         let profile = Profile::new(Sequence::new(short), &[])?;
-        let target = Sequence::new(long);
-        let mut blocks = Vec::new();
-        Ok(
-            kernel::search_global(&profile, target, None, slack, hint.is_none(), |k| {
-                kernel::distance_global(&profile, target, k, &mut blocks)
-            })
-            .expect("the maximum bound admits every global alignment"),
-        )
+        Ok(budget
+            .score_global(&profile, Sequence::new(long), hint)?
+            .expect("the maximum bound admits every global alignment"))
     }
 
     fn bounded<const AUTO_PROBE: bool>(self, k: usize) -> Result<Option<usize>, AlignError> {
         let (short, long) = self.shorter_first();
-        let gap = long.len() - short.len();
-        if k < gap {
+        let budget = Budget::global(short.len(), long.len(), Some(k));
+        // Trimming may have made a formerly restrictive cutoff vacuous.
+        // Keep the probe's proof state: never repeat a failed diagonal scan.
+        if budget.cutoff.is_none() {
+            return self.distance::<AUTO_PROBE>(None).map(Some);
+        }
+        let gap = budget.lower;
+        if budget.impossible() {
             return Ok(None);
         }
-        match short.len() {
-            0 => return Ok(Some(gap)),
-            1 => {
-                let score = word::short(short, long);
-                return Ok((score <= k).then_some(score));
-            }
-            _ => {}
+        // An empty core has equal lower and upper bounds, so it was either
+        // unrestricted or rejected above.
+        if short.len() == 1 {
+            let score = word::short(short, long);
+            return Ok((score <= k).then_some(score));
         }
         if k == gap {
             // Attaining the gap allows only indels in one direction. The
@@ -187,14 +197,14 @@ impl<'a> Core<'a> {
         if short.len() <= word::WIDTH {
             return Ok(word::short_at_most(short, long, k));
         }
-        // No global score exceeds long.len(), but k itself need not fit in isize.
+        if k <= word::BAND {
+            return Ok(attempt!(k, word::sliding(short, long, k)));
+        }
+        if embedded(short, long) {
+            return Ok(Some(gap));
+        }
         let profile = Profile::new(Sequence::new(short), &[])?;
-        Ok(kernel::distance_global(
-            &profile,
-            Sequence::new(long),
-            k.min(long.len()),
-            &mut Vec::new(),
-        ))
+        budget.score_global(&profile, Sequence::new(long), None)
     }
 
     fn align_runs<const AUTO_PROBE: bool>(
@@ -202,8 +212,10 @@ impl<'a> Core<'a> {
         limit: Option<usize>,
     ) -> Result<Option<RunAlignment>, AlignError> {
         let (m, n) = (self.query.len(), self.target.len());
-        let gap = m.abs_diff(n);
-        if limit.is_some_and(|k| k < gap) {
+        let budget = Budget::global(m, n, limit);
+        let limit = budget.cutoff;
+        let gap = budget.lower;
+        if budget.impossible() {
             return Ok(None);
         }
         if m == 0 || n == 0 {
@@ -243,18 +255,13 @@ impl<'a> Core<'a> {
             // A failed embedding only rules out the gap, not a higher cutoff.
         }
         if AUTO_PROBE {
-            if let Some(diagonal) = self.maybe_diagonal::<true>(limit.unwrap_or(m.max(n))) {
+            if let Some(diagonal) = self.maybe_diagonal::<true>(budget.ceiling()) {
                 return self.finish_diagonal(diagonal, limit);
             }
         }
         check_lengths(m, n)?;
-        let Some((score, mut runs)) = path::find_global::<Vec<Run>>(
-            self.query,
-            self.target,
-            &[],
-            limit.map(|k| k.min(m.max(n))),
-            self.prefix,
-        )?
+        let Some((score, mut runs)) =
+            path::find_global::<Vec<Run>>(self.query, self.target, &[], budget, self.prefix)?
         else {
             return Ok(None);
         };
@@ -406,6 +413,12 @@ fn certified_diagonal<const COUNT_RUNS: bool>(query: &[u8], target: &[u8]) -> Op
         score += 1;
     }
     Some(Diagonal { score, groups })
+}
+
+// A large mandatory gap makes even a narrow-slack Myers pass wide. Try
+// the linear proof only on skewed multiword cores. Failure is inconclusive.
+fn embedded(short: &[u8], long: &[u8]) -> bool {
+    long.len() - short.len() >= short.len() && subsequence_blocks(short, long, |_, _| {}).is_some()
 }
 
 // Earliest matches leave the most room for all remaining bytes. In a nonempty

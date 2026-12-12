@@ -1,17 +1,20 @@
 //! Score-only anchored Myers search.
 
 use crate::AlignError;
-use crate::kernel::{Block, Deltas, advance_words, initial_slack};
+use crate::kernel::{Block, Deltas, Profile, advance_semi};
+use crate::search::{Budget, initial_slack};
 
 /// The caller has trimmed the shared pinned end and cropped the free end.
-/// `lower` is a proven lower bound; `limit` is the inclusive cutoff.
+/// The first remaining bytes differ, so at least one edit is mandatory.
 pub(crate) fn distance<const REVERSE: bool>(
     query: &[u8],
     target: &[u8],
-    lower: usize,
-    limit: usize,
+    budget: Budget,
 ) -> Result<Option<usize>, AlignError> {
     let m = query.len();
+    let gap = budget.lower;
+    let lower = gap.max(1);
+    let limit = budget.ceiling();
     debug_assert!(lower <= limit && limit <= m);
     if lower == m {
         return Ok(Some(m));
@@ -26,15 +29,11 @@ pub(crate) fn distance<const REVERSE: bool>(
         .and_then(|sum| sum.checked_add(64))
         .filter(|&sum| sum <= isize::MAX as usize)
         .ok_or(AlignError::InputTooLong)?;
-    let profile = Profile::new::<REVERSE>(query)?;
-    let mut blocks = Vec::new();
-    blocks
-        .try_reserve_exact(profile.count)
-        .map_err(|_| AlignError::InputTooLong)?;
+    let profile = Profile::anchored::<REVERSE>(query)?;
+    let mut blocks = profile.scratch()?;
     // Only use the empty flank as an incumbent when it is within the cutoff.
     let empty = (limit == m).then_some(m);
     let upper = limit.min(m - 1);
-    let gap = m.saturating_sub(target.len());
     let mut bound = if limit < m {
         limit
     } else {
@@ -68,93 +67,13 @@ fn bytes<const REVERSE: bool>(slice: &[u8]) -> impl Iterator<Item = u8> + '_ {
     })
 }
 
-struct Profile {
-    len: usize,
-    count: usize,
-    // Only query symbols get their own row; unknown target bytes share row zero.
-    indices: [u16; 256],
-    words: Vec<u64>,
-}
-
-impl Profile {
-    fn new<const REVERSE: bool>(query: &[u8]) -> Result<Self, AlignError> {
-        let count = query.len().div_ceil(64);
-        let mut indices = [0; 256];
-        let mut rows = 1;
-        for &symbol in query {
-            let id = &mut indices[symbol as usize];
-            if *id == 0 {
-                *id = rows as u16;
-                rows += 1;
-            }
-        }
-        let size = count.checked_mul(rows).ok_or(AlignError::InputTooLong)?;
-        let mut words = Vec::new();
-        words
-            .try_reserve_exact(size)
-            .map_err(|_| AlignError::InputTooLong)?;
-        words.resize(size, 0);
-        // For small alphabets, collect bit planes in registers rather than
-        // repeatedly read-modify-writing a symbol's equality word in memory.
-        match rows {
-            2 => Self::planes::<REVERSE, 1>(&mut words, &indices, count, rows, query),
-            3..=4 => Self::planes::<REVERSE, 2>(&mut words, &indices, count, rows, query),
-            5..=8 => Self::planes::<REVERSE, 3>(&mut words, &indices, count, rows, query),
-            _ => {
-                for (i, symbol) in bytes::<REVERSE>(query).enumerate() {
-                    let row = indices[symbol as usize] as usize;
-                    words[row * count + i / 64] |= 1 << (i % 64);
-                }
-            }
-        }
-        Ok(Self {
-            len: query.len(),
-            count,
-            indices,
-            words,
-        })
-    }
-
-    fn planes<const REVERSE: bool, const P: usize>(
-        words: &mut [u64],
-        indices: &[u16; 256],
-        count: usize,
-        rows: usize,
-        query: &[u8],
-    ) {
-        let mut query = bytes::<REVERSE>(query);
-        for block in 0..count {
-            let mut planes = [0u64; P];
-            for (i, symbol) in query.by_ref().take(64).enumerate() {
-                let id = u64::from(indices[symbol as usize]);
-                for (p, plane) in planes.iter_mut().enumerate() {
-                    *plane |= ((id >> p) & 1) << i;
-                }
-            }
-            // Unused bits match no nonzero ID, so the final word needs no mask.
-            for row in 1..rows {
-                let mut mask = u64::MAX;
-                for (p, &plane) in planes.iter().enumerate() {
-                    mask &= if (row >> p) & 1 != 0 { plane } else { !plane };
-                }
-                words[row * count + block] = mask;
-            }
-        }
-    }
-
-    #[inline]
-    fn row(&self, symbol: u8) -> &[u64] {
-        let start = self.indices[symbol as usize] as usize * self.count;
-        &self.words[start..start + self.count]
-    }
-}
-
 fn single<const REVERSE: bool>(
     query: &[u8],
     target: &[u8],
     lower: usize,
     limit: usize,
 ) -> Option<usize> {
+    count!(profiles: 1, attempts: 1);
     let mut row = [0u64; 256];
     for (i, symbol) in bytes::<REVERSE>(query).enumerate() {
         row[symbol as usize] |= 1 << i;
@@ -166,6 +85,7 @@ fn single<const REVERSE: bool>(
         if c + 1 >= m + best {
             break; // The length gap alone rules out a strict improvement.
         }
+        count!(columns: 1, words: 1);
         block.advance(row[symbol as usize], Deltas::ANCHORED, m - 1);
         best = best.min(block.score as usize);
         // Each remaining column can reduce the last-row score by at most one.
@@ -189,13 +109,10 @@ fn banded<const REVERSE: bool>(
     bound: usize,
     blocks: &mut Vec<Block>,
 ) -> Pass {
+    count!(attempts: 1);
     let m = profile.len;
-    let count = profile.count;
+    let count = profile.blocks;
     let last = count - 1;
-    // Track the last real row's score directly, rather than padding with
-    // wildcards and delaying/recovering its scores from later columns.
-    let tail = m - last * 64;
-    let width = |b| if b == last { tail } else { 64 };
     let mut first = 0;
     let mut k = bound as isize;
     let mut found = false;
@@ -207,42 +124,17 @@ fn banded<const REVERSE: bool>(
         if c >= m + k as usize {
             break; // Prefix length c + 1 exceeds m + k.
         }
-        let row = profile.row(symbol);
-        let mut end = blocks.len();
-        let full_end = end.min(last);
-        let mut carry = Deltas::ANCHORED;
-        let last_score = advance_words(
-            &mut blocks[first..full_end],
-            &row[first..full_end],
-            &mut carry,
-        );
-        if end == count {
-            blocks[last].advance(row[last], carry, tail - 1);
-        }
-        if end < count && last_score - carry.value() <= k && (row[end] & 1 != 0 || carry.m != 0) {
-            // The inactive next word starts as deletions from the previous
-            // column's bottom cell. A match or -1 carry can open that word.
-            let previous = last_score - carry.value();
-            let w = width(end);
-            let mut block = Block::new(previous + w as isize);
-            block.advance(row[end], carry, w - 1);
-            blocks.push(block);
-            end += 1;
-        } else {
-            while end > first && blocks[end - 1].score >= k + 64 {
-                end -= 1;
-            }
-        }
+        let mut end = advance_semi(profile, symbol, blocks, first, k, Deltas::ANCHORED);
         while first < end && blocks[first].score >= k + 64 {
             first += 1;
         }
         // Cheap whole-word pruning allows slack; periodically inspect the
         // vertical deltas to drop an edge word with no viable real cells.
         if c % 2048 == 0 {
-            while end > first && blocks[end - 1].all_larger(k, width(end - 1)) {
+            while end > first && blocks[end - 1].all_larger(k, profile.width(end - 1)) {
                 end -= 1;
             }
-            while first < end && blocks[first].all_larger(k, width(first)) {
+            while first < end && blocks[first].all_larger(k, profile.width(first)) {
                 first += 1;
             }
         }

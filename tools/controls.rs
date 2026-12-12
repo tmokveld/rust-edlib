@@ -1,0 +1,1136 @@
+// Build with tools/controls.sh. Only the optional work-count build needs a
+// library hook; timing and heap builds consume the ordinary public API.
+use rust_edlib::{
+    AlignConfig,
+    AlignmentMode::{self, Global, Infix},
+    AlignmentTask::{self, Distance, Locations, Path},
+    EditOperation, EqualityPair, align, align_runs, distance, distance_at_most, distance_with_hint,
+    infix_distance, infix_distance_at_most, infix_locate, infix_locate_at_most, prefix_distance,
+    prefix_locate, suffix_distance,
+};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+#[cfg(edlib_heap)]
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[global_allocator]
+    static ALLOCATOR: Meter = Meter;
+    struct Meter;
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn record(p: *mut u8, size: usize) -> *mut u8 {
+        if !p.is_null() {
+            CALLS.fetch_add(1, Relaxed);
+            PEAK.fetch_max(LIVE.fetch_add(size, Relaxed) + size, Relaxed);
+        }
+        p
+    }
+
+    // SAFETY: forward every pointer, layout and size unchanged to System.
+    // Accounting uses only atomics and never dereferences the returned storage.
+    unsafe impl GlobalAlloc for Meter {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record(unsafe { System.alloc(layout) }, layout.size())
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record(unsafe { System.alloc_zeroed(layout) }, layout.size())
+        }
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(p, layout) };
+            LIVE.fetch_sub(layout.size(), Relaxed);
+        }
+        unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let new = unsafe { System.realloc(p, layout, size) };
+            if !new.is_null() {
+                LIVE.fetch_sub(layout.size(), Relaxed);
+            }
+            record(new, size)
+        }
+    }
+
+    // Single-threaded driver: exclude fixtures, prior calls and validation.
+    pub fn begin() -> usize {
+        let base = LIVE.load(Relaxed);
+        PEAK.store(base, Relaxed);
+        CALLS.store(0, Relaxed);
+        base
+    }
+
+    pub fn end(base: usize) -> (usize, usize, usize) {
+        (
+            CALLS.load(Relaxed),
+            PEAK.load(Relaxed) - base,
+            LIVE.load(Relaxed) - base,
+        )
+    }
+}
+
+#[cfg(not(any(edlib_heap, edlib_counters)))]
+fn timing<'a, P, R>(
+    q: &'a [u8],
+    targets: &[&[u8]],
+    prepare: impl Fn(&'a [u8]) -> P,
+    run: impl Fn(&P, &[u8], &[u8]) -> R,
+) {
+    use std::{hint::black_box, time::Instant};
+    let batch = |repeats| {
+        let start = Instant::now();
+        for _ in 0..repeats {
+            let state = prepare(black_box(q));
+            for &t in targets {
+                let _ = black_box(run(&state, black_box(q), black_box(t)));
+            }
+        }
+        start.elapsed().as_nanos()
+    };
+    let mut repeats = 1;
+    while batch(repeats) < 1_000_000 {
+        repeats *= 2;
+    }
+    let mut samples = [0; 5];
+    for ns in &mut samples {
+        *ns = batch(repeats);
+    }
+    samples.sort_unstable();
+    let calls = repeats * targets.len();
+    println!("\t{calls}\t{:.1}", samples[2] as f64 / calls as f64);
+}
+
+struct Case<'a> {
+    name: &'a str,
+    q: &'a [u8],
+    targets: &'a [&'a [u8]],
+    d: usize,
+}
+
+impl Case<'_> {
+    fn measure<R>(
+        &self,
+        api: &str,
+        limit: Option<usize>,
+        run: impl Fn(&[u8], &[u8]) -> R,
+        check: impl Fn(R, &[u8], &mut DefaultHasher) -> (Option<usize>, usize),
+    ) {
+        self.batch(api, limit, |_| (), |_, q, t| run(q, t), check)
+    }
+
+    fn batch<'a, P, R>(
+        &'a self,
+        api: &str,
+        limit: Option<usize>,
+        prepare: impl Fn(&'a [u8]) -> P,
+        run: impl Fn(&P, &[u8], &[u8]) -> R,
+        check: impl Fn(R, &[u8], &mut DefaultHasher) -> (Option<usize>, usize),
+    ) {
+        let expected = limit.is_none_or(|k| self.d <= k).then_some(self.d);
+        let mut hash = DefaultHasher::new();
+        let mut spans = 0;
+        #[cfg(edlib_heap)]
+        let base = heap::begin();
+        #[cfg(edlib_counters)]
+        rust_edlib::counters::reset();
+        let state = prepare(self.q);
+        #[cfg(edlib_heap)]
+        let (mut calls, mut peak, setup_bytes) = heap::end(base);
+        #[cfg(edlib_heap)]
+        let mut retained = 0;
+        #[cfg(edlib_counters)]
+        let mut totals = [0u64; 10];
+        #[cfg(edlib_counters)]
+        {
+            totals[0] = rust_edlib::counters::snapshot().profiles;
+        }
+        #[cfg(edlib_schedule)]
+        let mut passes = Vec::new();
+        for &t in self.targets {
+            #[cfg(edlib_heap)]
+            let base = heap::begin();
+            #[cfg(edlib_counters)]
+            rust_edlib::counters::reset();
+            let result = run(&state, self.q, t);
+            #[cfg(edlib_heap)]
+            {
+                let (allocs, high, live) = heap::end(base);
+                calls += allocs;
+                peak = peak.max(setup_bytes + high);
+                retained += live;
+            }
+            #[cfg(edlib_counters)]
+            {
+                let c = rust_edlib::counters::snapshot();
+                #[cfg(edlib_schedule)]
+                passes.extend(rust_edlib::counters::take_passes());
+                let work = [
+                    c.profiles,
+                    c.attempts,
+                    c.columns,
+                    c.words,
+                    c.reverse_searches,
+                    c.trace_bytes,
+                    c.checkpoint_bytes,
+                    c.checkpoints,
+                    c.certified_cuts,
+                    c.recomputed_columns,
+                ];
+                for (total, n) in totals.iter_mut().zip(work) {
+                    *total += n;
+                }
+            }
+            let (score, reported) = check(result, t, &mut hash);
+            assert_eq!(score, expected, "{}/{api}", self.name);
+            score.hash(&mut hash);
+            spans += reported;
+        }
+        drop(state);
+        let n = self.targets.len();
+        let status = if expected.is_some() { "hit" } else { "miss" };
+        print!(
+            "{}/{api}\t{}\t{}\t{n}\t{}\t{status}\t{spans}\t{:016x}",
+            self.name,
+            self.q.len(),
+            self.targets[0].len(),
+            self.d,
+            hash.finish()
+        );
+        #[cfg(edlib_heap)]
+        println!(
+            "\t{:.2}\t{peak}\t{:.2}",
+            calls as f64 / n as f64,
+            retained as f64 / n as f64
+        );
+        #[cfg(edlib_counters)]
+        {
+            for total in totals {
+                print!("\t{total}");
+            }
+            print!("\t");
+            #[cfg(edlib_schedule)]
+            for (i, (k, hit, words)) in passes.into_iter().enumerate() {
+                if i != 0 {
+                    print!(",");
+                }
+                print!("{k}{}{words}", if hit { '+' } else { '-' });
+            }
+            println!();
+        }
+        #[cfg(not(any(edlib_heap, edlib_counters)))]
+        timing(self.q, self.targets, prepare, run);
+    }
+
+    fn score(&self, api: &str, run: impl Fn(&[u8], &[u8]) -> usize) {
+        self.measure(api, None, run, |d, _, _| (Some(d), 0));
+    }
+
+    fn bounded(&self, api: &str, k: usize) {
+        self.measure(
+            api,
+            Some(k),
+            |q, t| distance_at_most(q, t, k).unwrap(),
+            |d, _, _| (d, 0),
+        );
+    }
+
+    fn locate(&self) {
+        self.measure(
+            "locate",
+            None,
+            |q, t| infix_locate(q, t).unwrap(),
+            |hit, t, hash| {
+                assert_eq!(distance(self.q, &t[hit.target.clone()]).unwrap(), hit.score);
+                hit.target.hash(hash);
+                (Some(hit.score), 1)
+            },
+        );
+    }
+
+    // These fixtures have consecutive optimal ends. In the homopolymer cases
+    // the earliest optimal start consumes up to one query length of target.
+    fn alignment(
+        &self,
+        mode: AlignmentMode,
+        task: AlignmentTask,
+        first: usize,
+        limit: Option<usize>,
+    ) {
+        let config = AlignConfig {
+            mode,
+            task,
+            max_distance: limit,
+            ..Default::default()
+        };
+        let name = match (task, limit) {
+            (Distance, _) => "ends",
+            (Locations, _) => "locations",
+            (Path, None) => "path",
+            (Path, Some(usize::MAX)) => "path/k=max",
+            (Path, Some(k)) if k == self.d => "path/k=d",
+            (Path, Some(k)) if k + 1 == self.d => "path/k=d-1",
+            (Path, Some(_)) => "path/tight-miss",
+        };
+        self.measure(
+            name,
+            limit,
+            |q, t| align(q, t, &config).unwrap(),
+            |a, t, hash| {
+                let score = a.edit_distance();
+                a.end_locations().hash(hash);
+                a.start_locations().hash(hash);
+                if let Some(d) = score {
+                    assert!(a.end_offsets().eq(first..=t.len()));
+                    if task == Distance {
+                        assert!(a.start_locations().is_none());
+                    } else {
+                        assert!(a.start_locations().unwrap().iter().copied().eq(
+                            (first..=t.len()).map(|end| if mode == Global {
+                                0
+                            } else {
+                                end.saturating_sub(self.q.len())
+                            })
+                        ));
+                    }
+                    if task == Path {
+                        let span = a.locations().unwrap().next().unwrap();
+                        replay(self.q, &t[span], d, a.path().unwrap().iter().copied(), hash);
+                    }
+                } else {
+                    assert!(a.end_locations().is_empty() && a.start_locations().is_none());
+                }
+                assert_eq!(a.path().is_some(), score.is_some() && task == Path);
+                (score, a.end_locations().len())
+            },
+        );
+    }
+
+    fn runs(&self, mode: AlignmentMode) {
+        self.measure(
+            "runs",
+            None,
+            |q, t| align_runs(q, t, mode, None, &[]).unwrap().unwrap(),
+            |a, t, hash| {
+                if mode == Global {
+                    assert_eq!(a.target, 0..t.len());
+                }
+                a.target.hash(hash);
+                assert!(a.runs.windows(2).all(|w| w[0].op != w[1].op));
+                let ops = a.runs.iter().flat_map(|r| {
+                    assert!(r.len > 0);
+                    std::iter::repeat_n(r.op, r.len)
+                });
+                replay(self.q, &t[a.target], a.score, ops, hash);
+                (Some(a.score), 1)
+            },
+        );
+    }
+}
+
+fn replay(
+    q: &[u8],
+    t: &[u8],
+    d: usize,
+    ops: impl Iterator<Item = EditOperation>,
+    hash: &mut DefaultHasher,
+) {
+    use EditOperation::*;
+    let (mut i, mut j, mut cost) = (0, 0, 0);
+    for op in ops {
+        (op as u8).hash(hash);
+        if matches!(op, Match | Mismatch) {
+            assert_eq!(q[i] == t[j], op == Match);
+        }
+        i += usize::from(op != Delete);
+        j += usize::from(op != Insert);
+        cost += usize::from(op != Match);
+    }
+    assert_eq!((i, j, cost), (q.len(), t.len(), d));
+}
+
+fn global(q: &[u8]) {
+    let n = q.len();
+    let mut shared = q.to_vec();
+    let mut disjoint = q.to_vec();
+    // Include both ends so trimming cannot shrink the multiword core. The
+    // first two shared edits are A -> C and C -> G; T is absent from q.
+    for i in (0..n).step_by(16) {
+        shared[i] = match q[i] {
+            b'A' => b'C',
+            b'C' => b'G',
+            _ => b'A',
+        };
+        disjoint[i] = b'T';
+    }
+    let cert = Case {
+        name: "disjoint",
+        q,
+        targets: &[&disjoint],
+        d: n.div_ceil(16),
+    };
+    cert.score("score", |q, t| distance(q, t).unwrap());
+    cert.alignment(Global, Distance, n, None);
+    let d = distance(q, &shared).unwrap(); // realized, not planted
+    assert!(d > 55 && 2 * d < n);
+    let case = Case {
+        name: "shared",
+        q,
+        targets: &[&shared],
+        d,
+    };
+    case.score("score", |q, t| distance(q, t).unwrap());
+    for (api, k) in [
+        ("k=0", 0),
+        ("k=d-1", d - 1),
+        ("k=d", d),
+        ("k=d+1", d + 1),
+        ("k=2d", 2 * d),
+        ("k=n/2", n / 2),
+        ("k=n", n),
+        ("k=max", usize::MAX),
+    ] {
+        case.bounded(api, k);
+    }
+    for (api, hint) in [
+        ("hint=0", 0),
+        ("hint=d/4", d / 4),
+        ("hint=d", d),
+        ("hint=n/2", n / 2),
+        ("hint=max", usize::MAX),
+    ] {
+        case.score(api, |q, t| distance_with_hint(q, t, hint).unwrap());
+    }
+    case.alignment(Global, Distance, n, None);
+    case.alignment(Global, Path, n, Some(d - 1));
+    case.alignment(Global, Path, n, None);
+    case.runs(Global);
+    // Paired indels interleaved with shared-alphabet substitutions. Repeated
+    // bytes can make the planted script suboptimal, so record the actual d.
+    let mut mixed = Vec::with_capacity(n);
+    for (i, &byte) in shared.iter().enumerate() {
+        match i % 32 {
+            7 => continue,
+            19 => mixed.push(b'C'),
+            _ => (),
+        }
+        mixed.push(byte);
+    }
+    let mixed_case = Case {
+        name: "mixed",
+        q,
+        targets: &[&mixed],
+        d: distance(q, &mixed).unwrap(),
+    };
+    mixed_case.score("score", |q, t| distance(q, t).unwrap());
+    mixed_case.runs(Global);
+    let mut shifted = q.to_vec();
+    shifted.rotate_left(97);
+    let shift = Case {
+        name: "shift",
+        q,
+        targets: &[&shifted],
+        d: distance(q, &shifted).unwrap(),
+    };
+    shift.score("score", |q, t| distance(q, t).unwrap());
+}
+
+fn unequal(short: &[u8], ratio: usize) {
+    let mut long = vec![b'N'; short.len() * ratio];
+    for (chunk, &symbol) in long.chunks_exact_mut(ratio).zip(short) {
+        chunk[1] = symbol;
+    }
+    let gap = long.len() - short.len();
+    let embedded = Case {
+        name: &format!("embedded-{ratio}"),
+        q: short,
+        targets: &[&long],
+        d: gap,
+    };
+    embedded.bounded("k=gap", gap);
+    long[(short.len() - 1) * ratio + 1] = b'N'; // one too few non-N symbols, late failure
+    for (name, q, t) in [
+        ("short-long", short, long.as_slice()),
+        ("long-short", long.as_slice(), short),
+    ] {
+        let case = Case {
+            name: &format!("{name}-{ratio}"),
+            q,
+            targets: &[t],
+            d: gap + 1,
+        };
+        case.score("score", |q, t| distance(q, t).unwrap());
+        case.bounded("k=gap", gap);
+        case.bounded("k=gap+1", gap + 1);
+        case.score("hint=1", |q, t| distance_with_hint(q, t, 1).unwrap());
+    }
+}
+
+fn ties(n: usize) {
+    let t = vec![b'A'; n];
+    let mut approx = [b'A'; 129];
+    approx[64] = b'C';
+    for (name, q, d) in [("exact", &[b'A'; 64][..], 0), ("approx", &approx[..], 1)] {
+        let case = Case {
+            name,
+            q,
+            targets: &[&t],
+            d,
+        };
+        case.score("score", |q, t| infix_distance(q, t).unwrap());
+        case.locate();
+        for task in [Distance, Locations, Path] {
+            case.alignment(Infix, task, q.len() - d, None);
+        }
+        case.runs(Infix);
+    }
+    let mut bs = vec![b'B'; 8 * n];
+    let word = Case {
+        name: "disjoint-word",
+        q: &[b'A'; 64],
+        targets: &[&bs[..n]],
+        d: 64,
+    };
+    word.alignment(Infix, Locations, 1, None); // Edlib omits zero for whole words
+    let flat = Case {
+        name: "plateau",
+        q: b"A",
+        targets: &[&bs],
+        d: 1,
+    };
+    flat.alignment(Infix, Distance, 0, None);
+    flat.alignment(Infix, Locations, 0, None);
+    *bs.last_mut().unwrap() = b'A';
+    let late = Case {
+        name: "late",
+        q: b"A",
+        targets: &[&bs],
+        d: 0,
+    };
+    late.alignment(Infix, Distance, bs.len(), None);
+    late.alignment(Infix, Locations, bs.len(), None);
+}
+
+fn reuse(q: &[u8]) {
+    // Every window of length q.len() contains the central non-alphabet byte.
+    let variants: [Vec<u8>; 8] = std::array::from_fn(|i| {
+        let mut t = vec![b'N'; q.len() + 7];
+        t[i..i + q.len()].copy_from_slice(q);
+        t[i + q.len() / 2] = b'N';
+        t
+    });
+    let targets = variants.each_ref().map(Vec::as_slice);
+    for (name, targets) in [("reuse-1", &targets[..1]), ("reuse-8", &targets[..])] {
+        Case {
+            name,
+            q,
+            targets,
+            d: 1,
+        }
+        .locate();
+    }
+}
+
+// Neither end can be trimmed. Even a one-byte shorter prefix/suffix
+// retains an absent symbol, so two substitutions are optimal in every mode.
+fn profiles() {
+    for (m, alphabet) in [
+        (32, 4),
+        (64, 4),
+        (65, 1),
+        (128, 4),
+        (129, 4),
+        (257, 7),
+        (257, 8),
+        (513, 20),
+        (1025, 4),
+        (4097, 4),
+    ] {
+        let q: Vec<_> = (0..m).map(|i| (i % alphabet) as u8).collect();
+        let mut t = q.clone();
+        t[0] = 255;
+        t[m - 1] = 255;
+        let case = Case {
+            name: &format!("m{m}-a{alphabet}"),
+            q: &q,
+            targets: &[&t],
+            d: 2,
+        };
+        case.score("prefix", |q, t| prefix_distance(q, t).unwrap());
+        case.score("suffix", |q, t| suffix_distance(q, t).unwrap());
+        case.score("infix", |q, t| infix_distance(q, t).unwrap());
+        case.score("prefix-locate", |q, t| prefix_locate(q, t).unwrap().score);
+        if m == 1025 {
+            let pairs: Vec<_> = (10..250).map(|i| EqualityPair::new(i, i + 1)).collect();
+            let cfg = AlignConfig {
+                additional_equalities: &pairs,
+                ..Default::default()
+            };
+            case.score("unused-pairs", |q, t| {
+                align(q, t, &cfg).unwrap().edit_distance().unwrap()
+            });
+        }
+    }
+}
+
+fn shortcuts(q: &[u8]) {
+    let short = &q[..q.len() / 4 + 1];
+    let mut long = vec![b'N'; short.len() * 4];
+    for (chunk, &x) in long.chunks_exact_mut(4).zip(short) {
+        chunk[1] = x;
+    }
+    let gap = long.len() - short.len();
+    for (name, miss) in [
+        ("embedded", None),
+        ("late-fail", Some(short.len() - 1)),
+        ("early-fail", Some(0)),
+    ] {
+        if let Some(i) = miss {
+            long[4 * i + 1] = b'N';
+        }
+        let d = gap + usize::from(miss.is_some());
+        let case = Case {
+            name,
+            q: &long,
+            targets: &[short],
+            d,
+        };
+        case.score("score", |q, t| distance(q, t).unwrap());
+        case.bounded("gap+8", gap + 8);
+        case.alignment(Global, Distance, short.len(), None);
+        case.alignment(Global, Locations, short.len(), Some(gap));
+        case.measure(
+            "infix-gap",
+            Some(gap),
+            |q, t| infix_distance_at_most(q, t, gap).unwrap(),
+            |score, _, _| (score, 0),
+        );
+        case.measure(
+            "infix-locate-gap",
+            Some(gap),
+            |q, t| infix_locate_at_most(q, t, gap).unwrap(),
+            |hit, t, _| {
+                if let Some(hit) = hit {
+                    assert_eq!(hit.target, 0..t.len());
+                    (Some(hit.score), 1)
+                } else {
+                    (None, 0)
+                }
+            },
+        );
+        case.score("infix", |q, t| infix_distance(q, t).unwrap());
+        case.locate();
+        case.score("prefix-locate", |q, t| prefix_locate(q, t).unwrap().score);
+        for (api, mode) in [
+            ("infix-ends", Infix),
+            ("prefix-ends", AlignmentMode::Prefix),
+        ] {
+            let cfg = AlignConfig {
+                mode,
+                ..Default::default()
+            };
+            case.score(api, |q, t| {
+                align(q, t, &cfg).unwrap().edit_distance().unwrap()
+            });
+        }
+        if let Some(i) = miss {
+            long[4 * i + 1] = short[i];
+        }
+    }
+    // Cases where a gap-aware start is viable but insufficient, not just
+    // embeddings that always hit on the first feasible attempt.
+    for (gap, stride) in [
+        (65, 4),
+        (511, 4),
+        (q.len() / 2, 4),
+        (q.len() / 4, 128),
+        (q.len() / 3, 128),
+    ] {
+        let mut t = q[gap..].to_vec();
+        for x in t.iter_mut().step_by(stride) {
+            *x = b'N';
+        }
+        let d = gap + t.len().div_ceil(stride);
+        let case = Case {
+            name: &format!("gap-{gap}"),
+            q,
+            targets: &[&t],
+            d,
+        };
+        case.score("infix", |q, t| infix_distance(q, t).unwrap());
+        case.score("prefix-locate", |q, t| prefix_locate(q, t).unwrap().score);
+        case.score("infix-locate", |q, t| infix_locate(q, t).unwrap().score);
+        for (api, mode) in [
+            ("infix-ends", Infix),
+            ("prefix-ends", AlignmentMode::Prefix),
+            ("suffix", AlignmentMode::Suffix),
+        ] {
+            let cfg = AlignConfig {
+                mode,
+                ..Default::default()
+            };
+            case.score(api, |q, t| {
+                align(q, t, &cfg).unwrap().edit_distance().unwrap()
+            });
+        }
+    }
+    let mut trimmed = q.to_vec();
+    let mid = q.len() / 2;
+    trimmed[mid] = b'N';
+    let case = Case {
+        name: "trimmed",
+        q,
+        targets: &[&trimmed],
+        d: 1,
+    };
+    case.alignment(Global, Distance, q.len(), None);
+    case.alignment(Global, Locations, q.len(), Some(1));
+    case.bounded("vacuous-core", 1);
+    let mut disjoint = q.to_vec();
+    for x in disjoint.iter_mut().step_by(16) {
+        *x = b'N';
+    }
+    let case = Case {
+        name: "disjoint",
+        q,
+        targets: &[&disjoint],
+        d: q.len().div_ceil(16),
+    };
+    case.alignment(Global, Distance, q.len(), None);
+    case.alignment(Global, Locations, q.len(), None);
+}
+
+fn budgets(q: &[u8]) {
+    let n = q.len();
+    // Reciprocal edits defeat the literal diagonal certificate. Include the
+    // first and last positions, so every bound applies to the same full core.
+    for (name, step) in [("sparse", 256), ("medium", 16), ("dense", 2)] {
+        let mut t = q.to_vec();
+        for x in t.iter_mut().step_by(step) {
+            *x = match *x {
+                b'A' => b'C',
+                b'C' => b'G',
+                _ => b'A',
+            };
+        }
+        t[0] = q[16];
+        t[16] = q[0];
+        let d = distance(q, &t).unwrap();
+        let case = Case {
+            name,
+            q,
+            targets: &[&t],
+            d,
+        };
+        case.score("score", |q, t| distance(q, t).unwrap());
+        for (api, k) in [
+            ("k=d-1", d - 1),
+            ("k=d", d),
+            ("k=d+1", d + 1),
+            ("k=2d", 2 * d),
+            ("k=n/2", n / 2),
+            ("k=max", usize::MAX),
+        ] {
+            case.bounded(api, k);
+        }
+        for (api, hint) in [
+            ("hint=0", 0),
+            ("hint=64", 64),
+            ("hint=d/2", d / 2),
+            ("hint=d", d),
+            ("hint=n/2", n / 2),
+            ("hint=max", usize::MAX),
+        ] {
+            case.score(api, |q, t| distance_with_hint(q, t, hint).unwrap());
+        }
+        case.alignment(Global, Path, n, None);
+        case.alignment(Global, Path, n, Some(usize::MAX));
+    }
+    // Restrictive before trimming, vacuous afterwards. Keep a multiword
+    // core with shared mismatch alphabets so a diagonal proof can't hide it.
+    let mut core = q.to_vec();
+    core[0] = q[16];
+    core[16] = q[0];
+    core[n - 1] = b'N';
+    let framed_q = [&[0; 128][..], q, &[255; 128]].concat();
+    let framed_t = [&[0; 128][..], &core, &[255; 128]].concat();
+    let framed = Case {
+        name: "framed",
+        q: &framed_q,
+        targets: &[&framed_t],
+        d: distance(q, &core).unwrap(),
+    };
+    framed.score("score", |q, t| distance(q, t).unwrap());
+    framed.bounded("k=core", n);
+    framed.bounded("k=max", usize::MAX);
+    framed.alignment(Global, Locations, framed_t.len(), Some(n));
+
+    // A dense middle can fool a prefix sample and vice versa. Keep a
+    // reciprocal pair in the common alphabet to defeat diagonal proofs.
+    for (name, center) in [("burst", true), ("quiet-center", false)] {
+        let mut t = q.to_vec();
+        for i in 0..n {
+            if ((n / 4..3 * n / 4).contains(&i) == center) && i % 2 == 0 {
+                t[i] = b'N';
+            }
+        }
+        t[0] = q[16];
+        t[16] = q[0];
+        t[n - 1] = b'N';
+        let d = distance(q, &t).unwrap();
+        let case = Case {
+            name,
+            q,
+            targets: &[&t],
+            d,
+        };
+        case.bounded("k=d-1", d - 1);
+        case.bounded("k=d", d);
+        case.bounded("k=n/2", n / 2);
+        for (api, hint) in [("hint=64", 64), ("hint=d", d), ("hint=max", usize::MAX)] {
+            case.score(api, |q, t| distance_with_hint(q, t, hint).unwrap());
+        }
+    }
+    // Clamping a zero hint to a nonzero gap must not cause logarithmically
+    // many almost-identical scans of a wide band.
+    let mut gapped = q[..n / 2].to_vec();
+    for x in gapped.iter_mut().step_by(16) {
+        *x = b'N';
+    }
+    let skew = Case {
+        name: "skew",
+        q,
+        targets: &[&gapped],
+        d: n - gapped.len() + gapped.len().div_ceil(16),
+    };
+    skew.score("hint=0", |q, t| distance_with_hint(q, t, 0).unwrap());
+    skew.score("score", |q, t| distance(q, t).unwrap());
+    // Similar, shifted and dissimilar cores at the 56-edit crossover.
+    for shift in [4, 28, 29, 64, 256] {
+        let mut target = q.to_vec();
+        target.rotate_left(shift);
+        target[0] = b'N';
+        target[n - 1] = b'N';
+        let case = Case {
+            name: &format!("shift-{shift}"),
+            q,
+            targets: &[&target],
+            d: distance(q, &target).unwrap(),
+        };
+        case.score("score", |q, t| distance(q, t).unwrap());
+        case.bounded("k=56", 56);
+    }
+    for d in [56, 57, 64, 65, 128] {
+        let mut target = q.to_vec();
+        target[0] = q[16];
+        target[16] = q[0];
+        for i in 1..=d - 2 {
+            target[16 + i * (n - 17) / (d - 2)] = b'N';
+        }
+        let case = Case {
+            name: &format!("spread-{d}"),
+            q,
+            targets: &[&target],
+            d: distance(q, &target).unwrap(),
+        };
+        case.score("score", |q, t| distance(q, t).unwrap());
+        case.bounded("k=56", 56);
+    }
+    for m in [65, 129, 513, n] {
+        let q = &q[..m];
+        let mut t = q.to_vec();
+        t[0] = q[16];
+        t[16] = q[0];
+        t[m - 1] = b'N';
+        for (name, start) in [
+            ("hit", None),
+            ("early-miss", Some(0)),
+            ("late-miss", Some(m - 60)),
+        ] {
+            let mut target = t.clone();
+            if let Some(i) = start {
+                target[i..i + 60].fill(b'N');
+                // Keep the reciprocal pair, even on early misses.
+                target[0] = q[16];
+                target[16] = q[0];
+            }
+            let case = Case {
+                name: &format!("slide-{m}-{name}"),
+                q,
+                targets: &[&target],
+                d: distance(q, &target).unwrap(),
+            };
+            case.bounded("k=56", 56);
+            case.bounded("k=8", 8);
+            case.score("score", |q, t| distance(q, t).unwrap());
+        }
+    }
+}
+
+fn traceback() {
+    for (m, n) in [
+        (10, 70),
+        (32, 129),
+        (63, 1024),
+        (64, 1024),
+        (64, 8192),
+        (64, 21845),
+        (64, 21846),
+        (65, 1024),
+        (127, 1024),
+        (129, 129),
+    ] {
+        let q = vec![b'A'; m];
+        let t = vec![b'B'; n];
+        let case = Case {
+            name: &format!("leaf-{m}-{n}"),
+            q: &q,
+            targets: &[&t],
+            d: n,
+        };
+        case.alignment(Global, Path, n, None);
+        case.alignment(Global, Path, n, Some(n - 1));
+    }
+    // The same unaligned script can be inconclusive on a hit or on a miss.
+    for n in [64, 256, 1536] {
+        let q: Vec<_> = (0..n).map(|i| b"ACGT"[i % 4]).collect();
+        let mut shifted = q.clone();
+        shifted.rotate_left(1);
+        let dense = vec![b'N'; n];
+        let mut sparse = q.clone();
+        sparse[0] = b'N';
+        sparse[n - 1] = b'N';
+        for (label, t, d) in [
+            ("shift", &shifted, 2),
+            ("dense", &dense, n),
+            ("sparse", &sparse, 2),
+        ] {
+            let case = Case {
+                name: &format!("{label}-{n}"),
+                q: &q,
+                targets: &[t],
+                d,
+            };
+            case.alignment(Global, Path, n, Some(2));
+        }
+    }
+}
+
+fn history(smoke: bool) {
+    // A failed tight search opens very few blocks in a long column.
+    let hostile = if smoke { 4097 } else { 131073 };
+    let q = vec![b'A'; hostile];
+    let t = vec![b'N'; hostile];
+    Case {
+        name: "early-miss",
+        q: &q,
+        targets: &[&t],
+        d: hostile,
+    }
+    .alignment(Global, Path, hostile, Some(2));
+    for n in [1617, 2048, 4097, 8193, 16385] {
+        let q = vec![b'A'; n];
+        let shifted: Vec<_> = (0..n).map(|i| b"ACGT"[i % 4]).collect();
+        let mut insert = shifted[1..].to_vec();
+        insert.push(b'N');
+        let shift = Case {
+            name: &format!("indel-{n}"),
+            q: &shifted,
+            targets: &[&insert],
+            d: 2,
+        };
+        shift.alignment(Global, Path, n, Some(2));
+        shift.alignment(Global, Path, n, None);
+        shift.runs(Global);
+        let mut tied = q.clone();
+        tied.push(b'A');
+        let case = Case {
+            name: &format!("tie-{n}"),
+            q: &q,
+            targets: &[&tied],
+            d: 1,
+        };
+        case.alignment(Global, Path, tied.len(), Some(1));
+        for (label, step) in [("thin", 512), ("retries", 16)] {
+            let mut t = q.clone();
+            for x in t.iter_mut().step_by(step) {
+                *x = b'N';
+            }
+            let case = Case {
+                name: &format!("{label}-{n}"),
+                q: &q,
+                targets: &[&t],
+                d: n.div_ceil(step),
+            };
+            case.alignment(Global, Path, n, None);
+            case.alignment(Global, Path, n, Some(case.d));
+            case.alignment(Global, Path, n, Some(case.d - 1));
+        }
+    }
+    if !smoke {
+        // Large gap: three full checkpoints exceed the 1 MiB history cap.
+        let q = vec![b'A'; 1 << 20];
+        let t = [b'A'; 64];
+        let case = Case {
+            name: "exhaust",
+            q: &q,
+            targets: &[&t],
+            d: q.len() - t.len(),
+        };
+        case.alignment(Global, Path, t.len(), Some(case.d));
+    }
+}
+
+// Include construction and destruction in each batch. Distinct leading
+// flanks identify each target; no target contains the missing X markers.
+#[cfg(edlib_reuse)]
+fn prepared_infix() {
+    for m in [32, 193] {
+        for d in [0, 1, m / 4] {
+            let mut q: Vec<_> = (0..m).map(|i| b"ACGT"[i % 4]).collect();
+            for i in 0..d {
+                q[4 * i] = b'X';
+            }
+            let mut span = q.clone();
+            for i in 0..d {
+                span[4 * i] = b'A';
+            }
+            let variants: Vec<_> = (0..1024u32)
+                .map(|id| {
+                    let mut t = Vec::with_capacity(m + 32);
+                    let bits = id.wrapping_mul(0x9e37_79b1);
+                    t.extend((0..16).map(|i| b"ACGT"[((bits >> (2 * i)) & 3) as usize]));
+                    t.extend_from_slice(&span);
+                    t.extend_from_slice(b"ACGTACGTACGTACGT");
+                    t
+                })
+                .collect();
+            let targets: Vec<_> = variants.iter().map(Vec::as_slice).collect();
+            for count in [1, 8, 64, 1024] {
+                let c = Case {
+                    name: &format!("reuse-{m}-{d}-{count}"),
+                    q: &q,
+                    targets: &targets[..count],
+                    d,
+                };
+                c.score("one-shot", |q, t| infix_distance(q, t).unwrap());
+                c.batch(
+                    "prepared",
+                    None,
+                    |q| rust_edlib::InfixQuery::new(q).unwrap(),
+                    |p, _, t| p.distance(t).unwrap(),
+                    |s, _, _| (Some(s), 0),
+                );
+                if d != 0 {
+                    c.measure(
+                        "one-shot-bounded",
+                        Some(d),
+                        |q, t| infix_distance_at_most(q, t, d).unwrap(),
+                        |s, _, _| (s, 0),
+                    );
+                    c.batch(
+                        "prepared-bounded",
+                        Some(d),
+                        |q| rust_edlib::InfixQuery::new(q).unwrap(),
+                        |p, _, t| p.distance_at_most(t, d).unwrap(),
+                        |s, _, _| (s, 0),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn width() {
+    // Sweep budgets, not just dimensions. The counter run records actual
+    // active words; the workload name only identifies the nominal width.
+    for words in [1, 2, 7, 8, 9, 16, 17] {
+        let k = 64 * words;
+        for (label, alphabet) in [("local", 4), ("carry", 97)] {
+            let q: Vec<_> = (0..4097).map(|i| (i % alphabet) as u8).collect();
+            let mut t = q.clone();
+            // Crossing mismatch alphabets defeat the literal certificate.
+            t[0] = q[1];
+            t[1] = q[0];
+            t[q.len() - 1] = 255;
+            // A dense center keeps the wide-bound pilot from replacing
+            // the requested sweep by a narrow one.
+            t[1984..2016].fill(255);
+            let case = Case {
+                name: &format!("{label}-{words}"),
+                q: &q,
+                targets: &[&t],
+                d: distance(&q, &t).unwrap(),
+            };
+            case.bounded("bound", k);
+            if words == 1 {
+                // A complete wide leaf even when a trial dispatches narrow
+                // bands to portable. Its 512 unknown bytes force 512 edits.
+                let mut wide = q[..1024].to_vec();
+                wide[..511].fill(255);
+                wide[1023] = 255;
+                Case {
+                    name: &format!("{label}-leaf"),
+                    q: &q[..1024],
+                    targets: &[&wide],
+                    d: 512,
+                }
+                .alignment(Global, Path, 1024, Some(512));
+                for v in t.iter_mut().step_by(8) {
+                    *v = 255;
+                }
+                t[0] = q[1];
+                let retry = Case {
+                    name: &format!("{label}-widen"),
+                    q: &q,
+                    targets: &[&t],
+                    d: distance(&q, &t).unwrap(),
+                };
+                retry.score("score", |q, t| distance(q, t).unwrap());
+                retry.alignment(Global, Path, t.len(), None);
+            }
+        }
+    }
+}
+
+fn main() {
+    #[cfg(edlib_heap)]
+    let columns = "allocs_per_call\tpeak_bytes\tretained_bytes_per_call";
+    #[cfg(edlib_counters)]
+    let columns = "profiles\tattempts\tcolumns\twords\treverse_searches\ttrace_bytes\tcheckpoint_bytes\tcheckpoints\tcertified_cuts\trecomputed_columns\tpasses";
+    #[cfg(not(any(edlib_heap, edlib_counters)))]
+    let columns = "calls_per_sample\tns_per_call";
+    println!("case\tm\tn\ttargets\td\tstatus\tspans\tchecksum\t{columns}");
+    let panel = std::env::args().nth(1).unwrap();
+    if panel == "profiles" {
+        return profiles();
+    }
+    let smoke = std::env::args().nth(2).as_deref() == Some("--smoke");
+    match panel.as_str() {
+        "trace" => return traceback(),
+        "history" => return history(smoke),
+        "width" => return width(),
+        #[cfg(edlib_reuse)]
+        "reuse" => return prepared_infix(),
+        _ => (),
+    }
+    let n = if smoke { 1025 } else { 4097 };
+    let mut state = 1u32;
+    let mut q: Vec<_> = (0..n)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            b"ACG"[((state >> 16) % 3) as usize]
+        })
+        .collect();
+    q[0] = b'A';
+    q[16] = b'C';
+    match panel.as_str() {
+        "shortcuts" => return shortcuts(&q),
+        "budgets" => return budgets(&q),
+        _ => (),
+    }
+    global(&q);
+    unequal(&q[..n / 4 + 1], 4);
+    unequal(&q[..65], 256);
+    ties(if smoke { 1024 } else { 16_384 });
+    reuse(&q[..n / 2 + 1]);
+}

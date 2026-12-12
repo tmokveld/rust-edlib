@@ -15,16 +15,26 @@ struct Site {
 
 enum State {
     Unknown,
-    Band { first: usize, blocks: Box<[Block]> },
-    Cut { row: usize, score: usize },
+    Band {
+        first: usize,
+        range: std::ops::Range<usize>,
+    },
+    Cut {
+        row: usize,
+        score: usize,
+    },
 }
 
-pub(super) struct Cuts(Vec<Site>);
+#[derive(Default)]
+pub(super) struct Cuts {
+    sites: Vec<Site>,
+    history: Vec<Block>,
+}
 
 impl Cuts {
     pub fn new(m: usize, n: usize) -> Self {
         if m <= WORD_BITS || n == 1 {
-            return Self(Vec::new());
+            return Self::default();
         }
         // Estimate the depth at which rectangles fit. Actual query splits can
         // be uneven: an absent site just leaves an ordinary Hirschberg split.
@@ -36,7 +46,10 @@ impl Cuts {
         {
             leaves *= 2;
         }
-        let mut sites = Vec::with_capacity(leaves - 1);
+        let mut sites = Vec::new();
+        if sites.try_reserve_exact(leaves - 1).is_err() {
+            return Self::default(); // Checkpoints are optional.
+        }
         fn plan(sites: &mut Vec<Site>, start: usize, len: usize, leaves: usize) {
             if leaves == 1 {
                 return;
@@ -50,43 +63,80 @@ impl Cuts {
             plan(sites, start + half, len - half, leaves / 2);
         }
         plan(&mut sites, 0, n, leaves);
-        Self(sites)
+        Self {
+            sites,
+            history: Vec::new(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.sites.is_empty()
     }
 
-    pub fn score(&mut self, profile: &Profile, target: Sequence<'_>, k: usize) -> Option<usize> {
-        if self.0.is_empty() {
-            return distance_global(profile, target, k, &mut Vec::new());
+    pub fn score(
+        &mut self,
+        profile: &Profile,
+        target: Sequence<'_>,
+        k: usize,
+        blocks: &mut Vec<Block>,
+    ) -> Option<usize> {
+        if self.is_empty() {
+            return distance_global(profile, target, k, blocks);
         }
-        let mut room = (TRACE_BYTES - self.metadata_bytes()) / size_of::<Block>();
+        let limit = (TRACE_BYTES - self.metadata_bytes()) / size_of::<Block>();
+        // A complete in-order plan has 2^depth - 1 sites. Removing every
+        // other site starting at zero removes exactly the deepest level.
+        // Reserve room for later, shallower cuts before the forward sweep
+        // reaches the first descendant. Still try the actual band at the root.
+        let width = crate::kernel::trace_capacity(profile, target.len(), k).words;
+        let keep = (limit / width).max(1);
+        while self.sites.len() > keep {
+            let mut skip = false;
+            self.sites.retain(|_| {
+                skip = !skip;
+                !skip
+            });
+        }
         let mut i = 0;
-        let next = self.0[0].column;
+        let next = self.sites[0].column;
         let mut exhausted = false;
-        let end = global_recording(profile, target, k, target.len(), next, |_, band| {
-            if band.blocks.len() > room {
+        // Every completed pass overwrites every saved offset. No previous
+        // attempt is read while the new one is in progress.
+        let history = &mut self.history;
+        history.clear();
+        let end = global_recording(profile, target, k, target.len(), blocks, next, |_, band| {
+            let start = history.len();
+            let needed = start + band.blocks.len();
+            if needed > limit {
                 exhausted = true;
-                return usize::MAX; // Keep scoring to the endpoint.
+                return usize::MAX;
             }
-            self.0[i].state = State::Band {
+            if needed > history.capacity() {
+                // Estimate from the first real band rather than reserving
+                // the full budget for a possibly very narrow search.
+                let grow = if start == 0 {
+                    band.blocks.len().saturating_mul(self.sites.len())
+                } else {
+                    history.capacity() * 2
+                };
+                let capacity = grow.max(needed).min(limit);
+                if history.try_reserve_exact(capacity - start).is_err() {
+                    exhausted = true;
+                    return usize::MAX;
+                }
+            }
+            history.extend_from_slice(band.blocks);
+            self.sites[i].state = State::Band {
                 first: band.first,
-                blocks: band.blocks.into(),
+                range: start..needed,
             };
-            room -= band.blocks.len();
             i += 1;
-            self.0.get(i).map_or(usize::MAX, |site| site.column)
+            self.sites.get(i).map_or(usize::MAX, |site| site.column)
         });
-        let d = end.and_then(|column| column.distance(profile.len, k));
         if exhausted {
-            self.0 = Vec::new();
-        } else if d.is_none() {
-            for site in &mut self.0[..i] {
-                site.state = State::Unknown;
-            }
+            *self = Self::default();
         }
-        d
+        end.and_then(|column| column.distance(profile.len, k))
     }
 
     pub fn resolve(
@@ -95,31 +145,37 @@ impl Cuts {
         target: &[u8],
         pairs: &[EqualityPair],
         d: usize,
+        blocks: &mut Vec<Block>,
     ) -> Result<(), AlignError> {
-        let Some(first) = self.0.first() else {
+        let Some(first) = self.sites.first() else {
             return Ok(());
         };
         let (m, n) = (query.len(), target.len());
         let stop = n - first.column;
+        count!(recomputed_columns: stop);
         let profile = Profile::new(Sequence::reversed(query), pairs)?;
         // Request just the split sites, in reverse traversal order.
-        let next = n - self.0.last().unwrap().column;
-        let mut it = self.0.iter_mut().rev().peekable();
+        let next = n - self.sites.last().unwrap().column;
+        let mut it = self.sites.iter_mut().rev().peekable();
+        let history = std::mem::take(&mut self.history);
         global_recording(
             &profile,
             Sequence::reversed(target),
             d,
             stop,
+            blocks,
             next,
             |_, right| {
                 let s = it.next().unwrap();
                 let State::Band {
                     first: saved_first,
-                    blocks: saved,
+                    range,
                 } = &s.state
                 else {
                     unreachable!()
                 };
+                let saved = &history[range.clone()];
+                count!(checkpoints: 1, checkpoint_bytes: size_of_val(saved));
                 let left = Band {
                     first: *saved_first,
                     blocks: saved,
@@ -131,6 +187,7 @@ impl Cuts {
                     // endpoints aren't known yet. Every local optimum extends to a
                     // global optimum, so only a unique global crossing suffices.
                     if s.column == n / 2 || rows.next().is_none() {
+                        count!(certified_cuts: 1);
                         State::Cut { row, score }
                     } else {
                         State::Unknown
@@ -144,7 +201,7 @@ impl Cuts {
     }
 
     fn metadata_bytes(&self) -> usize {
-        self.0.capacity() * size_of::<Site>()
+        self.sites.capacity() * size_of::<Site>()
     }
 
     pub fn append<O: Output>(
@@ -166,17 +223,17 @@ impl Cuts {
                 && needs_trace
                 && !trace_fits_budget(blocks, n, TRACE_BYTES - self.metadata_bytes())
             {
-                self.0 = Vec::new();
+                self.sites = Vec::new();
             }
             return append_alignment(query, target, pairs, d, None, output);
         }
         let (q0, t0, d0) = origin;
         let middle = n / 2;
         let cut = self
-            .0
+            .sites
             .binary_search_by_key(&(t0 + middle), |site| site.column)
             .ok()
-            .and_then(|i| match self.0[i].state {
+            .and_then(|i| match self.sites[i].state {
                 State::Cut { row, score } => Some((row - q0, score - d0)),
                 _ => None,
             });

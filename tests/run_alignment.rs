@@ -275,17 +275,20 @@ fn literal_shortcuts_preserve_legacy_ties_and_do_not_use_custom_equalities() {
 
     let query = b"ba";
     let target = b"bbaa";
-    let config = AlignConfig {
-        task: AlignmentTask::Path,
-        ..Default::default()
-    };
-    let legacy = align(query, target, &config).unwrap();
-    assert_eq!(legacy.path(), Some(&[Match, Delete, Match, Delete][..]));
-    let hit = align_runs(query, target, AlignmentMode::Global, Some(2), &[])
-        .unwrap()
-        .unwrap();
-    assert_eq!(hit.score, 2);
-    replay(query, target, &[], &hit);
+    for max_distance in [None, Some(2), Some(target.len()), Some(usize::MAX)] {
+        let config = AlignConfig {
+            task: AlignmentTask::Path,
+            max_distance,
+            ..Default::default()
+        };
+        let legacy = align(query, target, &config).unwrap();
+        assert_eq!(legacy.path(), Some(&[Match, Delete, Match, Delete][..]));
+        let hit = align_runs(query, target, AlignmentMode::Global, max_distance, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.score, 2);
+        replay(query, target, &[], &hit);
+    }
 
     let query = [b'A'; 65];
     let target = [&[b'_'; 33][..], &[b'a'; 65], b"_"].concat();

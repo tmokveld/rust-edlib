@@ -79,6 +79,147 @@ fn small_hints_handle_indel_excursions_at_both_edges() {
 }
 
 #[test]
+fn untrimmed_sliding_edges_distinguish_scores_55_56_and_57() {
+    // More than one word survives trimming, with a partial final slide.
+    // check() tries both orientations, including hints zero and d-1.
+    let mut query: Vec<u8> = (0..137).collect();
+    for gap in [55, 56] {
+        let pad = vec![255; gap];
+        let embedded = [&pad[1..], &query, &[255]].concat();
+        check(&query, &embedded, gap);
+        let mismatch = [&pad[..], &query[..136], &[255]].concat();
+        check(&query, &mismatch, gap + 1);
+    }
+
+    // Distinct bytes force every match onto one diagonal. Reverse both
+    // inputs to visit the opposite edge: +/-28 at gap zero, then 56 or -1
+    // just outside the viable sliding band at gap 55 (score 57).
+    for (inserted, deleted) in [(28, 28), (56, 1)] {
+        let mut target = vec![255; inserted];
+        target.extend_from_slice(&query[..query.len() - deleted]);
+        check(&query, &target, inserted + deleted);
+        query.reverse();
+        target.reverse();
+        check(&query, &target, inserted + deleted);
+    }
+}
+
+#[test]
+fn partial_last_slide_keeps_inclusive_hits_after_an_expensive_prefix() {
+    let query = [b'A'; 2_053];
+    for d in [8, 56, 57, 129] {
+        // Every B needs one edit, including one insertion. The long matching
+        // tail cannot rescue a prefix that has already exceeded the cutoff.
+        let mut target = [b'A'; 2_054];
+        target[..d - 1].fill(b'B');
+        target[query.len()] = b'B'; // Prevent suffix trimming.
+        for k in [7, 8, 55, 56] {
+            assert_eq!(
+                distance_at_most(&query, &target, k),
+                Ok((k >= d).then_some(d))
+            );
+        }
+        assert_eq!(distance_with_hint(&query, &target, 1), Ok(d));
+    }
+}
+
+#[test]
+fn loose_cutoffs_and_misleading_hints_still_require_an_exact_score() {
+    let query = [b'A'; 4_097];
+    let k = 1_024;
+    for d in [2, k, k + 1] {
+        // Both fringes look cheap regardless of the damage in the middle.
+        let mut target = [b'A'; 4_098];
+        target[0] = b'B';
+        target[query.len()] = b'B';
+        target[1_500..1_500 + d - 2].fill(b'B');
+        for hint in [0, 1, 2, query.len() - 1, usize::MAX] {
+            assert_eq!(distance_with_hint(&query, &target, hint), Ok(d));
+        }
+        let expected = Ok((k >= d).then_some(d));
+        assert_eq!(distance_at_most(&query, &target, k), expected);
+        assert_eq!(
+            GlobalProbe::new(&query, &target).distance_at_most(k),
+            expected
+        );
+    }
+}
+
+#[test]
+fn cheap_middle_does_not_hide_an_inclusive_hit_or_miss_at_the_ends() {
+    let query = [b'A'; 1025];
+    let k = 520;
+    for d in [k, k + 1] {
+        let mut target = [b'A'; 1026];
+        // Each B requires an edit. One absorbs the mandatory gap, and
+        // substitutions for the others attain d. The entire center agrees.
+        target[..260].fill(b'B');
+        target[1026 - (d - 260)..].fill(b'B');
+        for (q, t) in [(&query[..], &target[..]), (&target[..], &query[..])] {
+            let expected = Ok((d <= k).then_some(d));
+            assert_eq!(distance_at_most(q, t, k), expected);
+            assert_eq!(GlobalProbe::new(q, t).distance_at_most(k), expected);
+            assert_eq!(distance_with_hint(q, t, k), Ok(d));
+        }
+    }
+}
+
+#[test]
+fn skewed_global_scores_recover_from_early_and_late_embedding_failures() {
+    let short = [b'A'; 513];
+    let long = [&[0; 2_048][..], &short, &[255]].concat();
+    let gap = long.len() - short.len();
+    for missing in [None, Some(0), Some(short.len() - 1)] {
+        let mut query = short;
+        if let Some(i) = missing {
+            query[i] = b'B';
+        }
+        let d = gap + usize::from(missing.is_some());
+        check(&query, &long, d);
+        let loose = gap + short.len() / 2;
+        assert_eq!(distance_at_most(&query, &long, loose), Ok(Some(d)));
+        let probe = GlobalProbe::new(&long, &query);
+        assert_eq!(probe.distance_at_most(gap), Ok((d == gap).then_some(d)));
+        assert_eq!(probe.distance_at_most(loose), Ok(Some(d)));
+    }
+}
+
+#[test]
+fn below_gap_estimates_handle_one_missing_match_and_severe_underestimates() {
+    let short = [b'A'; 1025];
+    let mut long = [b'N'; 4100];
+    for chunk in long.chunks_exact_mut(4) {
+        chunk[1] = b'A';
+    }
+    let gap = long.len() - short.len();
+    for missing in [0, 1, 2, 257, short.len()] {
+        // Every N costs an edit. Match the remaining As and substitute
+        // for the missing ones to attain the lower bound.
+        long[4 * (short.len() - missing)..].fill(b'N');
+        let d = gap + missing;
+        for (q, t) in [(&short[..], &long[..]), (&long[..], &short[..])] {
+            for hint in [0, 1, gap - 1, gap, gap + 1] {
+                assert_eq!(distance_with_hint(q, t, hint), Ok(d));
+            }
+            assert_eq!(distance_at_most(q, t, d - 1), Ok(None));
+            assert_eq!(distance_at_most(q, t, d), Ok(Some(d)));
+        }
+    }
+}
+
+#[test]
+fn dense_ends_and_sparse_center_need_more_than_the_hint() {
+    // Each B costs one edit. Absorb the gap in those edits, leaving the
+    // long center untouched. Even the mandatory gap has zero extra slack.
+    let query = [b'A'; 1_025];
+    let target = [&[b'B'; 128][..], &[b'A'; 834], &[b'B'; 128]].concat();
+    check(&query, &target, 256);
+    for hint in [64, 65, 66] {
+        assert_eq!(distance_with_hint(&query, &target, hint), Ok(256));
+    }
+}
+
+#[test]
 fn underestimated_hint_still_finds_the_exact_score() {
     let a: Vec<u8> = (0..265).map(|i| ((37 * i + i / 7) % 251) as u8).collect();
     // The optimum leaves the sliding window, which would overestimate the score.
@@ -87,8 +228,8 @@ fn underestimated_hint_still_finds_the_exact_score() {
     b[240..].fill(253);
     check(&a, &b, scalar(&a, &b));
 
-    // Below-gap hints start at the mandatory gap, not at gap plus the hint.
-    // Finding this optimum also requires growing zero extra slack after a miss.
+    // The estimate is below the mandatory gap. The optimum still needs
+    // four more edits than that gap, so the narrow attempt must widen.
     let target = [&[255; 129], &a[..261], &[254; 4]].concat();
     check(&a, &target, 133);
     check(&a, &a, 0);

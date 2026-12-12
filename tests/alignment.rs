@@ -10,25 +10,37 @@ use rust_edlib::{distance_at_most, distance_with_hint};
 fn exercise(query: &[u8], target: &[u8], pairs: &[EqualityPair]) {
     for mode in MODES {
         let expected = quadratic(query, target, mode, pairs);
-        for task in TASKS {
-            for limit in limits(expected.distance) {
-                let config = AlignConfig {
-                    mode,
-                    task,
-                    max_distance: limit,
-                    additional_equalities: pairs,
-                };
-                let result = align(query, target, &config).unwrap_or_else(|error| {
-                    panic!("seed={SEED:#x} {config:?} query={query:?} target={target:?}: {error}")
-                });
-                assert_snapshot(
-                    query,
-                    target,
-                    &config,
-                    &expected,
-                    &Snapshot::capture(&result),
-                );
-            }
+        let bounds = limits(expected.distance);
+        check_tasks(query, target, mode, pairs, &expected, &bounds);
+    }
+}
+
+fn check_tasks(
+    query: &[u8],
+    target: &[u8],
+    mode: AlignmentMode,
+    pairs: &[EqualityPair],
+    expected: &Expected,
+    bounds: &[Option<usize>],
+) {
+    for task in TASKS {
+        for &max_distance in bounds {
+            let config = AlignConfig {
+                mode,
+                task,
+                max_distance,
+                additional_equalities: pairs,
+            };
+            let result = align(query, target, &config).unwrap_or_else(|error| {
+                panic!("seed={SEED:#x} {config:?} query={query:?} target={target:?}: {error}")
+            });
+            assert_snapshot(
+                query,
+                target,
+                &config,
+                expected,
+                &Snapshot::capture(&result),
+            );
         }
     }
 }
@@ -104,6 +116,166 @@ fn score_only_distances_match_scalar_dp() {
     *target.last_mut().unwrap() ^= 1;
     check(&query, &target);
     check(&target, &query);
+}
+
+fn framed(core: &[u8]) -> Vec<u8> {
+    [&[0; 65][..], core, &[255; 63]].concat()
+}
+
+#[test]
+fn configured_global_shortcuts_keep_the_original_target_span() {
+    let check = |a: &[u8], b: &[u8], pairs: &[EqualityPair]| {
+        let (a, b) = (framed(a), framed(b));
+        for (query, target) in [(&a, &b), (&b, &a)] {
+            let mode = AlignmentMode::Global;
+            let expected = quadratic(query, target, mode, pairs);
+            check_tasks(
+                query,
+                target,
+                mode,
+                pairs,
+                &expected,
+                &limits(expected.distance),
+            );
+        }
+    };
+    check(b"", b"_", &[]);
+    check(b"A", b"__A_", &[]);
+    check(b"ABC", b"_CAB_", &[]);
+    let embedded = [&[b'_'; 513][..], &[b'A'; 129], b"_"].concat();
+    check(&[b'A'; 129], &embedded, &[]);
+
+    // A literal diagonal proof counts every byte. With direct equalities
+    // only x costs an edit; A ~ a and a ~ x do not imply A ~ x.
+    let mut target = [b'a'; 321];
+    target[128] = b'x';
+    check(&[b'A'; 321], &target, &[]);
+    let pairs = [EqualityPair::new(b'A', b'a'), EqualityPair::new(b'a', b'x')];
+    check(&[b'A'; 321], &target, &pairs);
+}
+
+#[test]
+fn inclusive_and_vacuous_cutoffs_preserve_results_across_pinned_trims() {
+    use rust_edlib::{
+        align_runs, infix_distance_at_most, prefix_distance_at_most, suffix_distance_at_most,
+    };
+
+    let (head, tail) = ([b'P'; 65], [b'S'; 63]);
+    let query = [&head[..], &[b'A'; 65], &tail].concat();
+    let target = [&head[..], b"XXXXX", &[b'A'; 63], b"X", &tail].concat();
+    let (m, n) = (query.len(), target.len());
+    // Global may trim both ends, prefix and suffix only their pinned end.
+    // Infix has no pinned end and the empty substring always costs m.
+    for (mode, score, trimmed_upper, upper) in [
+        (
+            AlignmentMode::Global,
+            distance_at_most as fn(&[u8], &[u8], usize) -> _,
+            n - head.len() - tail.len(),
+            n,
+        ),
+        (
+            AlignmentMode::Prefix,
+            prefix_distance_at_most,
+            m - head.len(),
+            m,
+        ),
+        (
+            AlignmentMode::Suffix,
+            suffix_distance_at_most,
+            m - tail.len(),
+            m,
+        ),
+        (AlignmentMode::Infix, infix_distance_at_most, m, m),
+    ] {
+        let expected = quadratic(&query, &target, mode, &[]);
+        let d = expected.distance;
+        let mut bounds = vec![
+            None,
+            Some(d - 1),
+            Some(d),
+            Some(trimmed_upper),
+            Some(upper),
+            Some(usize::MAX),
+        ];
+        bounds.dedup();
+        check_tasks(&query, &target, mode, &[], &expected, &bounds);
+        for k in bounds.into_iter().flatten() {
+            let wanted = (k >= d).then_some(d);
+            assert_eq!(score(&query, &target, k), Ok(wanted), "{mode:?}, k={k}");
+            let runs = align_runs(&query, &target, mode, Some(k), &[]).unwrap();
+            assert_eq!(
+                runs.as_ref().map(|hit| hit.score),
+                wanted,
+                "{mode:?}, k={k}"
+            );
+            if let Some(hit) = runs {
+                let ops = hit
+                    .runs
+                    .iter()
+                    .flat_map(|r| std::iter::repeat_n(r.op as u8, r.len));
+                replay(&query, &target, &[], hit.target, d, ops).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn single_anchored_locations_match_scalar_optima() {
+    use rust_edlib::{prefix_locate, prefix_locate_at_most, suffix_locate, suffix_locate_at_most};
+
+    let check = |query: &[u8], target: &[u8]| {
+        for (mode, locate, bounded) in [
+            (
+                AlignmentMode::Prefix,
+                prefix_locate as fn(&[u8], &[u8]) -> _,
+                prefix_locate_at_most as fn(&[u8], &[u8], usize) -> _,
+            ),
+            (AlignmentMode::Suffix, suffix_locate, suffix_locate_at_most),
+        ] {
+            let expected = quadratic(query, target, mode, &[]);
+            for bound in limits(expected.distance) {
+                let hit = match bound {
+                    None => Some(locate(query, target).unwrap()),
+                    Some(k) => bounded(query, target, k).unwrap(),
+                };
+                let found = bound.is_none_or(|k| k >= expected.distance);
+                assert_eq!(
+                    hit.as_ref().map(|h| h.score),
+                    found.then_some(expected.distance),
+                    "{mode:?} {bound:?} query={query:?} target={target:?}"
+                );
+                let Some(hit) = hit else { continue };
+                if mode == AlignmentMode::Suffix {
+                    // Earliest start is the longest tied suffix.
+                    assert_eq!(hit.target, expected.starts[0]..target.len());
+                } else {
+                    // Any optimal prefix is valid, including the empty prefix
+                    // omitted from all-end reporting for whole-word queries.
+                    assert_eq!(hit.target.start, 0);
+                    let span = &target[hit.target];
+                    assert_eq!(
+                        quadratic(query, span, AlignmentMode::Global, &[]).distance,
+                        hit.score
+                    );
+                }
+            }
+        }
+    };
+    let sequences = binary_strings(4);
+    for query in &sequences {
+        for target in &sequences {
+            check(query, target);
+        }
+    }
+    for len in [64, 65, 129] {
+        check(&vec![b'A'; len], &vec![b'B'; len + 1]);
+        // Dropping A, substituting X, or deleting X ties at lengths m-1, m, m+1.
+        let tail = vec![b'B'; len - 1];
+        check(
+            &[&b"A"[..], &tail].concat(),
+            &[&b"---AX"[..], &tail].concat(),
+        );
+    }
 }
 
 #[test]
@@ -197,19 +369,25 @@ fn anchored_locations_handle_ties_without_collecting_them() {
 }
 
 #[test]
-fn anchored_exact_query_gap_requires_a_literal_subsequence() {
+fn semiglobal_exact_query_gap_requires_a_subsequence() {
     use rust_edlib::{
-        Location, align_runs, prefix_distance_at_most, prefix_locate_at_most,
-        suffix_distance_at_most, suffix_locate_at_most,
+        Location, align_runs, infix_distance_at_most, infix_locate_at_most,
+        prefix_distance_at_most, prefix_locate_at_most, suffix_distance_at_most,
+        suffix_locate_at_most,
     };
     let query = b"AXBXC";
     let gap = 2;
-    let pairs = [EqualityPair::new(b'C', b'D')];
+    let pairs = [EqualityPair::new(b'C', b'D'), EqualityPair::new(b'D', b'E')];
     let cases = [
         (
             AlignmentMode::Prefix,
             prefix_distance_at_most as fn(&[u8], &[u8], usize) -> _,
             prefix_locate_at_most as fn(&[u8], &[u8], usize) -> _,
+        ),
+        (
+            AlignmentMode::Infix,
+            infix_distance_at_most,
+            infix_locate_at_most,
         ),
         (
             AlignmentMode::Suffix,
@@ -259,6 +437,128 @@ fn anchored_exact_query_gap_requires_a_literal_subsequence() {
             .unwrap()
             .unwrap();
         assert_eq!((hit.score, hit.target), (gap, 0..3));
+        assert_eq!(align_runs(query, b"ABE", mode, Some(gap), &pairs), Ok(None));
+
+        for (target, pairs) in [
+            (b"ABC", &[][..]),
+            (b"ABD", &[][..]),
+            (b"ABD", &pairs[..]),
+            (b"ABE", &pairs[..]),
+        ] {
+            let expected = quadratic(query, target, mode, pairs);
+            check_tasks(
+                query,
+                target,
+                mode,
+                pairs,
+                &expected,
+                &[Some(gap), Some(gap + 1)],
+            );
+        }
+    }
+}
+
+#[test]
+fn semiglobal_widening_above_a_large_gap_recovers_the_full_span() {
+    use rust_edlib::{
+        Location, align_runs, infix_distance_at_most, infix_locate_at_most,
+        prefix_distance_at_most, prefix_locate_at_most, suffix_distance_at_most,
+        suffix_locate_at_most,
+    };
+
+    // Only the full target retains every A. The middle costs another 129
+    // edits above the length gap, unless A and B are directly equal.
+    let query = &[b'A'; 705];
+    let target = [&[b'A'; 65][..], &[b'B'; 129], &[b'A'; 65]].concat();
+    let pairs = [EqualityPair::new(b'B', b'A')];
+    for (target, pairs, d) in [
+        (&target[..], &[][..], query.len() - 130),
+        (&target[..], &pairs[..], query.len() - target.len()),
+        (&[][..], &[][..], query.len()),
+    ] {
+        let span = 0..target.len();
+        let expected = Expected {
+            distance: d,
+            ends: vec![target.len() as isize - 1],
+            starts: vec![0],
+        };
+        let bounds = [
+            None,
+            Some(d - 1),
+            Some(d),
+            Some(query.len()),
+            Some(usize::MAX),
+        ];
+        for mode in [
+            AlignmentMode::Prefix,
+            AlignmentMode::Suffix,
+            AlignmentMode::Infix,
+        ] {
+            check_tasks(query, target, mode, pairs, &expected, &bounds);
+            for k in bounds {
+                let hit = align_runs(query, target, mode, k, pairs).unwrap();
+                let wanted = k.is_none_or(|k| k >= d).then_some(d);
+                assert_eq!(hit.as_ref().map(|h| h.score), wanted);
+                if let Some(hit) = hit {
+                    assert_eq!(hit.target, span);
+                    let ops = hit
+                        .runs
+                        .iter()
+                        .flat_map(|r| std::iter::repeat_n(r.op as u8, r.len));
+                    replay(query, target, pairs, hit.target, d, ops).unwrap();
+                }
+            }
+        }
+        if pairs.is_empty() {
+            for k in [d - 1, d, usize::MAX] {
+                for score in [
+                    prefix_distance_at_most,
+                    suffix_distance_at_most,
+                    infix_distance_at_most,
+                ] {
+                    assert_eq!(score(query, target, k), Ok((k >= d).then_some(d)));
+                }
+                for locate in [
+                    prefix_locate_at_most,
+                    suffix_locate_at_most,
+                    infix_locate_at_most,
+                ] {
+                    let hit = Location {
+                        score: d,
+                        target: span.clone(),
+                    };
+                    assert_eq!(locate(query, target, k), Ok((k >= d).then_some(hit)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prepared_infix_reuses_only_the_query_across_targets_and_cutoffs() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<rust_edlib::InfixQuery<'_>>();
+    let mut rng = Rng::new(SEED);
+    for m in [0, 1, 7, 8, 63, 64, 65, 127, 129, 257] {
+        let q = rng.bytes(m);
+        let prepared = rust_edlib::InfixQuery::new(&q).unwrap();
+        let exact = [b"first".as_slice(), &q, b"last"].concat();
+        let near = mutated(&mut rng, &q);
+        let short = &q[..m / 2];
+        let other = rng.bytes(m + 18);
+        for t in [&exact[..], &other, short, &[], &near, &exact, short] {
+            let d = quadratic(&q, t, AlignmentMode::Infix, &[]).distance;
+            for k in [
+                0,
+                m.saturating_sub(t.len()),
+                d.saturating_sub(1),
+                d,
+                usize::MAX,
+            ] {
+                assert_eq!(prepared.distance_at_most(t, k), Ok((d <= k).then_some(d)));
+            }
+            assert_eq!(prepared.distance(t), Ok(d));
+        }
     }
 }
 
@@ -308,6 +608,62 @@ fn infix_distance_task_reports_every_tied_end() {
     let result = align(b"a", &target, &config).unwrap();
     assert_eq!(result.edit_distance(), Some(0));
     assert!(result.end_offsets().eq(1..=target.len()));
+}
+
+fn check_infix(query: &[u8], target: &[u8], pairs: &[EqualityPair]) {
+    let mode = AlignmentMode::Infix;
+    let expected = quadratic(query, target, mode, pairs);
+    let bounds = limits(expected.distance);
+    check_tasks(query, target, mode, pairs, &expected, &bounds);
+}
+
+#[test]
+fn infix_exact_and_disjoint_ties_cross_whole_words() {
+    let pairs = [EqualityPair::new(b'A', b'a'), EqualityPair::new(b'a', b'x')];
+    // Every offset from m on ends an overlapping exact hit under A ~ a.
+    check_infix(&[b'A'; 129], &[b'a'; 1_153], &pairs);
+    // A !~ x: d=m, including ends beyond m where the earliest start moves.
+    // Only the whole-word queries omit the initial empty boundary.
+    for m in [64, 65, 128, 129] {
+        check_infix(&vec![b'A'; m], &[b'x'; 263], &pairs);
+    }
+}
+
+#[test]
+fn infix_minimum_length_and_longest_reverse_ties_share_one_result() {
+    let pairs = [EqualityPair::new(b'a', b'A'), EqualityPair::new(b'a', b'x')];
+    let mut target = vec![b'a'; 64];
+    for _ in 0..3 {
+        target.push(b'x');
+        target.extend([b'a'; 64]);
+    }
+    // d=1. The first end e=m-d forces start zero. Later runs end with
+    // optimal spans of 64, 65 and 66 bytes; choose the earliest start for
+    // each end, including when it is right at the reverse window boundary.
+    check_infix(&[b'A'; 65], &target, &pairs);
+    // A single last byte replaces every one of those provisional ties.
+    target.push(b'a');
+    check_infix(&[b'A'; 65], &target, &pairs);
+}
+
+#[test]
+fn first_infix_path_uses_the_longest_tied_reverse_match() {
+    let pairs = [EqualityPair::new(b'A', b'a'), EqualityPair::new(b'a', b'x')];
+    let tail = [&[b'B'; 62][..], b"C"].concat();
+    let query = [&b"AA"[..], &tail].concat();
+    let target = [&[b'!'; 129][..], b"aaxx", &tail].concat();
+    // Lengths 63 through 67 all cost two. Only a direct match to both
+    // lowercase a's followed by two deletions spans the full 67 bytes.
+    check_infix(&query, &target, &pairs);
+}
+
+#[test]
+fn infix_late_improvement_replaces_the_entire_empty_score_plateau() {
+    let mut target = vec![b'x'; 2_048];
+    target.push(b'A');
+    // All preceding ends cost m. The only surviving end costs m-1 and
+    // has m tied starts, not just the start of the matching byte.
+    check_infix(&[b'A'; 64], &target, &[]);
 }
 
 #[test]
@@ -381,6 +737,41 @@ fn exhaustive_nontransitive_and_symmetric_equalities() {
         .edit_distance(),
         Some(1)
     );
+}
+
+#[test]
+fn partner_only_symbols_cross_mask_widths_without_chaining() {
+    let query = [0; 129];
+    let mut target = query;
+    for (i, byte) in [
+        (0, 1),
+        (62, 2),
+        (63, 3),
+        (64, 63),
+        (65, 64),
+        (127, 128),
+        (128, 255),
+    ] {
+        target[i] = byte;
+    }
+    let pairs = [
+        EqualityPair::new(1, 0),
+        EqualityPair::new(1, 2),
+        EqualityPair::new(2, 3),
+        EqualityPair::new(63, 64),
+        EqualityPair::new(0, 128),
+        EqualityPair::new(255, 0),
+    ];
+    exercise(&query, &target, &pairs[1..4]); // All pair members absent from the query.
+    // Neither the chain 0~1~2~3 nor the disconnected pair 63~64 should
+    // introduce matches to 2, 3, 63 or 64. Exercise both a uniform mask
+    // and a mixed query whose direct partners move it past seven rows.
+    let mut mixed = query;
+    mixed[60..64].copy_from_slice(&[4, 5, 6, 7]);
+    for count in [1, 2, 3, 5, 6] {
+        exercise(&query, &target, &pairs[..count]);
+        exercise(&mixed, &target, &pairs[..count]);
+    }
 }
 
 #[test]
@@ -695,7 +1086,7 @@ fn check_global_paths(
     pairs: &[EqualityPair],
     score: usize,
     limit: Option<usize>,
-) {
+) -> Alignment {
     let expected = limit.is_none_or(|k| score <= k).then_some(score);
     let config = AlignConfig {
         task: AlignmentTask::Path,
@@ -713,7 +1104,7 @@ fn check_global_paths(
                 && unit.start_locations().is_none()
                 && unit.end_locations().is_empty()
         );
-        return;
+        return unit;
     };
     let span = 0..target.len();
     assert!(unit.locations().unwrap().eq([span.clone()]));
@@ -743,6 +1134,7 @@ fn check_global_paths(
         }),
     )
     .unwrap();
+    unit
 }
 
 fn check_global_band_edges(mut query: Vec<u8>, mut target: Vec<u8>) {
@@ -772,6 +1164,18 @@ fn global_band_edges_follow_alternating_indel_excursions() {
     // make it cheaper to realign than to substitute across the excursions.
     let query = [&[b'Q'; 33][..], &a, &b, &[b'Q'; 67], &c, &d, b"Q"].concat();
     let target = [&a[..], &[b'T'; 65], &b, &c, &[b'T'; 37], &d, b"T"].concat();
+    check_global_band_edges(query, target);
+}
+
+#[test]
+fn global_tight_miss_can_be_decided_at_either_end_of_a_shift() {
+    // At gap + 1 there is room for just one substitution and no opposing
+    // indel. Substituting the final X cannot also account for all 65 Ns.
+    // Dropping X and skipping the Ns costs gap + 2. Reverse both inputs
+    // to put the expensive flank last, after the long cheap overlap.
+    let overlap = b"ACGT".repeat(128);
+    let query = [&overlap[..], b"X"].concat();
+    let target = [&[b'N'; 65][..], &overlap].concat();
     check_global_band_edges(query, target);
 }
 
@@ -834,6 +1238,113 @@ fn global_tied_indels_replay_at_inclusive_bounds() {
                 check_global_embedding(q, t, limit);
             }
         }
+    }
+}
+
+#[test]
+fn repetitive_global_ties_distinguish_legacy_traceback_from_split_paths() {
+    // Backward unit traceback takes the final deletion before a diagonal.
+    // This legacy leaf choice is byte-exact; runs need only replay.
+    let repeat = [b'A'; 66];
+    for (m, cigar) in [(64, "64=1D"), (65, "65=1D")] {
+        for k in [1, m + 1, usize::MAX] {
+            let leaf = check_global_paths(&repeat[..m], &repeat[..=m], &[], 1, Some(k));
+            assert_eq!(
+                leaf.cigar(CigarFormat::Extended).unwrap().to_string(),
+                cigar
+            );
+        }
+    }
+
+    // Either shift of the alternating core costs two edits. A cutoff can
+    // cover the entire trimmed core without covering the original inputs.
+    let core = b"ab".repeat(193);
+    let (query, target) = (framed(&core), framed(&b"ba".repeat(193)));
+    for k in [core.len(), query.len(), usize::MAX] {
+        check_global_paths(&query, &target, &[], 2, Some(k));
+    }
+
+    let pairs = [EqualityPair::new(b'A', b'a')];
+    for (m, byte, pairs, k) in [
+        (2_048, b'A', &[][..], 1),
+        (4_097, b'a', pairs.as_slice(), usize::MAX),
+    ] {
+        let query = vec![b'A'; m];
+        let target = vec![byte; m + 1];
+        // A thin trace can put the gap last; an ambiguous checkpoint can
+        // put it earlier. Require deterministic unit choices within a policy,
+        // not identical gap placement across policies or output formats.
+        let first = check_global_paths(&query, &target, pairs, 1, Some(k));
+        let config = AlignConfig {
+            task: AlignmentTask::Path,
+            max_distance: Some(k),
+            additional_equalities: pairs,
+            ..Default::default()
+        };
+        let second = align(&query, &target, &config).unwrap();
+        assert_eq!(first.path(), second.path());
+    }
+}
+
+#[test]
+fn one_word_global_paths_recover_an_off_diagonal_custom_match() {
+    let bases = b"ACGT".repeat(16);
+    let query = &bases[..63];
+    let pairs = [EqualityPair::new(b'A', b'a'), EqualityPair::new(b'a', b'X')];
+    // The two long targets straddle the legacy one-word leaf limit on
+    // 64-bit platforms. Replay either decomposition, including its flanks.
+    for n in [127, 21_845, 21_846] {
+        let gap = n - query.len();
+        let start = gap / 2;
+        let mut target = vec![b'N'; n];
+        target[start..start + query.len()].copy_from_slice(query);
+        target[start] = b'a';
+        target[start + 32] = b'X';
+        // Every N and the X cost an edit (A ~ a ~ X does not chain).
+        // The literal diagonal exceeds this budget, but the shifted hit fits.
+        for limit in [Some(gap), Some(gap + 1), None] {
+            check_global_paths(query, &target, &pairs, gap + 1, limit);
+        }
+    }
+}
+
+#[test]
+fn near_ceiling_traces_keep_restrictive_cutoffs_and_exact_scores() {
+    let pairs = [EqualityPair::new(b'A', b'C')];
+    for (m, n) in [(63, 1024), (64, 1024), (65, 1024), (127, 1024), (129, 129)] {
+        let query = vec![b'A'; m];
+        let mut target = vec![b'B'; n];
+        for limit in [None, Some(n - 1), Some(n)] {
+            check_global_paths(&query, &target, &[], n, limit);
+        }
+        // A single off-diagonal match saves one substitution on the
+        // unequal lengths. Widening must still return the actual score.
+        target[n / 2] = b'C';
+        for limit in [None, Some(n - 2), Some(n - 1), Some(usize::MAX)] {
+            check_global_paths(&query, &target, &pairs, n - 1, limit);
+        }
+    }
+}
+
+#[test]
+fn global_paths_keep_a_midpoint_gap_and_late_edits_after_widening() {
+    let mut query = b"ACGT".repeat(1_024);
+    query.push(b'A');
+    let mut target = [&query[..2_048], &[b'N'; 16], &query[2_048..]].concat();
+    let end = target.len();
+    target[0] = b'N';
+    target[end - 1] = b'N';
+    // Each N costs one edit. Skipping the middle run and substituting
+    // both ends attains that bound, regardless of the permitted band.
+    for k in [18, 1_024] {
+        check_global_paths(&query, &target, &[], 18, Some(k));
+    }
+
+    // Narrow attempts can reach every split column before the expensive
+    // suffix defeats them. A wider retry must recover the last real row.
+    target[end - 193..].fill(b'N');
+    for limit in [Some(209), None] {
+        check_global_paths(&query, &target, &[], 210, limit);
     }
 }
 
