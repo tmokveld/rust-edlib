@@ -337,10 +337,10 @@ pub(super) fn horizontal(eq: u64, pv: u64, mv: u64) -> (u64, u64) {
 fn advance_words(blocks: &mut [Block], row: &[u64], carry: &mut Deltas) -> isize {
     debug_assert_eq!(blocks.len(), row.len());
     let join = |a: u64, b: u64| u128::from(a) | (u128::from(b) << 64);
-    let mut pairs = blocks.chunks_exact_mut(2);
-    let mut eqs = row.chunks_exact(2);
+    let (pairs, tail) = blocks.as_chunks_mut::<2>();
+    let (eqs, rest) = row.as_chunks::<2>();
     let mut last = 0;
-    for (b, e) in pairs.by_ref().zip(eqs.by_ref()) {
+    for (b, e) in pairs.iter_mut().zip(eqs) {
         let pv = join(b[0].p, b[1].p);
         let mv = join(b[0].m, b[1].m);
         let eq = join(e[0], e[1]);
@@ -363,7 +363,7 @@ fn advance_words(blocks: &mut [Block], row: &[u64], carry: &mut Deltas) -> isize
         (b[0].m, b[1].m) = (mv as u64, (mv >> 64) as u64);
         *carry = next;
     }
-    if let ([block], [eq]) = (pairs.into_remainder(), eqs.remainder()) {
+    if let ([block], [eq]) = (tail, rest) {
         *carry = block.advance(*eq, *carry, 63);
         last = block.score;
     }
@@ -791,11 +791,14 @@ fn global_band<'a, const RECORD: bool>(
     let padding = count as isize * 64 - m;
     let mut first = 0;
     let mut end = count.min(((k.min((k + m - n) / 2) + 1) as usize).div_ceil(64));
-    // At column j the score at row r is at least r-j. Substitution in
-    // the opening test gives r <= j + (k+m-n)/2 + 63 for the old bottom.
-    // Include the newly admitted word, but never touch rows beyond the
-    // reachable part of a split column. Retries reuse initialized storage.
-    let reach = count.min(1 + (stop + ((k + m - n) / 2) as usize).div_ceil(64));
+    // Full passes can reach every word. Keep the scratch and profile widths
+    // equal so the inner loop needs only one upper-bound check. For a split
+    // column, the bottom-row bound in trace_capacity allows one extra word.
+    let reach = if stop == target.len() {
+        count
+    } else {
+        count.min(1 + (stop + ((k + m - n) / 2) as usize).div_ceil(64))
+    };
     if blocks.len() < reach {
         blocks.resize(
             reach,
@@ -806,7 +809,7 @@ fn global_band<'a, const RECORD: bool>(
             },
         );
     }
-    let blocks = blocks.as_mut_slice();
+    let blocks = &mut blocks[..reach];
     for (b, block) in blocks[..end].iter_mut().enumerate() {
         *block = Block::new((b as isize + 1) * 64);
     }
@@ -819,24 +822,29 @@ fn global_band<'a, const RECORD: bool>(
         // reload a score from memory only after the band actually shrinks.
         let mut last_score = advance_words(&mut blocks[first..end], &row[first..end], &mut carry);
         let c = c as isize;
-        k = k.min(
-            last_score
-                + (n - c - 1).max(m - end as isize * 64)
-                + if end == count { padding } else { 0 },
-        );
+        let remaining = n - c - 1;
+        let below = m - end as isize * 64;
+        k = k.min(last_score + remaining.max(below) + if end == count { padding } else { 0 });
 
-        // Whole-block bounds deliberately allow up to 63 extra rows. Every
-        // 2048 columns, exact edge-cell bounds recover that slack.
-        if end < count && end as isize * 64 - 1 <= k - last_score + 126 - n + c + m {
+        // At this row the two remaining lengths match. An edge word pays
+        // for the unavoidable length gap, with 63 rows of score slack.
+        let diagonal = m - remaining;
+        let excess = |word: usize| (word as isize * 64 - diagonal).max(0);
+
+        // Undo the carry to recover the previous column's bottom score.
+        // A new word starts 64 higher and can improve by at most one.
+        // Its best case therefore uses all 63 rows of slack.
+        let previous = last_score - carry.value();
+        if end < count && previous + excess(end) <= k {
             count!(words: 1);
-            let mut block = Block::new(last_score + 64 - carry.value());
+            let mut block = Block::new(previous + 64);
             block.advance(row[end], carry, 63);
             last_score = block.score;
             blocks[end] = block;
             end += 1;
         }
         while end > first {
-            if last_score < k + 64 && end as isize * 64 - 1 <= k - last_score + 127 - n + c + m {
+            if last_score + excess(end - 1) < k + 64 {
                 break;
             }
             end -= 1;
@@ -846,11 +854,13 @@ fn global_band<'a, const RECORD: bool>(
         }
         while first < end {
             let score = blocks[first].score;
-            if score < k + 64 && (first as isize + 1) * 64 - 1 >= score - k - n + m + c {
+            let first_row = first as isize * 64 + 1;
+            if score + (diagonal - first_row).max(0) < k + 64 {
                 break;
             }
             first += 1;
         }
+        // Periodically recover the slack with exact edge-cell bounds.
         if c % 2048 == 0 {
             while end > first {
                 let b = end - 1;

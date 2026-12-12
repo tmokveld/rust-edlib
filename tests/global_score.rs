@@ -146,6 +146,29 @@ fn loose_cutoffs_and_misleading_hints_still_require_an_exact_score() {
 }
 
 #[test]
+fn dense_global_hint_keeps_a_tight_word_band() {
+    // Each B costs one edit: 63 substitutions and one insertion. Neither
+    // end trims, and the gap prevents a substitution-only shortcut.
+    let query = [b'A'; 630];
+    let mut target = [b'A'; 631];
+    for b in target.iter_mut().step_by(10) {
+        *b = b'B';
+    }
+    #[cfg(edlib_counters)]
+    rust_edlib::counters::reset();
+    assert_eq!(distance_with_hint(&query, &target, 64), Ok(64));
+    #[cfg(all(edlib_counters, not(feature = "avx512")))]
+    {
+        // The portable band retains at most two words per column here.
+        // Advancing a doomed edge on most columns exceeds that budget.
+        let work = rust_edlib::counters::snapshot();
+        assert!(work.words <= 2 * target.len() as u64, "{work:?}");
+    }
+    assert_eq!(distance_at_most(&query, &target, 63), Ok(None));
+    assert_eq!(distance_at_most(&query, &target, 64), Ok(Some(64)));
+}
+
+#[test]
 fn cheap_middle_does_not_hide_an_inclusive_hit_or_miss_at_the_ends() {
     let query = [b'A'; 1025];
     let k = 520;
