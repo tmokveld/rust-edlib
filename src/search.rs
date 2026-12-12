@@ -1,7 +1,7 @@
 //! Score bounds and exact-pass scheduling. Kernels see only one inclusive bound.
 
 use crate::AlignError;
-use crate::kernel::{Profile, Sequence, center_projection, distance_global, retry_projection};
+use crate::kernel::{Profile, Sequence, center_projection, distance_trial, retry_projection};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
@@ -101,10 +101,11 @@ impl Budget {
         hint: Option<usize>,
     ) -> Result<Option<usize>, AlignError> {
         let mut blocks = profile.scratch()?;
-        let mut pass = |k| distance_global(profile, target, k, &mut blocks);
+        let mut pass =
+            |k, reached: &mut usize| distance_trial(profile, target, k, &mut blocks, reached);
         if let Some(requested) = self.cutoff.or(hint)
             && let Some(k) = self.pilot(profile, target, requested.min(self.upper))
-            && let Some(score) = attempt!(k, pass(k))
+            && let Some(score) = attempt!(k, pass(k, &mut 0))
         {
             return Ok(Some(score));
         }
@@ -123,43 +124,74 @@ impl Budget {
         (k <= requested / 4).then_some(k)
     }
 
-    /// Double global slack above the gap. Only the first retry can use
-    /// samples, and even then the next attempt restarts from column zero.
+    /// Widen slack above the gap. Only an actual script can reduce the
+    /// ceiling; samples and progress affect the next attempt, not acceptance.
     pub fn search_global<T>(
         self,
         profile: &Profile,
         target: Sequence<'_>,
         hint: Option<usize>,
-        mut pass: impl FnMut(usize) -> Option<T>,
+        mut pass: impl FnMut(usize, &mut usize) -> Option<T>,
     ) -> Option<T> {
         if let Some(k) = self.cutoff {
-            return attempt!(k, pass(k));
+            return attempt!(k, pass(k, &mut 0));
         }
         let gap = self.lower;
-        let overlap = self.upper - gap;
+        let limit = self.upper - gap;
+        let scripted = self.upper < profile.len.max(target.len());
         // On nonempty inputs, allow one substitution even for a hint at
         // or below the gap. The literal skew probe already tried a pure
         // embedding; a one-edit miss needn't restart at the full seed.
-        debug_assert!(overlap > 0);
+        debug_assert!(limit > 0);
+        let seed = initial_slack(gap, limit);
         let mut slack = (self.global_start(hint) - gap).max(1);
-        let mut sample = true;
+        // Within a doubling, the known script saves a potential full replay.
+        // Otherwise keep a narrow pass in case its anchors were poor.
+        if scripted && limit <= slack.saturating_mul(2) {
+            slack = limit;
+        }
+        let mut previous = None;
         loop {
-            let hit = attempt!(gap + slack, pass(gap + slack));
-            if hit.is_some() || slack == overlap {
+            let mut reached = 0;
+            let hit = attempt!(gap + slack, pass(gap + slack, &mut reached));
+            if hit.is_some() || slack == limit {
                 return hit;
             }
-            // A severe underestimate needn't replay a ladder of tiny
-            // passes. Never retry below the ordinary seed.
-            let doubled = slack.saturating_mul(2).min(overlap);
-            slack = if sample {
-                sample = false;
-                let seed = initial_slack(gap, overlap);
-                let next = doubled.max(seed).min(overlap);
-                next.max(retry_projection(profile, target, slack.max(seed), next))
-                    .min(overlap)
+            let next = if scripted {
+                // Space intermediate passes backwards from the script so a
+                // cap never lands just short of it. Each jump at least doubles
+                // slack and costs at most 16x the previous slack or seed.
+                let cap = slack.max(seed).saturating_mul(16);
+                let mut next = limit;
+                while next > cap {
+                    next = next.div_ceil(8);
+                }
+                next
+            } else if slack >= 256
+                && previous.is_none_or(|c| c < target.len() / 2)
+                && reached >= target.len() - target.len() / 4
+            {
+                // A large, nearly complete pass is expensive to replay at
+                // twice its width. Don't slow growth on repeated late misses:
+                // they can indicate an entire burst of edits near the end.
+                slack + slack / 3
+            } else if previous.is_none() {
+                let doubled = slack.saturating_mul(2).max(seed).min(limit);
+                let projection = retry_projection(profile, target, slack.max(seed), doubled);
+                if reached >= 4096 && slack >= seed && gap <= slack {
+                    let rate = slack + slack / 5;
+                    (rate.saturating_mul(target.len()) / reached)
+                        .min(projection.saturating_mul(2))
+                        .min(slack.saturating_mul(64))
+                        .max(doubled)
+                } else {
+                    projection.max(doubled)
+                }
             } else {
-                doubled
+                slack.saturating_mul(2)
             };
+            previous = Some(reached);
+            slack = next.min(limit);
         }
     }
 }

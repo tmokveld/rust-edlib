@@ -20,7 +20,10 @@ pub(crate) fn distance<const REVERSE: bool>(
         return Ok(Some(m));
     }
     if m <= 64 {
-        return Ok(single::<REVERSE>(query, target, lower, limit));
+        return Ok(short::<REVERSE, 1>(query, target, lower, limit));
+    }
+    if m <= 128 {
+        return Ok(short::<REVERSE, 2>(query, target, lower, limit));
     }
 
     // Even an inactive edge reconstructed via deletions costs at most row +
@@ -67,29 +70,37 @@ fn bytes<const REVERSE: bool>(slice: &[u8]) -> impl Iterator<Item = u8> + '_ {
     })
 }
 
-fn single<const REVERSE: bool>(
+fn short<const REVERSE: bool, const WORDS: usize>(
     query: &[u8],
     target: &[u8],
     lower: usize,
     limit: usize,
 ) -> Option<usize> {
     count!(profiles: 1, attempts: 1);
-    let mut row = [0u64; 256];
+    let mut row = [[0u64; WORDS]; 256];
     for (i, symbol) in bytes::<REVERSE>(query).enumerate() {
-        row[symbol as usize] |= 1 << i;
+        row[symbol as usize][i / 64] |= 1 << (i % 64);
     }
     let m = query.len();
     let mut best = m.min(limit + 1); // No hit yet if the empty flank exceeds the cutoff.
-    let mut block = Block::new(m as isize);
+    let mut blocks = [Block::new(0); WORDS];
+    blocks[WORDS - 1].score = m as isize;
     for (c, symbol) in bytes::<REVERSE>(target).enumerate() {
         if c + 1 >= m + best {
             break; // The length gap alone rules out a strict improvement.
         }
-        count!(columns: 1, words: 1);
-        block.advance(row[symbol as usize], Deltas::ANCHORED, m - 1);
-        best = best.min(block.score as usize);
+        count!(columns: 1, words: WORDS);
+        // Only the final score matters. Full words propagate their high
+        // bit into the next word without maintaining a dynamic band.
+        let mut carry = Deltas::ANCHORED;
+        for (i, block) in blocks.iter_mut().enumerate() {
+            let high = if i + 1 == WORDS { (m - 1) % 64 } else { 63 };
+            carry = block.advance(row[symbol as usize][i], carry, high);
+        }
+        let score = blocks[WORDS - 1].score as usize;
+        best = best.min(score);
         // Each remaining column can reduce the last-row score by at most one.
-        if best == lower || block.score as usize >= best + (target.len() - c - 1) {
+        if best == lower || score >= best + (target.len() - c - 1) {
             break;
         }
     }

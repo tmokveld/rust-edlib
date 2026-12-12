@@ -766,7 +766,7 @@ fn semiglobal_location(
     if additional_equalities.is_empty() {
         if limit == Some(0) {
             if infix {
-                return Ok(infix::find_exact(query, target)?.map(|i| Location {
+                return Ok(infix::find_exact(query, target).map(|i| Location {
                     score: 0,
                     target: i..i + m,
                 }));
@@ -807,6 +807,7 @@ fn semiglobal_location(
                 target[..end].iter().copied(),
                 k,
                 infix,
+                0,
                 &mut blocks,
             )
         }

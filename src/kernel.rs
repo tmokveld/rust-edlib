@@ -523,6 +523,18 @@ pub(crate) fn distance_global(
     k: usize,
     blocks: &mut Vec<Block>,
 ) -> Option<usize> {
+    distance_trial(profile, target, k, blocks, &mut 0)
+}
+
+/// A failed portable multiword pass can also report how many columns it
+/// traversed. Zero means no forecast is available, not a distance bound.
+pub(crate) fn distance_trial(
+    profile: &Profile,
+    target: Sequence<'_>,
+    k: usize,
+    blocks: &mut Vec<Block>,
+    reached: &mut usize,
+) -> Option<usize> {
     if profile.len.abs_diff(target.len()) > k {
         return None;
     }
@@ -548,17 +560,20 @@ pub(crate) fn distance_global(
         return (score <= k as isize).then_some(score as usize);
     }
 
-    global_band::<false>(
+    let band = global_band::<false>(
         profile,
         target,
         k,
         target.len(),
         blocks,
         "distance",
+        reached,
         usize::MAX,
         |_, _| usize::MAX,
-    )?
-    .distance(profile.len, k)
+    )?;
+    // A surviving boundary word need not contain an admissible final cell.
+    *reached = target.len();
+    band.distance(profile.len, k)
 }
 
 /// NW band restricted by both accumulated cost and mandatory remaining length
@@ -580,6 +595,7 @@ pub(crate) fn global<'a>(
             stop,
             blocks,
             "trace",
+            &mut 0,
             1,
             |col, band| {
                 trace.push(band);
@@ -593,6 +609,7 @@ pub(crate) fn global<'a>(
             stop,
             blocks,
             "split",
+            &mut 0,
             usize::MAX,
             |_, _| usize::MAX,
         ),
@@ -734,6 +751,7 @@ pub(crate) fn global_recording<'a>(
         stop,
         blocks,
         "checkpoint",
+        &mut 0,
         next,
         record,
     )
@@ -746,6 +764,7 @@ fn global_band<'a, const RECORD: bool>(
     stop: usize,
     blocks: &'a mut Vec<Block>,
     _purpose: &'static str,
+    reached: &mut usize,
     mut next: usize,
     mut record: impl FnMut(usize, Band<'_>) -> usize,
 ) -> Option<Band<'a>> {
@@ -866,6 +885,7 @@ fn global_band<'a, const RECORD: bool>(
             }
         }
         if first == end {
+            *reached = c as usize + 1;
             return None;
         }
         if RECORD || c as usize + 1 == next {
@@ -888,7 +908,7 @@ fn global_band<'a, const RECORD: bool>(
 enum SemiEnds<'a> {
     ScoreOnly,
     All(&'a mut Vec<isize>, &'a mut Result<(), AlignError>),
-    First(&'a mut usize),
+    First(&'a mut usize, isize),
     LastAnchored(&'a mut usize),
 }
 
@@ -919,9 +939,9 @@ impl SemiBest<'_> {
                 self.k = score;
                 false
             }
-            SemiEnds::First(consumed) => {
+            SemiEnds::First(consumed, stop_at) => {
                 **consumed = offset;
-                if score == 0 {
+                if score <= *stop_at {
                     return true;
                 }
                 self.k = score - 1;
@@ -991,14 +1011,34 @@ pub(crate) fn semiglobal_all(
     // improvement before allocating space for potentially temporary ties.
     // Prefix alignment has no such guarantee at each end.
     let defer_empty = free && bound >= m;
-    let score = semi_search(
-        profile,
-        target.iter().copied(),
-        if defer_empty { m - 1 } else { bound },
-        free,
-        SemiEnds::All(ends, &mut storage),
-        blocks,
-    );
+    let score = if free && m == 1 {
+        // Every matching byte is an optimal end. Reserve only for actual
+        // hits; a target with no hits falls through to the empty-span ties.
+        let matches = |&b: &u8| profile.row(b)[0] & 1 != 0;
+        let hits = target.iter().copied().filter(matches).count();
+        ends.try_reserve_exact(hits)
+            .map_err(|_| AlignError::InputTooLong)?;
+        if hits == target.len() {
+            ends.extend(0..hits as isize);
+        } else if hits != 0 {
+            ends.extend(
+                target
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| matches(b).then_some(i as isize)),
+            );
+        }
+        (hits != 0).then_some(0)
+    } else {
+        semi_search(
+            profile,
+            target.iter().copied(),
+            if defer_empty { m - 1 } else { bound },
+            free,
+            SemiEnds::All(ends, &mut storage),
+            blocks,
+        )
+    };
     storage?;
     if defer_empty && score.is_none() {
         let first = usize::from(!reports_origin(m));
@@ -1010,12 +1050,14 @@ pub(crate) fn semiglobal_all(
     Ok(score)
 }
 
-/// Score and first optimal exclusive end, including the empty prefix.
+/// First improving end at or below `stop_at`, or the first optimal end
+/// if no such improvement occurs. Locations always require `stop_at = 0`.
 pub(crate) fn semiglobal_first(
     profile: &Profile,
     target: impl Iterator<Item = u8>,
     bound: usize,
     free: bool,
+    stop_at: isize,
     blocks: &mut Vec<Block>,
 ) -> Option<(usize, usize)> {
     let mut consumed = 0;
@@ -1024,7 +1066,7 @@ pub(crate) fn semiglobal_first(
         target,
         bound,
         free,
-        SemiEnds::First(&mut consumed),
+        SemiEnds::First(&mut consumed, stop_at),
         blocks,
     )?;
     Some((score, consumed))
@@ -1188,9 +1230,9 @@ mod tests {
         let budget = crate::search::Budget::global(query.len(), target.len(), None);
         let mut bounds = Vec::new();
         let mut blocks = Vec::new();
-        let score = budget.search_global(&profile, seq, None, |k| {
+        let score = budget.search_global(&profile, seq, None, |k, reached| {
             bounds.push(k);
-            distance_global(&profile, seq, k, &mut blocks)
+            super::distance_trial(&profile, seq, k, &mut blocks, reached)
         });
         assert_eq!(score, Some(distance));
         eprintln!("n={} d={distance} pass bounds={bounds:?}", target.len());
@@ -1243,6 +1285,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sparse_retry_does_not_extrapolate_the_trimmed_end_mismatches() {
+        // A mismatch in each 256-byte end sample overstates the actual
+        // edit rate. Every B must cost one edit, so we know the optimum.
+        let query = vec![b'A'; 65_536];
+        let mut target = query.clone();
+        for byte in target.iter_mut().step_by(512) {
+            *byte = b'B';
+        }
+        *target.last_mut().unwrap() = b'B';
+        let d = target.iter().filter(|&&b| b == b'B').count();
+        let bounds = pass_bounds(&query, &target, &[], d);
+        assert!(bounds.iter().all(|&k| k <= 2 * d), "{bounds:?}");
     }
 
     #[test]

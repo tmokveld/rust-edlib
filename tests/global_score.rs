@@ -208,6 +208,30 @@ fn below_gap_estimates_handle_one_missing_match_and_severe_underestimates() {
 }
 
 #[test]
+fn long_sparse_scores_survive_clustered_edits_and_false_local_matches() {
+    // Every N costs one edit. A run of Ns can swallow the entire length
+    // difference, even when it is larger than the usual 64-edit slack.
+    let query: Vec<_> = b"ACGT".iter().copied().cycle().take(16_385).collect();
+    for gap in [1, 69] {
+        for burst in [0, query.len() / 2, query.len()] {
+            let mut target = query.clone();
+            for b in target.iter_mut().step_by(32) {
+                *b = b'N';
+            }
+            target.splice(burst..burst, std::iter::repeat_n(b'N', gap));
+            let d = gap + query.len().div_ceil(32);
+            check(&query, &target, d);
+        }
+    }
+
+    // A local match inside the periodic stretch is not proof of an optimal
+    // alignment. Deleting and reinserting one byte beats substitutions.
+    let mut rotated = query.clone();
+    rotated.rotate_left(1);
+    check(&query, &rotated, 2);
+}
+
+#[test]
 fn dense_ends_and_sparse_center_need_more_than_the_hint() {
     // Each B costs one edit. Absorb the gap in those edits, leaving the
     // long center untouched. Even the mandatory gap has zero extra slack.

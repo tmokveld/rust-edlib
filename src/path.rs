@@ -347,7 +347,7 @@ pub(crate) fn find_global<O: Output>(
     let capacity = crate::kernel::trace_capacity(&profile, n, first_bound);
     let mut cuts = None;
     let mut single_trace = None;
-    let distance = budget.search_global(&profile, seq, None, |k| {
+    let distance = budget.search_global(&profile, seq, None, |k, _| {
         // Avoid writing a portable trace on tight misses. A failed cheap
         // script is inconclusive: still score with the checkpoint plan.
         // Strip recording keeps its existing admission and rounding policy.

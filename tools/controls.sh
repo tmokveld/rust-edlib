@@ -2,7 +2,7 @@
 # Build the same standalone consumer against each supplied source tree.
 set -eu
 usage() {
-    echo 'usage: sh tools/controls.sh [--smoke] [--panel profiles|shortcuts|budgets|trace|history|width|reuse] [--native] [--repeat N] [--heap|--counters] [source-root ...]' >&2
+    echo 'usage: sh tools/controls.sh [--smoke] [--panel profiles|shortcuts|budgets|trace|history|width|reuse|regressions] [--native] [--repeat N] [--heap|--counters] [source-root ...]' >&2
     exit 2
 }
 
@@ -16,7 +16,7 @@ while [ "$#" -gt 0 ]; do
     case $1 in
         --smoke) smoke=--smoke ;;
         --native) backend=avx512 ;;
-        --panel) shift; panel=${1:-}; case $panel in profiles|shortcuts|budgets|trace|history|width|reuse) ;; *) usage ;; esac ;;
+        --panel) shift; panel=${1:-}; case $panel in profiles|shortcuts|budgets|trace|history|width|reuse|regressions) ;; *) usage ;; esac ;;
         --repeat) shift; repeat=${1:-} ;;
         --heap|--counters) [ "$mode" = time ] || usage; mode=${1#--} ;;
         --) shift; break ;;

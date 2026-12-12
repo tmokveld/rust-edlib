@@ -133,7 +133,7 @@ impl<'a> Core<'a> {
             _ => {}
         }
 
-        let budget = Budget::global(short.len(), long.len(), None);
+        let mut budget = Budget::global(short.len(), long.len(), None);
         let first = budget.global_start(hint);
         if AUTO_PROBE {
             if let Some(diagonal) = self.maybe_diagonal::<false>(first) {
@@ -156,6 +156,12 @@ impl<'a> Core<'a> {
             // The sliding pass ruled out the entire small band. Resume at
             // the ordinary seed, with the same retry policy as an unhinted call.
             hint = None;
+        }
+        if let Some(cost) = sparse_bound(short, long) {
+            if cost == budget.lower {
+                return Ok(cost);
+            }
+            budget.upper = cost;
         }
         let profile = Profile::new(Sequence::new(short), &[])?;
         Ok(budget
@@ -413,6 +419,58 @@ fn certified_diagonal<const COUNT_RUNS: bool>(query: &[u8], target: &[u8]) -> Op
         score += 1;
     }
     Some(Diagonal { score, groups })
+}
+
+// Build a feasible script across the *whole* trimmed core instead of
+// extrapolating a burst or a quiet stretch. Skip equal runs and reconnect
+// across short edits. False anchors can make the script dearer, never cheaper
+// than the optimum. Dense or unrecognizable inputs keep the normal schedule.
+fn sparse_bound(mut a: &[u8], mut b: &[u8]) -> Option<usize> {
+    const ANCHOR: usize = 4;
+    const LOOKAHEAD: usize = 16;
+    let limit = a.len() / 16;
+    if a.len() < 4096 || b.len() - a.len() > limit {
+        return None;
+    }
+
+    // Visit anchors in increasing order of the longer skip. Prefer a
+    // substitution to a change of diagonal when the skips are tied.
+    fn reconnect(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+        for i in 1..=LOOKAHEAD {
+            let x = a.get(i..)?.first_chunk::<ANCHOR>()?;
+            let y = b.get(i..)?.first_chunk::<ANCHOR>()?;
+            if x == y {
+                return Some((i, i));
+            }
+            for j in (0..i).rev() {
+                if b[j..].first_chunk() == Some(x) {
+                    return Some((i, j));
+                }
+                if a[j..].first_chunk() == Some(y) {
+                    return Some((j, i));
+                }
+            }
+        }
+        None
+    }
+
+    let mut cost = 0;
+    while cost <= limit {
+        let Some((i, j)) = reconnect(a, b) else {
+            let tail = a.len().max(b.len());
+            return (tail <= LOOKAHEAD + ANCHOR).then_some(cost + tail);
+        };
+        // Pair the skipped bytes on the diagonal and insert/delete the
+        // remainder. Don't charge an entire cluster for two nearby edits.
+        let changed = a[..i].iter().zip(&b[..j]).filter(|(x, y)| x != y).count();
+        cost += changed + i.abs_diff(j);
+        a = &a[i + ANCHOR..];
+        b = &b[j + ANCHOR..];
+        let matched = common_end::<false>(a, b);
+        a = &a[matched..];
+        b = &b[matched..];
+    }
+    None
 }
 
 // A large mandatory gap makes even a narrow-slack Myers pass wide. Try

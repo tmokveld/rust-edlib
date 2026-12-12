@@ -74,6 +74,9 @@ sh tools/controls.sh --counters . > "$out/work.tsv"
 sh tools/controls.sh --panel profiles --heap "$out/before" . > "$out/profiles.tsv"
 sh tools/controls.sh --panel shortcuts --repeat 3 "$out/before" . > "$out/shortcuts.tsv"
 sh tools/controls.sh --panel budgets --counters . > "$out/budgets.tsv"
+sh tools/controls.sh --panel regressions --repeat 3 "$out/before" . > "$out/regressions.tsv"
+sh tools/controls.sh --panel regressions --counters . > "$out/retries.tsv"
+sh tools/controls.sh --panel regressions --heap . > "$out/allocations.tsv"
 sh tools/controls.sh --panel trace --heap . > "$out/trace.tsv"
 sh tools/controls.sh --panel history --counters . > "$out/history.tsv"
 sh tools/controls.sh --panel reuse --repeat 4 . > "$out/reuse.tsv"
@@ -106,6 +109,15 @@ Compare early, late and distributed misses around the sliding band with hits.
 `--panel trace` spans the one-word leaf boundary and early/late bounded
 failures. `--panel history` covers retries, shifted matches, and checkpoint
 exhaustion. `--smoke` reduces the larger variable-size cases.
+
+`--panel regressions` varies the DNA and edits over 12 deterministic seeds.
+It covers uniform edits (1% at 100,000 bp; 0.01% and 0.1% at one million bp)
+and a 65,536 bp pair with edits concentrated in the first or last quarter
+(1.5% there, 0.2% elsewhere). Each row identifies the seed. Compare the
+same seed across builds before summarizing ratios. The panel also includes
+three planted clusters with known scores, repetitive infix misses and late
+overlapping hits. `--smoke` keeps seeds 2 and 6 at full length. Use
+`--counters` to inspect retries and `--heap` to check scratch space.
 
 `--panel reuse` requires `InfixQuery`. It compares one-shot and prepared
 infix scoring for 1, 8, 64 and 1,024 distinct targets per query, including

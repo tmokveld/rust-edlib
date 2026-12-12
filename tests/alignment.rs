@@ -56,6 +56,95 @@ fn exhaustive_binary_inputs_all_modes_tasks_and_distance_bounds() {
 }
 
 #[test]
+fn one_edit_infix_can_be_improved_by_an_overlapping_exact_match() {
+    for m in [2, 64, 65, 128, 129] {
+        let mut query = vec![b'A'; m];
+        query[m - 1] = b'C';
+        let prepared = rust_edlib::InfixQuery::new(&query).unwrap();
+        let mut target = vec![b'A'; m + 3];
+        for d in [1, 0] {
+            assert_eq!(prepared.distance(&target), Ok(d));
+            assert_eq!(
+                rust_edlib::infix_distance_at_most(&query, &target, 1),
+                Ok(Some(d))
+            );
+            target.push(b'C');
+        }
+    }
+}
+
+#[test]
+fn exact_infix_keeps_the_first_overlap_after_repeated_near_misses() {
+    use rust_edlib::{InfixQuery, Location, infix_distance_at_most, infix_locate_at_most};
+
+    for len in [7, 8, 9, 15, 16, 17, 18, 63, 64, 65] {
+        let mut unit = vec![b'A'; len];
+        unit[len / 2] = 0;
+        let repeated = unit.repeat(4);
+        // A single marker can overlap only on the flanking As. Repeated
+        // markers allow a much shorter shift, retaining three full units.
+        for (query, shift) in [(&unit[..], len / 2 + 1), (&repeated[..], len)] {
+            let prepared = InfixQuery::new(query).unwrap();
+            let m = query.len();
+            let mut target = vec![b'A'; 2 * m];
+            target.extend_from_slice(query);
+            target[2 * m + len / 2 - 1] = 255; // Wrong left half, matching right half.
+
+            // First a one-edit miss, then one exact hit, then two tied hits.
+            for hits in 0..=2 {
+                if hits != 0 {
+                    target.extend_from_slice(&query[m - shift..]);
+                }
+                let first = target.windows(m).position(|window| window == query);
+                let exact = first.map(|_| 0);
+                assert_eq!(infix_distance_at_most(query, &target, 0), Ok(exact));
+                assert_eq!(prepared.distance_at_most(&target, 0), Ok(exact));
+                assert_eq!(prepared.distance(&target), Ok(exact.unwrap_or(1)));
+                assert_eq!(
+                    infix_locate_at_most(query, &target, 0),
+                    Ok(first.map(|i| Location {
+                        score: 0,
+                        target: i..i + m,
+                    }))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_infix_tracks_shifting_mismatches_between_identical_flanks() {
+    use rust_edlib::{Location, infix_locate_at_most};
+
+    for marker in [b'A', b'B'] {
+        let mut query = [b'A'; 65];
+        query[40] = marker;
+        // Successive windows fail at different interior offsets. A match
+        // may overlap the last false candidate or start after it.
+        let mut t = vec![b'A'; 130];
+        t[24] = 0;
+        t[89] = 0;
+        assert_eq!(infix_locate_at_most(&query, &t, 0), Ok(None));
+        t.extend(query);
+        let start = if marker == b'A' { 90 } else { 130 };
+        assert_eq!(
+            infix_locate_at_most(&query, &t, 0),
+            Ok(Some(Location {
+                score: 0,
+                target: start..start + query.len(),
+            }))
+        );
+    }
+}
+
+#[test]
+fn one_byte_infix_keeps_all_direct_matches_across_runs() {
+    let pairs = [EqualityPair::new(b'A', b'B'), EqualityPair::new(b'B', b'C')];
+    exercise(b"A", b"CCBAAACBBCA", &pairs);
+    exercise(b"A", b"CCCC", &pairs);
+}
+
+#[test]
 fn score_only_distances_match_scalar_dp() {
     use rust_edlib::{
         distance, distance_at_most, infix_distance, infix_distance_at_most, prefix_distance,

@@ -1040,6 +1040,150 @@ fn prepared_infix() {
     }
 }
 
+const DNA: &[u8; 4] = b"ACGT";
+
+fn next_random(state: &mut u32) -> u32 {
+    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    *state
+}
+
+fn dna_reference(n: usize, mut state: u32) -> Vec<u8> {
+    (0..n)
+        .map(|_| DNA[(next_random(&mut state) >> 30) as usize])
+        .collect()
+}
+
+// Restart the edit stream for each distribution on the same reference.
+// Rates are per million bases, one per quarter of the target.
+fn mixed_query(q: &mut Vec<u8>, t: &[u8], seed: u32, ppm: [u64; 4]) -> usize {
+    let mut state = seed.wrapping_mul(0xcf2b_513d);
+    let mut edits = 0;
+    q.clear();
+    for (i, &base) in t.iter().enumerate() {
+        let draw = (u64::from(next_random(&mut state)) * 1_000_000) >> 32;
+        if draw >= ppm[4 * i / t.len()] {
+            q.push(base);
+            continue;
+        }
+        edits += 1;
+        match (next_random(&mut state) >> 16) % 3 {
+            0 => {
+                let original = DNA.iter().position(|&b| b == base).unwrap();
+                let offset = 1 + (next_random(&mut state) >> 16) as usize % 3;
+                q.push(DNA[(original + offset) % 4]);
+            }
+            1 => {
+                q.push(DNA[(next_random(&mut state) >> 30) as usize]);
+                q.push(base);
+            }
+            _ => {} // Delete the base.
+        }
+    }
+    edits
+}
+
+fn mixed_regressions(smoke: bool) {
+    let mut q = Vec::with_capacity(1_000_000 + 128);
+    for seed in 1..=12u32 {
+        // Keep the full-size near miss (2) and sparse overestimate (6).
+        if smoke && !matches!(seed, 2 | 6) {
+            continue;
+        }
+        let reference = dna_reference(1_000_000, seed.wrapping_mul(0x84c9_62b5));
+        for (n, pattern, ppm) in [
+            (100_000, "1%", [10_000; 4]),
+            (1_000_000, "0.01%", [100; 4]),
+            (1_000_000, "0.1%", [1_000; 4]),
+            (65_536, "front-1.5%-0.2%", [15_000, 2_000, 2_000, 2_000]),
+            (65_536, "back-1.5%-0.2%", [2_000, 2_000, 2_000, 15_000]),
+        ] {
+            let t = &reference[..n];
+            let planted = mixed_query(&mut q, t, seed, ppm);
+            // Indels can cancel. Get the realized score without relying on
+            // the unbounded retry schedule under measurement.
+            let d = distance_at_most(&q, t, planted).unwrap().unwrap();
+            Case {
+                name: &format!("mixed-{n}-{pattern}-s{seed}"),
+                q: &q,
+                targets: &[t],
+                d,
+            }
+            .score("score", |q, t| distance(q, t).unwrap());
+        }
+    }
+}
+
+fn regressions(smoke: bool) {
+    mixed_regressions(smoke);
+
+    // N and X are absent from the query. Each costs one edit, and the
+    // insertion keeps the two halves off the same diagonal.
+    let n = 65_536;
+    let q = dna_reference(n, 1);
+    let mut t = Vec::with_capacity(n + 1);
+    for (location, dense, step) in [
+        ("front", 0..n / 4, 64),
+        ("back", 3 * n / 4 + 1..n, 64),
+        ("middle", n / 4..3 * n / 4, 96),
+    ] {
+        t.clear();
+        let mut d = 1;
+        for (i, &base) in q.iter().enumerate() {
+            if i == n / 2 {
+                t.push(b'X');
+            }
+            let stride = if dense.contains(&i) { step } else { 8 * step };
+            if i % stride == 0 || i == n - 1 {
+                t.push(b'N');
+                d += 1;
+            } else {
+                t.push(base);
+            }
+        }
+        Case {
+            name: &format!("cluster-{n}-{location}-step{step}-s1"),
+            q: &q,
+            targets: &[&t],
+            d,
+        }
+        .score("score", |q, t| distance(q, t).unwrap());
+    }
+
+    for m in [33, 63, 65, 8192, 32_768] {
+        let mut q = vec![b'A'; m];
+        let mut t = vec![b'A'; 2 * m + 1];
+        for (label, i) in [("middle", m / 2), ("edge", m - 1)] {
+            q[i] = b'C';
+            Case {
+                name: &format!("repeat-{m}-{label}"),
+                q: &q,
+                targets: &[&t],
+                d: 1,
+            }
+            .score("infix", |q, t| infix_distance(q, t).unwrap());
+            q[i] = b'A';
+        }
+
+        // The only exact match ends at the last byte and starts inside
+        // the first one-edit hit, so restarting at that hit's end loses it.
+        q[m - 1] = b'C';
+        t[..m].fill(b'G');
+        t[2 * m] = b'C';
+        Case {
+            name: &format!("late-overlap-{m}"),
+            q: &q,
+            targets: &[&t],
+            d: 0,
+        }
+        .measure(
+            "infix-k=1",
+            Some(1),
+            |q, t| infix_distance_at_most(q, t, 1).unwrap(),
+            |score, _, _| (score, 0),
+        );
+    }
+}
+
 fn width() {
     // Sweep budgets, not just dimensions. The counter run records actual
     // active words; the workload name only identifies the nominal width.
@@ -1108,6 +1252,7 @@ fn main() {
     match panel.as_str() {
         "trace" => return traceback(),
         "history" => return history(smoke),
+        "regressions" => return regressions(smoke),
         "width" => return width(),
         #[cfg(edlib_reuse)]
         "reuse" => return prepared_infix(),
@@ -1116,10 +1261,7 @@ fn main() {
     let n = if smoke { 1025 } else { 4097 };
     let mut state = 1u32;
     let mut q: Vec<_> = (0..n)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            b"ACG"[((state >> 16) % 3) as usize]
-        })
+        .map(|_| b"ACG"[((next_random(&mut state) >> 16) % 3) as usize])
         .collect();
     q[0] = b'A';
     q[16] = b'C';

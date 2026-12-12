@@ -73,7 +73,10 @@ pub(super) fn score(
         return Ok(Some(m));
     }
     if k == 0 {
-        return Ok(find_exact(query, target)?.map(|_| 0));
+        return Ok(find_exact(query, target).map(|_| 0));
+    }
+    if let [byte] = query {
+        return Ok(Some(usize::from(!target.contains(byte))));
     }
     if budget.gap_only() {
         return global::distance_at_most(query, target, k);
@@ -89,10 +92,18 @@ pub(super) fn score(
     // Score only: seek a strict improvement over the feasible empty span.
     let empty = budget.cutoff.is_none().then_some(m);
     let mut blocks = profile.scratch()?;
-    let score = budget.doubling(m - 1, |k| {
-        kernel::semiglobal(profile, target.iter().copied(), k, true, &mut blocks)
+    let hit = budget.doubling(m - 1, |k| {
+        kernel::semiglobal_first(profile, target.iter().copied(), k, true, 1, &mut blocks)
     });
-    Ok(score.or(empty))
+    let Some((score, end)) = hit else {
+        return Ok(empty);
+    };
+    // Only an exact match can improve on one edit. The first unexamined
+    // end is end + 1, so retain the preceding m - 1 bytes for overlaps.
+    if score == 1 && end < n && find_exact(query, &target[end + 1 - m..]).is_some() {
+        return Ok(Some(0));
+    }
+    Ok(Some(score))
 }
 
 /// Earliest start for a known optimal infix end. `prefix` ends at that
@@ -133,65 +144,106 @@ pub(super) fn start(
 }
 
 /// Literal infix search after the empty-input and length-gap checks.
-/// Returns the start of a match, without a query profile or a list of ends.
-pub(super) fn find_exact(query: &[u8], target: &[u8]) -> Result<Option<usize>, AlignError> {
+/// Returns the first match in linear time and constant space.
+pub(super) fn find_exact(query: &[u8], target: &[u8]) -> Option<usize> {
+    const EDGE: usize = 8;
     let m = query.len();
     debug_assert!(m > 0 && m <= target.len());
     if let [byte] = query {
-        return Ok(target.iter().position(|b| b == byte));
+        return target.iter().position(|b| b == byte);
     }
-    let Some((head, tail)) = query.split_first_chunk::<8>() else {
-        return Ok(target.windows(m).position(|window| window == query));
-    };
+    if m < EDGE {
+        return target.windows(m).position(|window| window == query);
+    }
 
-    // Charge a full window for each failed verification. Once another one
-    // would exceed a target-length budget, finish in linear time with KMP.
-    let mut budget = target.len();
+    // Filter both ends before charging for a full comparison. Allow a near
+    // miss followed by a hit even when the target barely fits the query.
+    let first = query.first_chunk::<EDGE>();
+    let last = query.last_chunk::<EDGE>();
+    let mut budget = target.len() + m;
+    let mut probe = 0;
     for (start, window) in target.windows(m).enumerate() {
-        if window.first_chunk::<8>() != Some(head) {
+        if window.first_chunk::<EDGE>() != first
+            || window.last_chunk::<EDGE>() != last
+            || window[probe] != query[probe]
+        {
             continue;
         }
-        if &window[8..] == tail {
-            return Ok(Some(start));
-        }
-        budget -= m;
         if budget < m {
-            // Only starts through `start` were ruled out, not overlapping windows.
-            let next = start + 1;
-            return Ok(kmp(query, &target[next..])?.map(|offset| next + offset));
+            return two_way(query, target, start);
         }
+        if m <= 2 * EDGE || window[EDGE..m - EDGE] == query[EDGE..m - EDGE] {
+            return Some(start);
+        }
+        // Repeated flanks can hide the only distinguishing byte. Check it
+        // first on later candidates, within the same linear work budget.
+        probe = EDGE
+            + window[EDGE..m - EDGE]
+                .iter()
+                .zip(&query[EDGE..])
+                .position(|(a, b)| a != b)
+                .unwrap();
+        budget -= m;
     }
-    Ok(None)
+    None
 }
 
-fn kmp(query: &[u8], target: &[u8]) -> Result<Option<usize>, AlignError> {
-    if target.len() < query.len() {
-        return Ok(None);
-    }
-    // borders[n-1] is the longest proper prefix that is a suffix of query[..n].
-    let advance = |mut n: usize, byte: u8, borders: &[usize]| {
-        while n > 0 && query[n] != byte {
-            n = borders[n - 1];
-        }
-        n + usize::from(query[n] == byte)
+// Crochemore–Perrin Two-Way search, starting at the first unchecked window.
+// The later of the two maximal suffixes gives the critical split.
+fn two_way(query: &[u8], target: &[u8], mut start: usize) -> Option<usize> {
+    let m = query.len();
+    let (split, period) = maximal_suffix(query, false).max(maximal_suffix(query, true));
+    let (shift, overlap) = if query[..split] == query[period..period + split] {
+        // The suffix period extends across the split. After shifting by it,
+        // the matched suffix already proves the new window's prefix.
+        (period, m - period)
+    } else {
+        // The full period is longer than either half.
+        (split.max(m - split) + 1, 0)
     };
-    let mut borders = Vec::new();
-    borders
-        .try_reserve_exact(query.len())
-        .map_err(|_| AlignError::InputTooLong)?;
-    borders.push(0);
-    let mut matched = 0;
-    for &byte in &query[1..] {
-        matched = advance(matched, byte, &borders);
-        borders.push(matched);
-    }
 
-    matched = 0;
-    for (i, &byte) in target.iter().enumerate() {
-        matched = advance(matched, byte, &borders);
-        if matched == query.len() {
-            return Ok(Some(i + 1 - matched));
+    let mut known = 0;
+    while start <= target.len() - m {
+        let window = &target[start..start + m];
+        let mut i = split.max(known);
+        while i < m && window[i] == query[i] {
+            i += 1;
+        }
+        if i < m {
+            start += i - split + 1;
+            known = 0;
+        } else if known >= split || window[known..split] == query[known..split] {
+            return Some(start);
+        } else {
+            start += shift;
+            known = overlap;
         }
     }
-    Ok(None)
+    None
+}
+
+// Start and period of the lexicographically maximal suffix in this byte order.
+fn maximal_suffix(query: &[u8], reverse_order: bool) -> (usize, usize) {
+    let (mut best, mut next, mut matched, mut period) = (0, 1, 0, 1);
+    while next + matched < query.len() {
+        let a = query[best + matched];
+        let b = query[next + matched];
+        if a == b {
+            matched += 1;
+            if matched == period {
+                next += period;
+                matched = 0;
+            }
+        } else if (a < b) != reverse_order {
+            best = next;
+            next += 1;
+            matched = 0;
+            period = 1;
+        } else {
+            next += matched + 1;
+            matched = 0;
+            period = next - best;
+        }
+    }
+    (best, period)
 }
