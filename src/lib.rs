@@ -9,7 +9,11 @@
 //! [`AlignmentTask::Distance`]. Use [`prefix_locate`], [`suffix_locate`], or
 //! [`infix_locate`] to get just one score and span. Their bounded variants
 //! return `Ok(None)` when the best span exceeds the cutoff.
-//! [`InfixQuery`] prepares one literal query for scoring many targets.
+//! [`InfixQuery`] prepares one query for scoring many targets, with optional
+//! byte matches supplied by [`InfixQuery::with_equalities`].
+//! [`InfixQuery::endpoints_at_most`] streams every end within a fixed cutoff.
+//! [`ShortInfixBatch`] streams those ends for many equal-length short queries.
+//! Use [`ShortOverhang`] with a batch to discount query bytes past a target edge.
 #![cfg_attr(not(feature = "avx512"), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -49,9 +53,9 @@ mod word;
 
 pub use aligner::{
     AlignConfig, AlignError, Alignment, AlignmentMode, AlignmentTask, Cigar, CigarFormat,
-    EditOperation, EqualityPair, GlobalProbe, InfixQuery, Location, Run, RunAlignment, align,
-    align_runs, distance, distance_at_most, distance_with_hint, infix_distance,
-    infix_distance_at_most, infix_locate, infix_locate_at_most, prefix_distance,
-    prefix_distance_at_most, prefix_locate, prefix_locate_at_most, suffix_distance,
-    suffix_distance_at_most, suffix_locate, suffix_locate_at_most,
+    EditOperation, EqualityPair, GlobalProbe, InfixQuery, Location, Run, RunAlignment,
+    ShortInfixBatch, ShortOverhang, align, align_runs, distance, distance_at_most,
+    distance_with_hint, infix_distance, infix_distance_at_most, infix_locate, infix_locate_at_most,
+    prefix_distance, prefix_distance_at_most, prefix_locate, prefix_locate_at_most,
+    suffix_distance, suffix_distance_at_most, suffix_locate, suffix_locate_at_most,
 };

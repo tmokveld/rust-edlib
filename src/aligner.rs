@@ -5,8 +5,10 @@ use crate::myers;
 use crate::search::{Budget, anchored_extent};
 use std::{fmt, ops::Range};
 
+mod batch;
 mod global;
 mod infix;
+pub use batch::{ShortInfixBatch, ShortOverhang};
 pub use global::GlobalProbe;
 pub use infix::InfixQuery;
 

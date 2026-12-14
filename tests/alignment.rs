@@ -624,6 +624,49 @@ fn semiglobal_widening_above_a_large_gap_recovers_the_full_span() {
 }
 
 #[test]
+fn infix_endpoints_keep_the_cutoff_after_exact_hits_and_reset_after_break() {
+    use std::ops::ControlFlow::{Break, Continue};
+
+    for n in [0, 1, 63, 64, 65, 127, 128, 129, 257] {
+        let q = vec![b'a'; n];
+        let mut prepared = rust_edlib::InfixQuery::new(&q).unwrap();
+        let text = [&q[..], b"b", &q].concat();
+        for k in [usize::MAX, 0, 1, n, 2] {
+            let mut seen = Vec::new();
+            let stopped = prepared.endpoints_at_most(&text, k, |end, score| {
+                seen.push((end, score));
+                if score == 0 { Break(()) } else { Continue(()) }
+            });
+            assert_eq!(stopped, Ok(Break(())));
+            let mut expected: Vec<_> = (n.saturating_sub(k)..=n).map(|i| (i, n - i)).collect();
+            assert_eq!(seen, expected);
+
+            // Before the second full run, every nonempty n-byte suffix
+            // includes the mismatch. Dropping a byte costs at least as much.
+            if k >= 1 {
+                expected.extend((n + 1..=2 * n).map(|end| (end, 1)));
+            }
+            expected.push((text.len(), 0));
+            seen.clear();
+            let complete = prepared.endpoints_at_most(&text, k, |end, score| {
+                seen.push((end, score));
+                Continue(())
+            });
+            assert_eq!(complete, Ok(Continue(())));
+            assert_eq!(seen, expected, "n={n}, k={k}");
+
+            seen.clear();
+            let empty = prepared.endpoints_at_most(b"", k, |end, score| {
+                seen.push((end, score));
+                Break(())
+            });
+            assert_eq!(empty, Ok(if n <= k { Break(()) } else { Continue(()) }));
+            assert_eq!(seen, if n <= k { vec![(0, n)] } else { vec![] });
+        }
+    }
+}
+
+#[test]
 fn prepared_infix_reuses_only_the_query_across_targets_and_cutoffs() {
     fn shareable<T: Send + Sync>() {}
     shareable::<rust_edlib::InfixQuery<'_>>();
@@ -649,6 +692,51 @@ fn prepared_infix_reuses_only_the_query_across_targets_and_cutoffs() {
             assert_eq!(prepared.distance(t), Ok(d));
         }
     }
+}
+
+#[test]
+fn prepared_infix_direct_equalities_match_scalar_scores_at_every_end() {
+    use std::ops::ControlFlow::Continue;
+
+    let pairs = [EqualityPair::new(b'A', b'B'), EqualityPair::new(b'B', b'C')];
+    let check = |query: &[u8], targets: &[&[u8]]| {
+        let mut prepared = {
+            let temporary = pairs;
+            rust_edlib::InfixQuery::with_equalities(query, &temporary).unwrap()
+        };
+        for &target in targets {
+            let scores: Vec<_> = (0..=target.len())
+                .map(|end| quadratic(query, &target[..end], AlignmentMode::Suffix, &pairs).distance)
+                .collect();
+            let d = *scores.iter().min().unwrap();
+            assert_eq!(prepared.distance(target), Ok(d));
+            for k in (0..=query.len()).chain([usize::MAX]) {
+                assert_eq!(
+                    prepared.distance_at_most(target, k),
+                    Ok((d <= k).then_some(d))
+                );
+                let mut seen = Vec::new();
+                let flow = prepared.endpoints_at_most(target, k, |end, score| {
+                    seen.push((end, score));
+                    Continue(())
+                });
+                assert_eq!(flow, Ok(Continue(())));
+                let expected = scores.iter().copied().enumerate().filter(|&(_, s)| s <= k);
+                assert!(
+                    seen.into_iter().eq(expected),
+                    "query={query:?} target={target:?} k={k}"
+                );
+            }
+        }
+    };
+    check(b"", &[b"", b"ABC"]);
+    check(b"A", &[b"C", b"B", b"", b"ABC"]);
+    check(b"BA", &[b"CCB", b"AC", b"B", b"CA"]);
+    // One edit at end 128, then overlapping exact matches through both
+    // directions of the pairs. The short target requires a gap-only match.
+    let mut query = [b'A'; 129];
+    query[64] = b'C';
+    check(&query, &[&[b'B'; 132], &[b'B'; 128], b""]);
 }
 
 #[test]

@@ -1,12 +1,15 @@
 use super::{AlignError, EqualityPair, check_lengths, global};
 use crate::kernel::{self, Block, Profile, Sequence};
 use crate::search::{Budget, anchored_extent};
+use std::ops::ControlFlow;
 
-/// Reusable literal query for scoring substrings of many targets.
+/// Reusable query for scoring substrings of many targets.
 ///
-/// Borrows the query and builds its equality masks once. Each search uses
-/// independent scratch storage. No target, endpoint or path is retained.
-/// Use [`super::infix_distance`] for a single search.
+/// Borrows the query and builds its equality masks once. Distance calls
+/// use independent scratch storage. [`Self::endpoints_at_most`] reuses
+/// scratch across calls. No target, endpoint or path is retained.
+/// Use [`Self::with_equalities`] for additional byte matches or
+/// [`super::infix_distance`] for a single literal search.
 ///
 /// ```
 /// let query = rust_edlib::InfixQuery::new(b"ACGT")?;
@@ -18,6 +21,8 @@ use crate::search::{Budget, anchored_extent};
 pub struct InfixQuery<'a> {
     query: &'a [u8],
     profile: Option<Profile>,
+    literal: bool,
+    blocks: Vec<Block>,
 }
 
 impl<'a> InfixQuery<'a> {
@@ -27,13 +32,43 @@ impl<'a> InfixQuery<'a> {
     /// Returns [`AlignError::InputTooLong`] if the dimensions or profile
     /// cannot be accommodated.
     pub fn new(query: &'a [u8]) -> Result<Self, AlignError> {
+        Self::with_equalities(query, &[])
+    }
+
+    /// Prepare a query with additional symmetric byte equalities.
+    ///
+    /// Identical bytes always match. A pair matches in either order, but
+    /// pairs do not chain: `A = B` and `B = C` do not imply `A = C`.
+    /// Only `query` is borrowed; the pairs are folded into the masks once.
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] if the dimensions or profile
+    /// cannot be accommodated.
+    ///
+    /// ```
+    /// use rust_edlib::{EqualityPair, InfixQuery};
+    ///
+    /// let query = InfixQuery::with_equalities(
+    ///     b"A",
+    ///     &[EqualityPair::new(b'B', b'A'), EqualityPair::new(b'B', b'C')],
+    /// )?;
+    /// assert_eq!(query.distance_at_most(b"B", 0)?, Some(0));
+    /// assert_eq!(query.distance(b"C")?, 1);
+    /// # Ok::<(), rust_edlib::AlignError>(())
+    /// ```
+    pub fn with_equalities(query: &'a [u8], pairs: &[EqualityPair]) -> Result<Self, AlignError> {
         check_lengths(query.len(), 0)?;
         let profile = if query.is_empty() {
             None
         } else {
-            Some(Profile::new(Sequence::new(query), &[])?)
+            Some(Profile::new(Sequence::new(query), pairs)?)
         };
-        Ok(Self { query, profile })
+        Ok(Self {
+            query,
+            profile,
+            literal: pairs.is_empty(),
+            blocks: Vec::new(),
+        })
     }
 
     /// Minimum distance to any substring, including the empty substring.
@@ -53,7 +88,61 @@ impl<'a> InfixQuery<'a> {
     /// Returns [`AlignError::InputTooLong`] if dimensions or scratch
     /// storage cannot be accommodated.
     pub fn distance_at_most(&self, target: &[u8], k: usize) -> Result<Option<usize>, AlignError> {
-        score(self.query, target, k, self.profile.as_ref())
+        score(self.query, target, k, Some(self))
+    }
+
+    /// Visit every exclusive `end` whose best suffix of `target[..end]`
+    /// has distance `score <= k`. Ends are visited in increasing order,
+    /// including overlaps, ties and end zero when `k >= query.len()`.
+    /// The cutoff stays fixed even after an exact match.
+    ///
+    /// Return `ControlFlow::Break(())` to stop. Each call starts a fresh
+    /// search and reuses the query masks and any previously allocated band.
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] if dimensions or scratch
+    /// storage cannot be accommodated.
+    ///
+    /// ```
+    /// use std::ops::ControlFlow;
+    /// let mut query = rust_edlib::InfixQuery::new(b"abc")?;
+    /// let mut hits = Vec::new();
+    /// let flow = query.endpoints_at_most(b"_abc_", 1, |end, score| {
+    ///     hits.push((end, score));
+    ///     ControlFlow::Continue(())
+    /// })?;
+    /// assert!(flow.is_continue());
+    /// assert_eq!(hits, [(3, 1), (4, 0), (5, 1)]);
+    /// # Ok::<(), rust_edlib::AlignError>(())
+    /// ```
+    pub fn endpoints_at_most(
+        &mut self,
+        target: &[u8],
+        k: usize,
+        mut visit: impl FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, AlignError> {
+        check_lengths(self.query.len(), target.len())?;
+        let Some(profile) = &self.profile else {
+            for end in 0..=target.len() {
+                if visit(end, 0).is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            return Ok(ControlFlow::Continue(()));
+        };
+        if profile.len.saturating_sub(target.len()) > k {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if profile.blocks > 1 && self.blocks.capacity() == 0 {
+            self.blocks = profile.scratch()?;
+        }
+        Ok(kernel::infix_endpoints(
+            profile,
+            target,
+            k,
+            &mut self.blocks,
+            visit,
+        ))
     }
 }
 
@@ -61,7 +150,7 @@ pub(super) fn score(
     query: &[u8],
     target: &[u8],
     k: usize,
-    prepared: Option<&Profile>,
+    prepared: Option<&InfixQuery<'_>>,
 ) -> Result<Option<usize>, AlignError> {
     let (m, n) = (query.len(), target.len());
     check_lengths(m, n)?;
@@ -72,17 +161,20 @@ pub(super) fn score(
     if m == 0 || n == 0 {
         return Ok(Some(m));
     }
-    if k == 0 {
-        return Ok(find_exact(query, target).map(|_| 0));
-    }
-    if let [byte] = query {
-        return Ok(Some(usize::from(!target.contains(byte))));
-    }
-    if budget.gap_only() {
-        return global::distance_at_most(query, target, k);
+    let literal = prepared.is_none_or(|p| p.literal);
+    if literal {
+        if k == 0 {
+            return Ok(find_exact(query, target).map(|_| 0));
+        }
+        if let [byte] = query {
+            return Ok(Some(usize::from(!target.contains(byte))));
+        }
+        if budget.gap_only() {
+            return global::distance_at_most(query, target, k);
+        }
     }
     let owned;
-    let profile = match prepared {
+    let profile = match prepared.and_then(|p| p.profile.as_ref()) {
         Some(profile) => profile,
         None => {
             owned = Profile::new(Sequence::new(query), &[])?;
@@ -93,17 +185,20 @@ pub(super) fn score(
     let empty = budget.cutoff.is_none().then_some(m);
     let mut blocks = profile.scratch()?;
     let hit = budget.doubling(m - 1, |k| {
-        kernel::semiglobal_first(profile, target.iter().copied(), k, true, 1, &mut blocks)
+        let bytes = target.iter().copied();
+        if !literal {
+            // Keep the masks in play until an exact match or the last end.
+            return kernel::semiglobal(profile, bytes, k, true, &mut blocks);
+        }
+        let (score, end) = kernel::semiglobal_first(profile, bytes, k, true, 1, &mut blocks)?;
+        // Only an exact match can improve on one edit. The first unexamined
+        // end is end + 1, so retain the preceding m - 1 bytes for overlaps.
+        if score == 1 && end < n && find_exact(query, &target[end + 1 - m..]).is_some() {
+            return Some(0);
+        }
+        Some(score)
     });
-    let Some((score, end)) = hit else {
-        return Ok(empty);
-    };
-    // Only an exact match can improve on one edit. The first unexamined
-    // end is end + 1, so retain the preceding m - 1 bytes for overlaps.
-    if score == 1 && end < n && find_exact(query, &target[end + 1 - m..]).is_some() {
-        return Ok(Some(0));
-    }
-    Ok(Some(score))
+    Ok(hit.or(empty))
 }
 
 /// Earliest start for a known optimal infix end. `prefix` ends at that

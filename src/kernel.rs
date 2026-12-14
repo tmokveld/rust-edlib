@@ -1,5 +1,5 @@
 use crate::aligner::{AlignError, EqualityPair, inclusive_end};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 #[cfg(all(
     feature = "avx512",
@@ -51,6 +51,87 @@ impl<'a> Sequence<'a> {
 
 /// Only query symbols and equality partners need rows. Unknown target symbols
 /// share row zero. No target scan, transformed input, or 256 x m initialization.
+pub(crate) struct ProfileLayout {
+    pub indices: [u16; 256],
+    pub rows: usize,
+    pub extend: bool,
+    uniform: bool,
+}
+
+impl ProfileLayout {
+    #[inline(always)]
+    pub fn new<'a>(
+        queries: impl IntoIterator<Item = Sequence<'a>>,
+        pairs: &[EqualityPair],
+    ) -> Self {
+        let mut indices = [0u16; 256];
+        let mut rows = 1;
+        let add = |id: &mut u16, rows: &mut usize| {
+            if *id == 0 {
+                *id = *rows as u16;
+                *rows += 1;
+            }
+        };
+        // Row IDs are independent of traversal direction. Indexed traversal
+        // measured faster than slice iteration on arm64 with rustc 1.89.
+        for query in queries {
+            for i in 0..query.len() {
+                add(&mut indices[query.bytes[i] as usize], &mut rows);
+            }
+        }
+        // Only original IDs can introduce a partner. In particular, adding
+        // B for A=B must not admit C through a subsequent B=C.
+        let original = 1..rows as u16;
+        let mut extend = false;
+        for pair in pairs {
+            let (a, b) = (pair.first as usize, pair.second as usize);
+            let partner = if original.contains(&indices[a]) {
+                b
+            } else if original.contains(&indices[b]) {
+                a
+            } else {
+                continue;
+            };
+            extend = true;
+            add(&mut indices[partner], &mut rows);
+        }
+        Self {
+            indices,
+            rows,
+            extend,
+            uniform: original.len() == 1,
+        }
+    }
+}
+
+// Kept out of the common path so ordinary equality needs no large table.
+// Read the original bytes, never an already-extended row: OR-ing extended
+// rows would accidentally make equalities transitive.
+pub(crate) fn extra_matches<'a>(
+    queries: impl IntoIterator<Item = Sequence<'a>>,
+    pairs: &[EqualityPair],
+    mut set: impl FnMut(usize, usize, usize),
+) {
+    let mut neighbors = [[0u64; 4]; 256];
+    for pair in pairs {
+        let (a, b) = (pair.first as usize, pair.second as usize);
+        neighbors[a][b / 64] |= 1 << (b % 64);
+        neighbors[b][a / 64] |= 1 << (a % 64);
+    }
+    for (index, query) in queries.into_iter().enumerate() {
+        for i in 0..query.len() {
+            for (group, &bits) in neighbors[query.at(i) as usize].iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let symbol = group * 64 + bits.trailing_zeros() as usize;
+                    set(index, i, symbol);
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct Profile {
     pub len: usize,
     pub blocks: usize,
@@ -88,39 +169,16 @@ impl Profile {
     ) -> Result<Self, AlignError> {
         count!(profiles: 1);
         let blocks = query.len().div_ceil(64);
-        let mut indices = [0u16; 256];
-        let mut rows = 1;
-        let add = |id: &mut u16, rows: &mut usize| {
-            if *id == 0 {
-                *id = *rows as u16;
-                *rows += 1;
-            }
-        };
-        // Row IDs are independent of traversal direction. Indexed traversal
-        // measured faster than slice iteration on arm64 with rustc 1.89.
-        for i in 0..query.len() {
-            add(&mut indices[query.bytes[i] as usize], &mut rows);
-        }
-        // Only original IDs can introduce a partner. In particular, adding
-        // B for A=B must not admit C through a subsequent B=C.
-        let original = 1..rows as u16;
-        let mut extend = false;
-        for pair in pairs {
-            let (a, b) = (pair.first as usize, pair.second as usize);
-            let partner = if original.contains(&indices[a]) {
-                b
-            } else if original.contains(&indices[b]) {
-                a
-            } else {
-                continue;
-            };
-            extend = true;
-            add(&mut indices[partner], &mut rows);
-        }
+        let ProfileLayout {
+            indices,
+            rows,
+            extend,
+            uniform,
+        } = ProfileLayout::new([query], pairs);
         let size = blocks.checked_mul(rows).ok_or(AlignError::InputTooLong)?;
         let mut words = buffer(size)?;
         let used = query.len() % 64;
-        if original.len() == 1 {
+        if uniform {
             // The sole symbol and its direct partners match every real
             // position. Only the unknown row is empty, even in reverse.
             words.resize(blocks, 0);
@@ -193,7 +251,6 @@ impl Profile {
         }
     }
 
-    // Kept out of the common path so ordinary equality needs no large table.
     fn add_equalities(
         words: &mut [u64],
         indices: &[u16; 256],
@@ -201,24 +258,9 @@ impl Profile {
         query: Sequence<'_>,
         pairs: &[EqualityPair],
     ) {
-        let mut neighbors = [[0u64; 4]; 256];
-        for pair in pairs {
-            let (a, b) = (pair.first as usize, pair.second as usize);
-            neighbors[a][b / 64] |= 1 << (b % 64);
-            neighbors[b][a / 64] |= 1 << (a % 64);
-        }
-        // Read the original query, never an already-extended profile: OR-ing
-        // extended rows would accidentally make equalities transitive.
-        for i in 0..query.len() {
-            for (group, &bits) in neighbors[query.at(i) as usize].iter().enumerate() {
-                let mut bits = bits;
-                while bits != 0 {
-                    let symbol = group * 64 + bits.trailing_zeros() as usize;
-                    words[indices[symbol] as usize * blocks + i / 64] |= 1 << (i % 64);
-                    bits &= bits - 1;
-                }
-            }
-        }
+        extra_matches([query], pairs, |_, i, symbol| {
+            words[indices[symbol] as usize * blocks + i / 64] |= 1 << (i % 64);
+        });
     }
 
     /// Score passes and full leaves keep a single word in registers.
@@ -371,7 +413,7 @@ fn advance_words(blocks: &mut [Block], row: &[u64], carry: &mut Deltas) -> isize
 }
 
 #[inline]
-fn advance_single<const FREE: bool>(
+pub(crate) fn advance_single<const FREE: bool>(
     eq: u64,
     high: u64,
     pv: &mut u64,
@@ -917,6 +959,7 @@ fn global_band<'a, const RECORD: bool>(
 
 enum SemiEnds<'a> {
     ScoreOnly,
+    Visit(&'a mut dyn FnMut(usize, usize) -> bool),
     All(&'a mut Vec<isize>, &'a mut Result<(), AlignError>),
     First(&'a mut usize, isize),
     LastAnchored(&'a mut usize),
@@ -937,6 +980,8 @@ impl SemiBest<'_> {
         }
         self.distance = Some(score as usize);
         match &mut self.ends {
+            // All scores through the original cutoff remain relevant.
+            SemiEnds::Visit(visit) => visit(offset, score as usize),
             SemiEnds::All(ends, storage) => {
                 if score < self.k {
                     ends.clear();
@@ -998,6 +1043,28 @@ pub(crate) fn semiglobal(
     blocks: &mut Vec<Block>,
 ) -> Option<usize> {
     semi_search(profile, target, bound, free, SemiEnds::ScoreOnly, blocks)
+}
+
+pub(crate) fn infix_endpoints(
+    profile: &Profile,
+    target: &[u8],
+    bound: usize,
+    blocks: &mut Vec<Block>,
+    mut visit: impl FnMut(usize, usize) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let mut flow = ControlFlow::Continue(());
+    semi_search(
+        profile,
+        target.iter().copied(),
+        bound,
+        true,
+        SemiEnds::Visit(&mut |end, score| {
+            flow = visit(end, score);
+            flow.is_break()
+        }),
+        blocks,
+    );
+    flow
 }
 
 // For nonempty inputs Edlib observes the empty prefix only via the padding

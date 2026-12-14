@@ -1,6 +1,6 @@
 # rust-edlib
 
-rust-edlib is a Rust library for exact pairwise alignment of byte slices. It computes the Levenshtein distance and supports global, prefix, suffix and infix alignment. All four modes support an inclusive cutoff.
+rust-edlib is a Rust library for exact pairwise alignment and [approximate substring search](#finding-a-read-in-a-longer-reference) on byte slices. Its [Rust API](#rust-api) supports global, prefix, suffix and infix alignment with an inclusive edit limit.
 
 rust-edlib uses Myers' bit-parallel algorithm to update up to 64 query positions at a time. The banding and traceback algorithms are adapted from [Martin Šošić's Edlib](https://github.com/Martinsos/edlib).
 
@@ -16,11 +16,26 @@ rust-edlib requires Rust 1.89.0 or newer. The default build uses only safe Rust 
 
 With `--features avx512`, rust-edlib detects AVX-512F at runtime on x86-64 and can use it for multiword global scoring and traceback. Other CPUs use the portable implementation.
 
+## Rust API
+
+Pass the query first and the target second, both as byte slices (`&[u8]`). Each insertion, deletion or substitution costs one edit. Choose the function by the result you need:
+
+| Task | Call | Result |
+| --- | --- | --- |
+| [Count edits](#comparing-a-read-with-a-reference) | `distance(query, target)` | Minimum edits across both full inputs |
+| [Locate a substring](#finding-a-read-in-a-longer-reference) | `infix_locate(query, target)` | Score and one optimal target range, without traceback |
+| [Get one edit path](#reading-the-edit-path) | `align_runs(query, target, mode, cutoff, pairs)` | Score, target range and coalesced edit runs, or `None` above the cutoff |
+| [Find all optimal ends](#finding-all-optimal-ends) | `align(query, target, &config)` | Best score and all reported optimal ends, optionally with starts and one path |
+| [Visit every end within a cutoff](#finding-a-read-in-a-longer-reference) | `InfixQuery::new(query)` | A reusable query whose `endpoints_at_most` method streams overlapping hits |
+| [Search several short queries](#searching-for-several-short-reads) | `ShortInfixBatch::new(queries)` | A reusable batch for equal-length queries of 1 to 64 bytes |
+
+Use `prefix_`, `suffix_` or `infix_` with `distance` or `locate` to choose which target ends are free. To [set an inclusive edit limit](#setting-an-edit-limit), append `_at_most` to the function name and pass `k` last. `Ok(None)` means the best score exceeds `k`.
+
+For infix search, `align` reports only ends tied for the best score. Both prepared types also let you stream **every** end with a score at most `k`, even after an exact match. Use [`ShortOverhang`](#allowing-reads-to-overhang-a-target) to discount query bytes that extend past a target edge.
+
 ## Comparing a read with a reference
 
-Pass the read first (the query) and the reference second (the target). Each insertion, deletion or substitution costs one edit.
-
-The read `CAG` matches the first three bases of `CAGCAA`. A global alignment counts the remaining `CAA` as three edits. A prefix alignment leaves those bases out, so the distance is zero.
+The read (query) `CAG` matches the first three bases of the reference (target) `CAGCAA`. A global alignment counts the remaining `CAA` as three edits. A prefix alignment leaves those bases out, so the distance is zero.
 
 ```rust
 use rust_edlib::{AlignError, distance, infix_distance, prefix_distance, suffix_distance};
@@ -45,7 +60,7 @@ Every mode consumes the whole query. The mode determines which part of the targe
 | `Suffix` (reverse SHW) | A suffix ending at `target.len()` | `suffix_distance` |
 | `Infix` (HW) | Any contiguous substring | `infix_distance` |
 
-The best prefix, suffix or substring can be empty, all four functions return `Result<usize, AlignError>`.
+The best prefix, suffix or substring can be empty. All four functions return `Result<usize, AlignError>`.
 
 ## Setting an edit limit
 
@@ -95,6 +110,58 @@ fn main() -> Result<(), rust_edlib::AlignError> {
 `prefix_locate`, `suffix_locate` and `infix_locate` each return one optimal half-open byte range and its score. They compare bytes literally and skip traceback. If several suffixes tie, `suffix_locate` chooses the longest. The `*_locate_at_most` variants return `Ok(None)` when the best score exceeds the cutoff.
 
 To score the same read against many references, prepare it once with `let prepared = InfixQuery::new(query)?;`. Each call to `prepared.distance(target)?` or `prepared.distance_at_most(target, k)?` reuses the query's equality masks and has its own scratch space. For a single reference or an exact substring search (`k = 0`), call `infix_distance` or `infix_distance_at_most` directly.
+
+To visit every match within a cutoff, use `prepared.endpoints_at_most(target, k, visit)?` on a mutable prepared query. It reuses scratch space and calls `visit(end, score)` in increasing order of exclusive end, including overlaps and nonoptimal scores up to `k`. Return `ControlFlow::Continue(())` to keep searching or `ControlFlow::Break(())` to stop.
+
+### Searching for several short reads
+
+When all reads have the same length (1 to 64 bytes), `ShortInfixBatch` prepares them together. It owns the equality masks, so you can drop the input reads and share the batch across threads. `batch.query_len()` returns the length of each read in bytes. Use `ShortInfixBatch::with_equalities` for extra symmetric byte matches.
+
+```rust
+use rust_edlib::{AlignError, ShortInfixBatch};
+use std::ops::ControlFlow;
+
+fn main() -> Result<(), AlignError> {
+    let reads = ShortInfixBatch::new(&[b"AC", b"CA"]).unwrap();
+    let mut ends = [Vec::new(), Vec::new()];
+    let flow = reads.endpoints_at_most(b"ACAC", 0, |index, end, score| {
+        ends[index].push((end, score));
+        ControlFlow::Continue(())
+    })?;
+    assert!(flow.is_continue());
+    assert_eq!(ends[0], [(2, 0), (4, 0)]);
+    assert_eq!(ends[1], [(3, 0)]);
+    Ok(())
+}
+```
+
+The index is the read's position in the input, even for duplicate reads. Ends increase within each read, but different reads can interleave. To search just one read without preparing it again, call `reads.query_endpoints_at_most(index, target, k, visit)?` with a two-argument `visit(end, score)` callback.
+
+### Allowing reads to overhang a target
+
+Use `ShortOverhang` to discount read bytes that extend past either end of a target. Prepare it once for the batch's read length. The penalty for `r` overhanging bytes is `floor(r as f32 * cost)`, rounded separately at each end. The cost must be from zero to one. `Some(max)` caps the overhang at each end; `None` allows up to the read length minus one. `Some(0)` disables overhangs.
+
+For example, `ACGT` can match `CG` with one byte outside each end. At cost `0.5` both penalties round down to zero:
+
+```rust
+use rust_edlib::{AlignError, ShortInfixBatch, ShortOverhang};
+use std::ops::ControlFlow;
+
+fn main() -> Result<(), AlignError> {
+    let batch = ShortInfixBatch::new(&[b"ACGT"]).unwrap();
+    let edge = ShortOverhang::new(batch.query_len(), 0.5, Some(1)).unwrap();
+    let mut hits = Vec::new();
+    let flow = batch.overhang_suffix_at_most(b"CG", 0, &edge, |index, end, score| {
+        hits.push((index, end, score));
+        ControlFlow::Continue(())
+    })?;
+    assert!(flow.is_continue());
+    assert_eq!(hits, [(0, 3, 0)]); // Virtual end: 2 target bytes + 1 overhang.
+    Ok(())
+}
+```
+
+Pass the **whole target** to each method. `overhang_prefix_at_most` visits real ends from one through `min(target.len(), read_length + k)` and allows a left overhang. Use ordinary `endpoints_at_most` for later real ends, ignoring any ends already covered by the prefix. `overhang_suffix_at_most` visits only virtual ends `target.len() + r` for a positive right overhang `r`. It also allows a left overhang if the read spans both edges. Both methods skip empty targets and honor the same cutoff, ordering and early stopping rules as the batch search.
 
 ## Finding all optimal ends
 
