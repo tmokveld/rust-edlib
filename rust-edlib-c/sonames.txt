@@ -1,0 +1,2 @@
+Linux=librust_edlib.so.1
+Darwin=@rpath/librust_edlib.1.dylib

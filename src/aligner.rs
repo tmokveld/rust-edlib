@@ -8,9 +8,11 @@ use std::{fmt, ops::Range};
 mod batch;
 mod global;
 mod infix;
+mod stats;
 pub use batch::{ShortInfixBatch, ShortOverhang};
 pub use global::GlobalProbe;
 pub use infix::InfixQuery;
+pub use stats::AlignmentStats;
 
 /// Which target gaps are free.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -351,6 +353,102 @@ pub fn infix_distance_at_most(
     infix::score(query, target, k, None)
 }
 
+/// Compute just the minimum edit count, with the same options as [`align_runs`].
+///
+/// The cutoff is inclusive. Returns `Ok(None)` on a miss. Unlike [`align`]
+/// with [`AlignmentTask::Distance`], this never collects tied ends.
+///
+/// # Errors
+/// Returns [`AlignError::InputTooLong`] if dimensions or storage exceed available limits.
+///
+/// ```
+/// use rust_edlib::{AlignmentMode, EqualityPair, score};
+///
+/// let pairs = [EqualityPair::new(b'N', b'C')];
+/// assert_eq!(score(b"AC", b"ANT", AlignmentMode::Prefix, Some(0), &pairs)?, Some(0));
+/// assert_eq!(score(b"AC", b"ANT", AlignmentMode::Global, Some(0), &pairs)?, None);
+/// # Ok::<(), rust_edlib::AlignError>(())
+/// ```
+pub fn score(
+    query: &[u8],
+    target: &[u8],
+    mode: AlignmentMode,
+    max_distance: Option<usize>,
+    additional_equalities: &[EqualityPair],
+) -> Result<Option<usize>, AlignError> {
+    let (m, n) = (query.len(), target.len());
+    if additional_equalities.is_empty() {
+        let k = max_distance.unwrap_or(m);
+        return match mode {
+            AlignmentMode::Global => match max_distance {
+                Some(k) => distance_at_most(query, target, k),
+                None => distance(query, target).map(Some),
+            },
+            AlignmentMode::Prefix => prefix_distance_at_most(query, target, k),
+            AlignmentMode::Suffix => suffix_distance_at_most(query, target, k),
+            AlignmentMode::Infix => infix_distance_at_most(query, target, k),
+        };
+    }
+
+    let (budget, _) = checked_budget(mode, m, n, max_distance)?;
+    if budget.impossible() {
+        return Ok(None);
+    }
+    if m == 0 || n == 0 {
+        return Ok(Some(budget.upper));
+    }
+    if mode == AlignmentMode::Global || budget.gap_only() {
+        // A gap-only semiglobal hit must consume the entire target.
+        return global::score_with_equalities(query, target, budget, additional_equalities);
+    }
+    let suffix = mode == AlignmentMode::Suffix;
+    let sequence = if suffix {
+        Sequence::reversed(query)
+    } else {
+        Sequence::new(query)
+    };
+    let profile = Profile::new(sequence, additional_equalities)?;
+    if mode == AlignmentMode::Infix {
+        infix::score_profile(&profile, target, budget, None)
+    } else {
+        anchored_score(&profile, target, budget, suffix)
+    }
+}
+
+fn checked_budget(
+    mode: AlignmentMode,
+    m: usize,
+    n: usize,
+    cutoff: Option<usize>,
+) -> Result<(Budget, usize), AlignError> {
+    let budget = if mode == AlignmentMode::Global {
+        Budget::global(m, n, cutoff)
+    } else {
+        Budget::semiglobal(m, n, cutoff)
+    };
+    let extent = checked_extent(mode, m, n, budget.ceiling())?;
+    Ok((budget, extent))
+}
+
+fn anchored_score(
+    profile: &Profile,
+    target: &[u8],
+    budget: Budget,
+    suffix: bool,
+) -> Result<Option<usize>, AlignError> {
+    let mut blocks = profile.scratch()?;
+    Ok(budget.doubling(profile.len, |k| {
+        let extent = anchored_extent(profile.len, target.len(), k);
+        if suffix {
+            let window = target.iter().rev().take(extent).copied();
+            kernel::semiglobal(profile, window, k, false, &mut blocks)
+        } else {
+            let window = target[..extent].iter().copied();
+            kernel::semiglobal(profile, window, k, false, &mut blocks)
+        }
+    }))
+}
+
 /// One optimal placement of the entire query, without an edit path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Location {
@@ -358,6 +456,57 @@ pub struct Location {
     pub score: usize,
     /// Half-open byte range in the original target. May be empty.
     pub target: Range<usize>,
+}
+
+/// Find one optimal target range with the same options as [`score`].
+///
+/// Does not collect ties or build a path. The cutoff is inclusive; a miss is
+/// `Ok(None)`. Suffix ties choose the longest suffix. With extra equalities,
+/// prefix ties choose the longest prefix and infix ties use the first location
+/// reported by [`align`]. Literal prefix and infix ties are not canonical.
+///
+/// # Errors
+/// Returns [`AlignError::InputTooLong`] if dimensions or storage exceed available limits.
+///
+/// ```
+/// use rust_edlib::{AlignmentMode, EqualityPair, locate};
+///
+/// let pairs = [EqualityPair::new(b'N', b'C')];
+/// let hit = locate(b"AC", b"TANAN", AlignmentMode::Infix, Some(0), &pairs)?.unwrap();
+/// assert_eq!((hit.score, hit.target), (0, 1..3));
+/// # Ok::<(), rust_edlib::AlignError>(())
+/// ```
+pub fn locate(
+    query: &[u8],
+    target: &[u8],
+    mode: AlignmentMode,
+    max_distance: Option<usize>,
+    additional_equalities: &[EqualityPair],
+) -> Result<Option<Location>, AlignError> {
+    // A positive gap-only cutoff forces the full target in every mode.
+    if mode == AlignmentMode::Global
+        || Budget::semiglobal(query.len(), target.len(), max_distance).gap_only()
+    {
+        let distance = score(
+            query,
+            target,
+            AlignmentMode::Global,
+            max_distance,
+            additional_equalities,
+        )?;
+        return Ok(distance.map(|score| Location {
+            score,
+            target: 0..target.len(),
+        }));
+    }
+    semiglobal_location(
+        query,
+        target,
+        mode,
+        max_distance,
+        additional_equalities,
+        Placement::Locate,
+    )
 }
 
 /// Locates one optimal target substring without constructing a path or collecting
@@ -387,7 +536,7 @@ pub fn infix_locate_at_most(
     target: &[u8],
     k: usize,
 ) -> Result<Option<Location>, AlignError> {
-    semiglobal_location(query, target, AlignmentMode::Infix, Some(k), &[], None)
+    locate(query, target, AlignmentMode::Infix, Some(k), &[])
 }
 
 /// Locates one optimal prefix of `target` for the entire `query`, using literal
@@ -411,7 +560,7 @@ pub fn prefix_locate_at_most(
     target: &[u8],
     k: usize,
 ) -> Result<Option<Location>, AlignError> {
-    semiglobal_location(query, target, AlignmentMode::Prefix, Some(k), &[], None)
+    locate(query, target, AlignmentMode::Prefix, Some(k), &[])
 }
 
 /// Locates one optimal suffix of `target` for the entire `query`, using literal
@@ -436,14 +585,14 @@ pub fn suffix_locate_at_most(
     target: &[u8],
     k: usize,
 ) -> Result<Option<Location>, AlignError> {
-    semiglobal_location(query, target, AlignmentMode::Suffix, Some(k), &[], None)
+    locate(query, target, AlignmentMode::Suffix, Some(k), &[])
 }
 
 /// Align arbitrary bytes without copying the inputs. The result borrows neither
 /// inputs nor configuration. A bound exceeded is `Ok` with distance `None`.
 ///
-/// Even [`AlignmentTask::Distance`] collects optimal ends. For an infix score
-/// alone with ordinary byte equality, use [`infix_distance`] or [`infix_distance_at_most`].
+/// Even [`AlignmentTask::Distance`] collects optimal ends. Use [`score`] for the
+/// distance alone or [`locate`] for one optimal span without traceback.
 ///
 /// [`AlignmentMode::Suffix`] reports only the end of `target`. Locations and
 /// paths use the longest optimal suffix, in the original target coordinates.
@@ -468,12 +617,7 @@ pub fn align(
 ) -> Result<Alignment, AlignError> {
     let (m, n) = (query.len(), target.len());
     let suffix = config.mode == AlignmentMode::Suffix;
-    let budget = if config.mode == AlignmentMode::Global {
-        Budget::global(m, n, config.max_distance)
-    } else {
-        Budget::semiglobal(m, n, config.max_distance)
-    };
-    let extent = checked_extent(config.mode, m, n, budget.ceiling())?;
+    let (budget, extent) = checked_budget(config.mode, m, n, config.max_distance)?;
     let mut result = Alignment {
         distance: None,
         ends: Vec::new(),
@@ -541,8 +685,7 @@ pub fn align(
                 None => Some(distance(query, target)?),
             }
         } else {
-            let profile = Profile::new(Sequence::new(query), pairs)?;
-            budget.score_global(&profile, Sequence::new(target), None)?
+            global::score_with_equalities(query, target, budget, pairs)?
         };
         if let Some(score) = result.distance {
             result.ends.push(inclusive_end(n));
@@ -559,19 +702,18 @@ pub fn align(
     if suffix {
         let mut consumed = 0;
         result.distance = {
-            let reverse = Profile::new(Sequence::reversed(query), config.additional_equalities)?;
-            let mut blocks = reverse.scratch()?;
-            let search = |k| {
-                let window = target.iter().rev().take(anchored_extent(m, n, k)).copied();
-                if config.task == AlignmentTask::Distance {
-                    kernel::semiglobal(&reverse, window, k, false, &mut blocks)
-                } else {
+            let reverse = Profile::new(Sequence::reversed(query), pairs)?;
+            if config.task == AlignmentTask::Distance {
+                anchored_score(&reverse, target, budget, suffix)?
+            } else {
+                let mut blocks = reverse.scratch()?;
+                budget.doubling(m, |k| {
+                    let window = target.iter().rev().take(anchored_extent(m, n, k)).copied();
                     let (distance, len) = kernel::anchored_last(&reverse, window, k, &mut blocks)?;
                     consumed = len;
                     Some(distance)
-                }
-            };
-            budget.doubling(m, search)
+                })
+            }
         };
         if let Some(distance) = result.distance {
             result.ends.push(inclusive_end(n));
@@ -709,7 +851,7 @@ pub fn align_runs(
         mode,
         max_distance,
         additional_equalities,
-        Some(&mut forward),
+        Placement::Runs(&mut forward),
     )?
     else {
         return Ok(None);
@@ -739,20 +881,24 @@ pub fn align_runs(
     }))
 }
 
-// Select a single span. Only traceback retains the forward query profile; a
-// range-only caller releases it before allocating a reverse profile for the start.
+// Only traceback retains the forward profile. Keep its noncanonical tie
+// selection independent of the location-only reporting conventions.
+enum Placement<'a> {
+    Locate,
+    Runs(&'a mut Option<Profile>),
+}
+
 fn semiglobal_location(
     query: &[u8],
     target: &[u8],
     mode: AlignmentMode,
     max_distance: Option<usize>,
     additional_equalities: &[EqualityPair],
-    save_forward: Option<&mut Option<Profile>>,
+    placement: Placement<'_>,
 ) -> Result<Option<Location>, AlignError> {
     debug_assert_ne!(mode, AlignmentMode::Global);
     let (m, n) = (query.len(), target.len());
     let budget = Budget::semiglobal(m, n, max_distance);
-    let (lower, limit) = (budget.lower, budget.cutoff);
     if budget.impossible() {
         return Ok(None);
     }
@@ -765,30 +911,19 @@ fn semiglobal_location(
             target: end..end,
         }));
     }
-    if additional_equalities.is_empty() {
-        if limit == Some(0) {
-            if infix {
-                return Ok(infix::find_exact(query, target).map(|i| Location {
-                    score: 0,
-                    target: i..i + m,
-                }));
-            }
-            let span = if suffix {
-                target.ends_with(query).then(|| n - m..n)
-            } else {
-                target.starts_with(query).then_some(0..m)
-            };
-            return Ok(span.map(|target| Location { score: 0, target }));
+    if additional_equalities.is_empty() && budget.cutoff == Some(0) {
+        if infix {
+            return Ok(infix::find_exact(query, target).map(|i| Location {
+                score: 0,
+                target: i..i + m,
+            }));
         }
-        if budget.gap_only() {
-            // Only the full target can fit, and only by embedding in the query.
-            return Ok(
-                global::distance_at_most(query, target, lower)?.map(|score| Location {
-                    score,
-                    target: 0..n,
-                }),
-            );
-        }
+        let span = if suffix {
+            target.ends_with(query).then(|| n - m..n)
+        } else {
+            target.starts_with(query).then_some(0..m)
+        };
+        return Ok(span.map(|target| Location { score: 0, target }));
     }
     checked_extent(mode, m, n, budget.ceiling())?;
     let sequence = if suffix {
@@ -798,33 +933,39 @@ fn semiglobal_location(
     };
     let profile = Profile::new(sequence, additional_equalities)?;
     let mut blocks = profile.scratch()?;
+    let custom_location =
+        matches!(placement, Placement::Locate) && !additional_equalities.is_empty();
     let hit = budget.doubling(m, |k| {
         if suffix {
             let window = target.iter().rev().take(anchored_extent(m, n, k)).copied();
             kernel::anchored_last(&profile, window, k, &mut blocks)
         } else {
             let end = if infix { n } else { anchored_extent(m, n, k) };
-            kernel::semiglobal_first(
-                &profile,
-                target[..end].iter().copied(),
-                k,
-                infix,
-                0,
-                &mut blocks,
-            )
+            let window = target[..end].iter().copied();
+            if !infix && custom_location {
+                kernel::anchored_last(&profile, window, k, &mut blocks)
+            } else {
+                kernel::semiglobal_first(&profile, window, k, infix, 0, &mut blocks)
+            }
         }
     });
     let Some((score, consumed)) = hit else {
         return Ok(None);
     };
-    if let Some(slot) = save_forward.filter(|_| !suffix && score != 0 && consumed != 0) {
-        *slot = Some(profile);
-    } else {
-        drop(profile);
+    match placement {
+        Placement::Runs(slot) if !suffix && score != 0 && consumed != 0 => *slot = Some(profile),
+        _ => drop(profile),
     }
     let span = if suffix {
         n - consumed..n
     } else if infix {
+        // If every end ties, full query words omit the origin in Edlib
+        // reports. Select the first reported end without collecting them.
+        let consumed = if custom_location && consumed == 0 && !kernel::reports_origin(m) {
+            1
+        } else {
+            consumed
+        };
         let start = infix::start(
             query,
             &target[..consumed],
@@ -890,6 +1031,11 @@ impl Alignment {
     /// Starts corresponding to the ends, or `None` when not computed.
     pub fn start_locations(&self) -> Option<&[usize]> {
         self.starts.as_deref()
+    }
+    /// Exclusive target end at a zero-based report index, or `None` if out of range.
+    /// This is a constant-time lookup, including for an empty span at offset zero.
+    pub fn end_offset(&self, index: usize) -> Option<usize> {
+        self.ends.get(index).copied().map(end_offset)
     }
     /// Exclusive target end offsets, including zero for inclusive end `-1`.
     pub fn end_offsets(&self) -> impl ExactSizeIterator<Item = usize> + '_ {

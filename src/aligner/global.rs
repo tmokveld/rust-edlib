@@ -1,6 +1,6 @@
-//! Literal global shortcuts and exact continuation after a diagonal probe.
+//! Global scoring, literal shortcuts and exact continuation after a diagonal probe.
 
-use super::{AlignError, EditOperation, Run, RunAlignment, check_lengths};
+use super::{AlignError, EditOperation, EqualityPair, Run, RunAlignment, check_lengths};
 use crate::kernel::{Profile, Sequence};
 use crate::path::{self, Output};
 use crate::search::Budget;
@@ -80,6 +80,30 @@ pub(super) fn distance_at_most(
     Core::new(query, target).bounded::<true>(k)
 }
 
+fn shorter_first<'a>(query: &'a [u8], target: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    if query.len() <= target.len() {
+        (query, target)
+    } else {
+        (target, query)
+    }
+}
+
+// Nonempty, dimension-checked inputs. Only score searches can swap sides;
+// traceback keeps the original orientation and tie rules.
+pub(super) fn score_with_equalities(
+    query: &[u8],
+    target: &[u8],
+    budget: Budget,
+    pairs: &[EqualityPair],
+) -> Result<Option<usize>, AlignError> {
+    if query == target {
+        return Ok(Some(0));
+    }
+    let (short, long) = shorter_first(query, target);
+    let (profile, text) = Profile::global_pair(Sequence::new(short), Sequence::new(long), pairs)?;
+    budget.score_global(&profile, text, None)
+}
+
 pub(super) fn align_runs(
     query: &[u8],
     target: &[u8],
@@ -114,19 +138,11 @@ impl<'a> Core<'a> {
         }
     }
 
-    fn shorter_first(self) -> (&'a [u8], &'a [u8]) {
-        if self.query.len() <= self.target.len() {
-            (self.query, self.target)
-        } else {
-            (self.target, self.query)
-        }
-    }
-
     fn distance<const AUTO_PROBE: bool>(
         self,
         mut hint: Option<usize>,
     ) -> Result<usize, AlignError> {
-        let (short, long) = self.shorter_first();
+        let (short, long) = shorter_first(self.query, self.target);
         match short.len() {
             0 => return Ok(long.len()),
             1 => return Ok(word::short(short, long)),
@@ -170,7 +186,7 @@ impl<'a> Core<'a> {
     }
 
     fn bounded<const AUTO_PROBE: bool>(self, k: usize) -> Result<Option<usize>, AlignError> {
-        let (short, long) = self.shorter_first();
+        let (short, long) = shorter_first(self.query, self.target);
         let budget = Budget::global(short.len(), long.len(), Some(k));
         // Trimming may have made a formerly restrictive cutoff vacuous.
         // Keep the probe's proof state: never repeat a failed diagonal scan.
@@ -322,7 +338,7 @@ impl<'a> Core<'a> {
     }
 
     fn subsequence_runs(self, gap: usize) -> Result<Option<RunAlignment>, AlignError> {
-        let (short, long) = self.shorter_first();
+        let (short, long) = shorter_first(self.query, self.target);
         let op = if self.query.len() < self.target.len() {
             EditOperation::Delete
         } else {

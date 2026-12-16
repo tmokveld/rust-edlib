@@ -1,0 +1,25 @@
+[package]
+name = "rust-edlib-c"
+version = "0.9.0"
+edition = "2024"
+rust-version = "1.91.1"
+publish = false
+license = "MIT"
+description = "C ABI and native SDK for rust-edlib"
+repository = "https://github.com/tmokveld/rust-edlib"
+
+[workspace]
+
+[lib]
+# The ABI major is part of the loader name on Windows.
+name = "rust_edlib_1"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+rust-edlib = { path = "..", features = ["avx512"] }
+rayon = "1.11"
+self_cell = "1.2"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

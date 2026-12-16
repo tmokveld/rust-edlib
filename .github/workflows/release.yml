@@ -25,18 +25,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Match the stable release tag to the crate version
+      - name: Match the library, Python bindings, C SDK and stable release tag
         id: package
-        shell: bash
-        run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rust-edlib") | .version')
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
-            if [[ "$GITHUB_REF_NAME" != "v$version" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "Expected a stable release tagged v$version, got $GITHUB_REF_NAME" >&2
-              exit 1
-            fi
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+        run: bash tools/check-version.sh
       - name: Test the portable library
         run: cargo test --locked
       - name: Build API documentation
@@ -76,9 +67,14 @@ jobs:
       - name: Test optimized builds with runtime AVX-512 detection
         run: cargo test --locked --release --features avx512
 
+  sdk:
+    if: github.event_name != 'release'
+    needs: check
+    uses: ./.github/workflows/c.yml
+
   draft:
     if: github.event_name == 'push'
-    needs: test
+    needs: [test, sdk]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -86,17 +82,26 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-candidate
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: c-sdk-*
+          merge-multiple: true
+      - name: Include the five tested SDKs in the checksum manifest
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          sha256sum "rust-edlib-c-$version-"{aarch64-apple-darwin,x86_64-apple-darwin,aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu,x86_64-pc-windows-msvc}.tar.gz >> SHA256SUMS
       - name: Draft the GitHub release for review
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: |
             Add the Rust library with `cargo add rust-edlib`.
-            Verify the source crate with `sha256sum --check SHA256SUMS`.
+            For C or C++, download `rust-edlib-c-<version>-<target>.tar.gz` for your platform.
+            Verify downloaded files with `sha256sum --check --ignore-missing SHA256SUMS`.
         run: |
           sha256sum --check SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "rust-edlib $GITHUB_REF_NAME" --generate-notes --notes "$NOTES" \
-            rust-edlib-*.crate SHA256SUMS
+            rust-edlib-*.crate rust-edlib-c-*.tar.gz SHA256SUMS
 
   publish:
     # Publishing the reviewed GitHub release is the only crates.io trigger.

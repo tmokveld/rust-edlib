@@ -71,6 +71,37 @@ impl<'a> InfixQuery<'a> {
         })
     }
 
+    /// Prepare shared masks only if at least two independent infix searches
+    /// need them at cutoff `k`. Supply target lengths in bytes. This stops
+    /// reading lengths once it can decide, and never retains the iterator.
+    ///
+    /// `None` means to score the targets independently with [`super::score`],
+    /// not that they missed the cutoff. For an unrestricted search use
+    /// `query.len()` as `k`. For repeated searches without known target
+    /// lengths, use [`Self::with_equalities`] instead.
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] if the query profile cannot be built.
+    pub fn for_batch(
+        query: &'a [u8],
+        target_lengths: impl IntoIterator<Item = usize>,
+        k: usize,
+        pairs: &[EqualityPair],
+    ) -> Result<Option<Self>, AlignError> {
+        let m = query.len();
+        if m == 0 || (pairs.is_empty() && (k == 0 || m == 1)) {
+            return Ok(None);
+        }
+        let mut needs_masks = target_lengths.into_iter().filter(|&n| {
+            let budget = Budget::semiglobal(m, n, Some(k));
+            n != 0 && !budget.impossible() && !budget.gap_only()
+        });
+        if needs_masks.nth(1).is_none() {
+            return Ok(None);
+        }
+        Self::with_equalities(query, pairs).map(Some)
+    }
+
     /// Minimum distance to any substring, including the empty substring.
     ///
     /// # Errors
@@ -181,19 +212,30 @@ pub(super) fn score(
             &owned
         }
     };
+    score_profile(profile, target, budget, literal.then_some(query))
+}
+
+// The literal continuation can use byte search. With extra equalities, keep
+// the masks in play until an exact match or the last end.
+pub(super) fn score_profile(
+    profile: &Profile,
+    target: &[u8],
+    budget: Budget,
+    literal_query: Option<&[u8]>,
+) -> Result<Option<usize>, AlignError> {
+    let m = profile.len;
     // Score only: seek a strict improvement over the feasible empty span.
     let empty = budget.cutoff.is_none().then_some(m);
     let mut blocks = profile.scratch()?;
     let hit = budget.doubling(m - 1, |k| {
         let bytes = target.iter().copied();
-        if !literal {
-            // Keep the masks in play until an exact match or the last end.
+        let Some(query) = literal_query else {
             return kernel::semiglobal(profile, bytes, k, true, &mut blocks);
-        }
+        };
         let (score, end) = kernel::semiglobal_first(profile, bytes, k, true, 1, &mut blocks)?;
         // Only an exact match can improve on one edit. The first unexamined
         // end is end + 1, so retain the preceding m - 1 bytes for overlaps.
-        if score == 1 && end < n && find_exact(query, &target[end + 1 - m..]).is_some() {
+        if score == 1 && end < target.len() && find_exact(query, &target[end + 1 - m..]).is_some() {
             return Some(0);
         }
         Some(score)

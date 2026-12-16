@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/@link_dir@
+includedir=${prefix}/include
+staticlib=${prefix}/lib-static/@static_name@
+
+Name: @pc_name@
+Description: Levenshtein alignment and approximate sequence search
+Version: @version@
+Libs: -L${libdir} @link_flags@
+Cflags: -I${includedir}

@@ -66,19 +66,34 @@ impl ProfileLayout {
         queries: impl IntoIterator<Item = Sequence<'a>>,
         pairs: &[EqualityPair],
     ) -> Self {
+        Self::try_new(queries, pairs, |_| true).unwrap()
+    }
+
+    // Row count only increases. Stop considering an alternate orientation
+    // as soon as its masks cannot beat the current one.
+    #[inline(always)]
+    fn try_new<'a>(
+        queries: impl IntoIterator<Item = Sequence<'a>>,
+        pairs: &[EqualityPair],
+        fits: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
         let mut indices = [0u16; 256];
         let mut rows = 1;
         let add = |id: &mut u16, rows: &mut usize| {
             if *id == 0 {
                 *id = *rows as u16;
                 *rows += 1;
+                if !fits(*rows) {
+                    return None;
+                }
             }
+            Some(())
         };
         // Row IDs are independent of traversal direction. Indexed traversal
         // measured faster than slice iteration on arm64 with rustc 1.89.
         for query in queries {
             for i in 0..query.len() {
-                add(&mut indices[query.bytes[i] as usize], &mut rows);
+                add(&mut indices[query.bytes[i] as usize], &mut rows)?;
             }
         }
         // Only original IDs can introduce a partner. In particular, adding
@@ -95,14 +110,14 @@ impl ProfileLayout {
                 continue;
             };
             extend = true;
-            add(&mut indices[partner], &mut rows);
+            add(&mut indices[partner], &mut rows)?;
         }
-        Self {
+        Some(Self {
             indices,
             rows,
             extend,
             uniform: original.len() == 1,
-        }
+        })
     }
 }
 
@@ -150,6 +165,42 @@ impl Profile {
         Self::build::<true>(query, pairs)
     }
 
+    // Symmetric global scoring can profile either input. Compare masks plus
+    // scratch before allocating either, keeping the shorter side on ties.
+    pub fn global_pair<'a>(
+        short: Sequence<'a>,
+        long: Sequence<'a>,
+        pairs: &[EqualityPair],
+    ) -> Result<(Self, Sequence<'a>), AlignError> {
+        fn storage(seq: Sequence<'_>, rows: usize) -> usize {
+            let blocks = seq.len().div_ceil(64);
+            let masks = (blocks * size_of::<u64>()).saturating_mul(rows);
+            if masks > isize::MAX as usize {
+                return usize::MAX;
+            }
+            let scratch = if blocks == 1 {
+                0
+            } else {
+                blocks * size_of::<Block>()
+            };
+            masks + scratch
+        }
+
+        let layout = ProfileLayout::new([short], pairs);
+        let bytes = storage(short, layout.rows);
+        // Every nonempty profile has at least the unknown row and one
+        // symbol. Do not build a second index if even that is too large.
+        let (query, target, layout) = if storage(long, 2) < bytes
+            && let Some(other) =
+                ProfileLayout::try_new([long], pairs, |rows| storage(long, rows) < bytes)
+        {
+            (long, short, other)
+        } else {
+            (short, long, layout)
+        };
+        Ok((Self::with_layout::<true>(query, pairs, layout)?, target))
+    }
+
     // Anchored scoring tracks the last real row and leaves all higher bits zero.
     #[inline(always)]
     pub fn anchored<const REVERSE: bool>(bytes: &[u8]) -> Result<Self, AlignError> {
@@ -169,6 +220,15 @@ impl Profile {
         query: Sequence<'_>,
         pairs: &[EqualityPair],
     ) -> Result<Self, AlignError> {
+        Self::with_layout::<WILDCARDS>(query, pairs, ProfileLayout::new([query], pairs))
+    }
+
+    #[inline(always)]
+    fn with_layout<const WILDCARDS: bool>(
+        query: Sequence<'_>,
+        pairs: &[EqualityPair],
+        layout: ProfileLayout,
+    ) -> Result<Self, AlignError> {
         count!(profiles: 1);
         let blocks = query.len().div_ceil(64);
         let ProfileLayout {
@@ -176,7 +236,7 @@ impl Profile {
             rows,
             extend,
             uniform,
-        } = ProfileLayout::new([query], pairs);
+        } = layout;
         let size = blocks.checked_mul(rows).ok_or(AlignError::InputTooLong)?;
         let mut words = buffer(size)?;
         let used = query.len() % 64;
@@ -1073,7 +1133,7 @@ pub(crate) fn infix_endpoints(
 
 // For nonempty inputs Edlib observes the empty prefix only via the padding
 // of a partial word. This affects reported ends, never the mathematical score.
-fn reports_origin(m: usize) -> bool {
+pub(crate) fn reports_origin(m: usize) -> bool {
     m % 64 != 0
 }
 
@@ -1318,6 +1378,24 @@ mod tests {
         assert_eq!(score, Some(distance));
         eprintln!("n={} d={distance} pass bounds={bounds:?}", target.len());
         bounds
+    }
+
+    #[test]
+    fn global_masks_account_for_alphabet_and_equality_partners() {
+        let dense: Vec<_> = (0..=255).cycle().take(4096).collect();
+        let sparse = [b'A'; 4097];
+        let short = Sequence::new(&dense);
+        let long = Sequence::new(&sparse);
+        let pairs = [EqualityPair::new(b'B', b'C')];
+        let (profile, _) = Profile::global_pair(short, long, &pairs).unwrap();
+        assert_eq!(profile.words.len(), 2 * sparse.len().div_ceil(64));
+
+        // A uniform input can also have a large profile through its partners.
+        let pairs: Vec<_> = (1..=254).map(|b| EqualityPair::new(0, b)).collect();
+        let short = Sequence::new(&[0; 128]);
+        let long = Sequence::new(&[255; 129]);
+        let (profile, _) = Profile::global_pair(short, long, &pairs).unwrap();
+        assert_eq!(profile.words.len(), 6);
     }
 
     #[test]

@@ -2,8 +2,8 @@ mod common;
 
 use common::{MODES, binary_strings, equal, limits, quadratic};
 use rust_edlib::{
-    AlignConfig, AlignmentMode, AlignmentTask, EditOperation, EqualityPair, GlobalProbe, Run,
-    RunAlignment, align, align_runs, infix_locate, infix_locate_at_most,
+    AlignConfig, AlignmentMode, AlignmentStats, AlignmentTask, EditOperation, EqualityPair,
+    GlobalProbe, Run, RunAlignment, align, align_runs, infix_locate, infix_locate_at_most,
 };
 
 fn replay(query: &[u8], target: &[u8], pairs: &[EqualityPair], alignment: &RunAlignment) {
@@ -94,6 +94,69 @@ fn one_optimal_path_for_all_modes_and_bounds() {
         target.extend([2, 2]);
         check(&query, &target, &pairs);
     }
+}
+
+#[test]
+fn stats_count_the_same_path_in_units_and_runs() {
+    let query = b"ABCxxDEFGHIJKLMyNOPQ";
+    let target = b"..AB?DEFGHIzzJKLMNOXQ..";
+    let pairs = [EqualityPair::new(b'C', b'?')];
+    let config = AlignConfig {
+        mode: AlignmentMode::Infix,
+        task: AlignmentTask::Path,
+        additional_equalities: &pairs,
+        ..Default::default()
+    };
+    let report = align(query, target, &config).unwrap();
+    let runs = align_runs(query, target, config.mode, None, &pairs)
+        .unwrap()
+        .unwrap();
+    // 3=2I6=2D4=1I2=1X1=; neither free target flank contributes columns.
+    let stats = runs.stats();
+    assert_eq!(report.stats(), Some(stats));
+    assert_eq!(
+        stats,
+        AlignmentStats {
+            matches: 16,
+            mismatches: 1,
+            insertions: 3,
+            deletions: 2,
+            insertion_runs: 2,
+            deletion_runs: 1,
+        }
+    );
+    assert_eq!(stats.edits(), 6);
+    assert_eq!(stats.aligned_columns(), 22);
+    assert_eq!(stats.gap_opens(), 3);
+    assert_eq!(stats.identity(), Some(16.0 / 22.0));
+    assert_eq!(stats.query_coverage(), Some(1.0));
+    assert_eq!(stats.target_coverage(target.len()), Some(19.0 / 23.0));
+}
+
+#[test]
+fn stats_distinguish_absent_empty_and_gap_only_paths() {
+    let mut config = AlignConfig::default();
+    for task in [AlignmentTask::Distance, AlignmentTask::Locations] {
+        config.task = task;
+        assert_eq!(align(b"", b"", &config).unwrap().stats(), None);
+    }
+    config.task = AlignmentTask::Path;
+    let empty = align(b"", b"", &config).unwrap().stats().unwrap();
+    assert_eq!(empty.aligned_columns(), 0);
+    assert_eq!(empty.identity(), None);
+    assert_eq!(empty.query_coverage(), None);
+    assert_eq!(empty.target_coverage(0), None);
+
+    let gap = align_runs(b"abc", b"", AlignmentMode::Global, None, &[])
+        .unwrap()
+        .unwrap()
+        .stats();
+    assert_eq!(gap.identity(), Some(0.0));
+    assert_eq!(gap.query_coverage(), Some(1.0));
+    assert_eq!(gap.target_coverage(0), None);
+
+    config.max_distance = Some(0);
+    assert_eq!(align(b"abc", b"", &config).unwrap().stats(), None);
 }
 
 #[test]

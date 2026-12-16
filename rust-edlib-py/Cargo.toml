@@ -1,0 +1,26 @@
+[package]
+name = "rust-edlib-py"
+version = "0.9.0"
+edition = "2024"
+rust-version = "1.91.1"
+publish = false
+license = "MIT"
+description = "Bit-parallel Levenshtein alignment and approximate substring search in Python"
+repository = "https://github.com/tmokveld/rust-edlib"
+readme = "../docs/python.md"
+
+[workspace]
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+rust-edlib = { path = "..", features = ["avx512"] }
+pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
+rayon = "1.11"
+self_cell = "1.2"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

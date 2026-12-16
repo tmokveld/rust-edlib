@@ -1,5 +1,12 @@
 /internal/
 /target/
+/rust-edlib-c/target/
+/rust-edlib-py/target/
+/rust-edlib-py/python/rust_edlib/_native*.so
+/rust-edlib-py/python/rust_edlib/_native*.pyd
+/dist/
+/.venv/
+/.mypy_cache/
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/coverage/

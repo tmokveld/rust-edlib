@@ -23,6 +23,38 @@ fn check_tasks(
     expected: &Expected,
     bounds: &[Option<usize>],
 ) {
+    for &limit in bounds {
+        let d = expected.distance;
+        let wanted = limit.is_none_or(|k| d <= k).then_some(d);
+        let score = rust_edlib::score(query, target, mode, limit, pairs).unwrap();
+        let location = rust_edlib::locate(query, target, mode, limit, pairs).unwrap();
+        assert_eq!(score, wanted, "{mode:?} limit={limit:?} pairs={pairs:?}");
+        assert_eq!(location.as_ref().map(|hit| hit.score), wanted);
+        let Some(hit) = location else { continue };
+        match mode {
+            AlignmentMode::Prefix | AlignmentMode::Infix if pairs.is_empty() => {
+                // Literal single hits can include the omitted empty prefix.
+                if mode == AlignmentMode::Prefix {
+                    assert_eq!(hit.target.start, 0);
+                }
+                let span = &target[hit.target];
+                assert_eq!(
+                    quadratic(query, span, AlignmentMode::Global, pairs).distance,
+                    d
+                );
+            }
+            _ => {
+                let index = if mode == AlignmentMode::Prefix {
+                    expected.ends.len() - 1
+                } else {
+                    0
+                };
+                let end = (expected.ends[index] + 1) as usize;
+                assert_eq!(hit.target, expected.starts[index]..end);
+            }
+        }
+    }
+
     for task in TASKS {
         for &max_distance in bounds {
             let config = AlignConfig {
@@ -774,6 +806,62 @@ fn infix_large_query_sizes_profile_by_used_rows() {
     );
 }
 
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn global_equalities_do_not_require_an_unaddressable_mask_table() {
+    // The shorter side needs 257 rows, exceeding isize::MAX bytes. The
+    // longer, uniform side needs just two. Neither input is too long.
+    let n = 64 << 20;
+    let query = vec![b'A'; n + 1];
+    let mut target = vec![b'A'; n];
+    for (byte, value) in target.iter_mut().zip(0..=255) {
+        *byte = value;
+    }
+    let config = AlignConfig {
+        max_distance: Some(1),
+        additional_equalities: &[EqualityPair::new(b'B', b'C')],
+        ..Default::default()
+    };
+    assert_eq!(
+        align(&query, &target, &config).unwrap().edit_distance(),
+        None
+    );
+    assert_eq!(
+        align(&target, &target, &config).unwrap().edit_distance(),
+        Some(0)
+    );
+}
+
+#[test]
+fn infix_batch_preparation_skips_independent_shortcuts() {
+    use rust_edlib::InfixQuery;
+
+    let q = b"ACGT";
+    let pairs = [EqualityPair::new(b'T', b'N')];
+    // No masks for literal exact, one-byte, empty or gap-only searches.
+    for (query, k) in [(&q[..], 0), (&b"A"[..], 1), (&b""[..], 1)] {
+        assert!(
+            InfixQuery::for_batch(query, [4, 5], k, &[])
+                .unwrap()
+                .is_none()
+        );
+    }
+    for extra in [&[][..], &pairs] {
+        // Only one target uses query masks; a single search is enough.
+        assert!(
+            InfixQuery::for_batch(q, [0, 1, 3, 4], 1, extra)
+                .unwrap()
+                .is_none()
+        );
+    }
+    // The literal exact shortcut is not valid with extra equalities.
+    let prepared = InfixQuery::for_batch(q, [4, 5], 0, &pairs)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.distance_at_most(b"ACGN", 0), Ok(Some(0)));
+    assert_eq!(prepared.distance_at_most(b"ACGAA", 0), Ok(None));
+}
+
 #[test]
 fn infix_distance_task_reports_every_tied_end() {
     let target = vec![b'a'; 1_000_000];
@@ -785,6 +873,8 @@ fn infix_distance_task_reports_every_tied_end() {
     let result = align(b"a", &target, &config).unwrap();
     assert_eq!(result.edit_distance(), Some(0));
     assert!(result.end_offsets().eq(1..=target.len()));
+    assert_eq!(result.end_offset(target.len() - 1), Some(target.len()));
+    assert_eq!(result.end_offset(usize::MAX), None);
 }
 
 fn check_infix(query: &[u8], target: &[u8], pairs: &[EqualityPair]) {
@@ -792,6 +882,24 @@ fn check_infix(query: &[u8], target: &[u8], pairs: &[EqualityPair]) {
     let expected = quadratic(query, target, mode, pairs);
     let bounds = limits(expected.distance);
     check_tasks(query, target, mode, pairs, &expected, &bounds);
+}
+
+#[test]
+fn extra_equalities_keep_single_location_and_traceback_ties_distinct() {
+    use rust_edlib::{AlignmentMode::*, align_runs, locate};
+
+    let pairs = [EqualityPair::new(b'A', b'N'), EqualityPair::new(b'N', b'C')];
+    for m in [63, 64, 65, 127, 128, 129] {
+        // A and C do not match. The empty span and every length up to m tie.
+        let q = vec![b'A'; m];
+        let t = vec![b'C'; m + 1];
+        for (mode, span) in [(Prefix, 0..m), (Infix, 0..usize::from(m % 64 == 0))] {
+            let hit = locate(&q, &t, mode, None, &pairs).unwrap().unwrap();
+            assert_eq!((hit.score, hit.target), (m, span));
+            let runs = align_runs(&q, &t, mode, None, &pairs).unwrap().unwrap();
+            assert_eq!((runs.score, runs.target), (m, 0..0));
+        }
+    }
 }
 
 #[test]

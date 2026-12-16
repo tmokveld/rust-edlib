@@ -18,6 +18,36 @@ rust-edlib requires Rust 1.89.0 or newer. The default build uses only safe Rust 
 
 With `--features avx512`, rust-edlib detects AVX-512F at runtime on x86-64 and can use it for multiword global scoring and traceback. Other CPUs use the portable implementation.
 
+## C and C++
+
+The [C SDK](docs/c-api.md) provides a C99 header, shared and static libraries, CMake targets and pkg-config files. Use `rust_edlib_score` for distance, `rust_edlib_locate` for one range, `rust_edlib_align` for a path or `rust_edlib_align_all` for Edlib's reported ties. The [alignment](rust-edlib-c/examples/alignment.c) and [substring search](rust-edlib-c/examples/search.c) examples ship with the SDK.
+
+Build locally with Rust 1.91.1 and a native C toolchain:
+
+```sh
+cmake -S rust-edlib-c -B rust-edlib-c/target/build -DCMAKE_BUILD_TYPE=Release
+cmake --build rust-edlib-c/target/build --config Release
+cmake --install rust-edlib-c/target/build --config Release --prefix "$PWD/rust-edlib-c/target/sdk"
+```
+
+## Python
+
+Install on CPython 3.11+ with `python -m pip install rust-edlib` or `uv add rust-edlib`. To build from a checkout, run `python -m pip install ./rust-edlib-py` with Rust 1.91.1 or newer. The [Python guide](docs/python.md) covers installation, all four modes, path statistics, tied locations and short-query batches.
+
+```python
+import rust_edlib as ed
+
+hit = ed.align("ACGTAC", b"TTACGATACGG", mode="infix")
+assert (hit.score, hit.target, hit.cigar) == (1, (2, 9), "3=1D3=")
+assert ed.distance_many("AC", ["AC", "TT"], max_distance=1) == [0, None]
+reads = iter(["AC", b"TT"])
+assert list(ed.distance_iter(reads, reference="AC", max_distance=1)) == [0, None]
+query = ed.InfixQuery("AC")
+assert query.endpoints("TACGAC", max_distance=0) == [(3, 0), (6, 0)]
+```
+
+Use `bytes` or ASCII `str`. [Streams](docs/python.md#batches-and-streams) release the GIL for parallel work, bound input read-ahead by records and bytes, and report invalid records by index.
+
 ## Rust API
 
 Pass the query first and the target second, both as byte slices (`&[u8]`). Each insertion, deletion or substitution costs one edit. Choose the function by the result you need:
@@ -25,13 +55,16 @@ Pass the query first and the target second, both as byte slices (`&[u8]`). Each 
 | Task | Call | Result |
 | --- | --- | --- |
 | [Count edits](#comparing-a-read-with-a-reference) | `distance(query, target)` | Minimum edits across both full inputs |
-| [Locate a substring](#finding-a-read-in-a-longer-reference) | `infix_locate(query, target)` | Score and one optimal target range, without traceback |
+| Score in any mode | `score(query, target, mode, cutoff, pairs)` | Minimum edits, without collecting tied ends |
+| [Locate one match](#finding-a-read-in-a-longer-reference) | `locate(query, target, mode, cutoff, pairs)` | Score and one optimal target range, without traceback |
 | [Get one edit path](#reading-the-edit-path) | `align_runs(query, target, mode, cutoff, pairs)` | Score, target range and coalesced edit runs, or `None` above the cutoff |
 | [Find all optimal ends](#finding-all-optimal-ends) | `align(query, target, &config)` | Best score and all reported optimal ends, optionally with starts and one path |
 | [Visit every end within a cutoff](#finding-a-read-in-a-longer-reference) | `InfixQuery::new(query)` | A reusable query whose `endpoints_at_most` method streams overlapping hits |
 | [Search several short queries](#searching-for-several-short-reads) | `ShortInfixBatch::new(queries)` | A reusable batch for equal-length queries of 1 to 64 bytes |
 
-Use `prefix_`, `suffix_` or `infix_` with `distance` or `locate` to choose which target ends are free. To [set an inclusive edit limit](#setting-an-edit-limit), append `_at_most` to the function name and pass `k` last. `Ok(None)` means the best score exceeds `k`.
+`score`, `locate` and `align_runs` take the same arguments. Pass an `AlignmentMode`, an inclusive cutoff (`Some(k)` or `None` for no limit) and a slice of `EqualityPair`s. Use `&[]` for literal byte comparison. Extra pairs match in either direction but do not chain. All three calls return `Ok(None)` above the cutoff.
+
+For literal comparisons, `prefix_distance`, `suffix_distance` and `infix_distance` have matching `*_locate` functions. To [set an inclusive edit limit](#setting-an-edit-limit) on these shortcuts or `distance`, append `_at_most` and pass `k` last.
 
 For infix search, `align` reports only ends tied for the best score. Both prepared types also let you stream **every** end with a score at most `k`, even after an exact match. Use [`ShortOverhang`](#allowing-reads-to-overhang-a-target) to discount query bytes that extend past a target edge.
 
@@ -111,7 +144,11 @@ fn main() -> Result<(), rust_edlib::AlignError> {
 
 `prefix_locate`, `suffix_locate` and `infix_locate` each return one optimal half-open byte range and its score. They compare bytes literally and skip traceback. If several suffixes tie, `suffix_locate` chooses the longest. The `*_locate_at_most` variants return `Ok(None)` when the best score exceeds the cutoff.
 
+With extra equalities, `locate` chooses the longest optimal prefix or suffix. In infix mode it selects the first end reported by `align` and the earliest optimal start for that end. It does not store the other ties. `align_runs` can choose a different optimal prefix or substring.
+
 To score the same read against many references, prepare it once with `let prepared = InfixQuery::new(query)?;`. Each call to `prepared.distance(target)?` or `prepared.distance_at_most(target, k)?` reuses the query's equality masks and has its own scratch space. For a single reference or an exact substring search (`k = 0`), call `infix_distance` or `infix_distance_at_most` directly.
+
+For a finite batch, `InfixQuery::for_batch(query, target_lengths, k, pairs)?` takes target lengths in bytes. It returns a prepared query if at least two targets need the same masks. Otherwise it returns `None`: score each target with `score` in infix mode, since shortcuts such as literal exact search can avoid the masks.
 
 To visit every match within a cutoff, use `prepared.endpoints_at_most(target, k, visit)?` on a mutable prepared query. It reuses scratch space and calls `visit(end, score)` in increasing order of exclusive end, including overlaps and nonoptimal scores up to `k`. Return `ControlFlow::Continue(())` to keep searching or `ControlFlow::Break(())` to stop.
 
@@ -183,6 +220,7 @@ fn main() -> Result<(), AlignError> {
 
     assert_eq!(result.edit_distance(), Some(0));
     assert!(result.locations().unwrap().eq([1..3, 4..6]));
+    assert_eq!(result.end_offset(1), Some(6));
     println!("{}", result.cigar(CigarFormat::Extended).unwrap()); // 2=
     Ok(())
 }
@@ -196,7 +234,7 @@ Choose `AlignmentTask` according to what you need from `align`:
 | `Locations` | Also the corresponding starts |
 | `Path` | Also one optimal edit path for the first reported span |
 
-`locations()` returns half-open ranges in increasing end order. For each infix end, it uses the earliest optimal start. `start_locations()` returns the starts alone. Even with `Distance`, `end_offsets()` gives the exclusive ends, here `3` and `6`. For Edlib compatibility, `end_locations()` gives inclusive ends, here `2` and `5`. An inclusive end of `-1` means offset zero.
+`locations()` returns half-open ranges in increasing end order. For each infix end, it uses the earliest optimal start. `start_locations()` returns the starts alone. Even with `Distance`, `end_offsets()` gives the exclusive ends, here `3` and `6`. Use `end_offset(index)` for a constant-time lookup by zero-based index; an out-of-range index returns `None`. For Edlib compatibility, `end_locations()` gives inclusive ends, here `2` and `5`. An inclusive end of `-1` means offset zero.
 
 `AlignConfig::default()` selects `Global` and `Distance` with no cutoff and no extra equalities. Set `additional_equalities` to treat pairs of bytes as equal in either order. With `max_distance: Some(k)`, `align` accepts distances up to and including `k`. If the best score exceeds `k`, the call still succeeds, but `edit_distance()` returns `None`, the ends are empty and there are no starts or path.
 
@@ -212,11 +250,16 @@ fn main() -> Result<(), AlignError> {
     assert_eq!(hit.target, 2..5);
     assert_eq!(hit.runs, [Run { op: EditOperation::Match, len: 3 }]);
     assert_eq!(hit.cigar(CigarFormat::Extended).to_string(), "3=");
+    let stats = hit.stats();
+    assert_eq!(stats.matches, 3);
+    assert_eq!(stats.target_coverage(5), Some(3.0 / 5.0));
     Ok(())
 }
 ```
 
 With the read as the query, `Insert` (`I`) consumes one read byte and `Delete` (`D`) consumes one reference byte. `Match` (`=`) and `Mismatch` (`X`) each consume one byte from both sequences. Standard CIGAR combines adjacent matches and mismatches into `M` runs.
+
+`RunAlignment::stats()` counts operations and gap runs without expanding the path. `Alignment::stats()` returns the same counts for the first path, or `None` when no path was computed. Identity includes gap columns. For target coverage, pass the **full** target length, not just the aligned span. Ratios with a zero denominator return `None`.
 
 ## Tests and documentation
 

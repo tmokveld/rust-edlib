@@ -1,0 +1,48 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rust-edlib"
+dynamic = ["version"]
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE-MIT", "THIRD-PARTY-NOTICES", "PYTHON-NOTICES"]
+keywords = ["alignment", "levenshtein", "bioinformatics", "sequence-search"]
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.readme]
+content-type = "text/markdown"
+text = """
+# rust-edlib
+
+Exact Levenshtein alignment and approximate substring search on bytes or ASCII strings.
+Install with `python -m pip install rust-edlib` or `uv add rust-edlib`.
+
+```python
+import rust_edlib as ed
+
+hit = ed.align("ACGTAC", b"TTACGATACGG", mode="infix")
+assert (hit.score, hit.target, hit.cigar) == (1, (2, 9), "3=1D3=")
+assert list(ed.distance_iter(["AC", "TT"], reference="AC", max_distance=1)) == [0, None]
+```
+
+See the [Python guide](https://github.com/tmokveld/rust-edlib/blob/main/docs/python.md)
+for modes, CIGARs, all optimal ends, streaming, and prepared searches.
+"""
+
+[project.urls]
+Repository = "https://github.com/tmokveld/rust-edlib"
+Documentation = "https://github.com/tmokveld/rust-edlib/blob/main/docs/python.md"
+
+[tool.maturin]
+python-source = "python"
+module-name = "rust_edlib._native"
+exclude = ["**/.DS_Store", "**/._*"]
+locked = true
+strip = true

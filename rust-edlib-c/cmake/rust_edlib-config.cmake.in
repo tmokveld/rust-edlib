@@ -1,0 +1,25 @@
+@PACKAGE_INIT@
+
+if(NOT TARGET rust_edlib::rust_edlib)
+    add_library(rust_edlib::rust_edlib SHARED IMPORTED)
+    set_target_properties(rust_edlib::rust_edlib PROPERTIES
+        IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/@shared_path@"
+        INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include")
+    if(WIN32)
+        set_property(TARGET rust_edlib::rust_edlib PROPERTY IMPORTED_IMPLIB
+            "${PACKAGE_PREFIX_DIR}/lib/rust_edlib.lib")
+    else()
+        set_property(TARGET rust_edlib::rust_edlib PROPERTY IMPORTED_SONAME "@soname@")
+    endif()
+endif()
+
+if(NOT TARGET rust_edlib::rust_edlib_static)
+    add_library(rust_edlib::rust_edlib_static STATIC IMPORTED)
+    set_target_properties(rust_edlib::rust_edlib_static PROPERTIES
+        IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/lib-static/@static_name@"
+        INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include"
+        INTERFACE_LINK_LIBRARIES "@cmake_private@"
+        INTERFACE_LINK_OPTIONS "@cmake_options@")
+endif()
+
+check_required_components(rust_edlib)
