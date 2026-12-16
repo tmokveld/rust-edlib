@@ -173,4 +173,4 @@ python -m pip install ./rust-edlib-py
 python -m unittest discover -s rust-edlib-py/tests
 ```
 
-To produce a wheel and source archive locally, install `maturin` (1.12 or later, below 2), change into `rust-edlib-py` and run `maturin build --release --locked` and `maturin sdist`. On x86-64 the extension selects AVX-512F at runtime when supported. No native CPU flags are required.
+To produce a wheel and source archive locally, install `maturin` (1.12 or later, below 2), change into `rust-edlib-py` and run `maturin build --release --locked` and `maturin sdist`. The extension includes NEON on ARM64 and selects AVX-512F at runtime on supported x86-64 CPUs. No native CPU flags are required.

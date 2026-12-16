@@ -128,7 +128,7 @@ Visitors run on the calling thread. Return zero to continue or nonzero to stop t
 
 `rust_edlib_abi_version()` returns `RUST_EDLIB_ABI_VERSION` (1), independently of the release string from `rust_edlib_version()`. ABI 1 preserves published symbols, calling conventions, record layouts, defaults, ownership rules and loader names for the same platform and runtime. Structures use native alignment, `size_t` for sizes and explicit integer widths for flags. Only options can grow. Initializers accept the caller's size and write a complete supported prefix. Do not overwrite `struct_size`. Future fields start at or beyond the former `sizeof`, preserving alignment; check the initialized size before using an extension. Older libraries ignore unknown tails.
 
-Build natively from the repository root with Rust 1.91.1, CMake 3.22+ and a C/C++ toolchain matching the Rust host. AVX-512 selection is runtime-dispatched on supported x86-64 CPUs. The adapter has its own Cargo workspace and lockfile. The root Rust crate requires neither a C compiler nor binding dependencies.
+Build natively from the repository root with Rust 1.91.1, CMake 3.22+ and a C/C++ toolchain matching the Rust host. The SDK includes NEON on ARM64 and selects AVX-512F at runtime on supported x86-64 CPUs. The adapter has its own Cargo workspace and lockfile. The root Rust crate requires neither a C compiler nor binding dependencies.
 
 ```sh
 sdk="$PWD/rust-edlib-c/target/sdk"

@@ -16,7 +16,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-rust-edlib = { path = "..", features = ["avx512"] }
+rust-edlib = { path = "..", features = ["avx512", "neon"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
 rayon = "1.11"
 self_cell = "1.2"

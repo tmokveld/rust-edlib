@@ -16,7 +16,7 @@
 //! [`InfixQuery::endpoints_at_most`] streams every end within a fixed cutoff.
 //! [`ShortInfixBatch`] streams those ends for many equal-length short queries.
 //! Use [`ShortOverhang`] with a batch to discount query bytes past a target edge.
-#![cfg_attr(not(feature = "avx512"), forbid(unsafe_code))]
+#![cfg_attr(not(any(feature = "avx512", feature = "neon")), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 

@@ -10,6 +10,11 @@ use rust_edlib::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+// Older controls can still target revisions without the batch API.
+#[cfg(edlib_neon_panel)]
+#[path = "controls/neon.rs"]
+mod neon;
+
 #[cfg(edlib_heap)]
 mod heap {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -70,20 +75,11 @@ mod heap {
 }
 
 #[cfg(not(any(edlib_heap, edlib_counters)))]
-fn timing<'a, P, R>(
-    q: &'a [u8],
-    targets: &[&[u8]],
-    prepare: impl Fn(&'a [u8]) -> P,
-    run: impl Fn(&P, &[u8], &[u8]) -> R,
-) {
-    use std::{hint::black_box, time::Instant};
+fn sample(calls_per_repeat: usize, run: impl Fn()) -> (usize, f64) {
     let batch = |repeats| {
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         for _ in 0..repeats {
-            let state = prepare(black_box(q));
-            for &t in targets {
-                let _ = black_box(run(&state, black_box(q), black_box(t)));
-            }
+            run();
         }
         start.elapsed().as_nanos()
     };
@@ -96,8 +92,41 @@ fn timing<'a, P, R>(
         *ns = batch(repeats);
     }
     samples.sort_unstable();
-    let calls = repeats * targets.len();
-    println!("\t{calls}\t{:.1}", samples[2] as f64 / calls as f64);
+    let calls = repeats * calls_per_repeat;
+    (calls, samples[2] as f64 / calls as f64)
+}
+
+#[cfg(edlib_counters)]
+fn work() -> [u64; 10] {
+    let c = rust_edlib::counters::snapshot();
+    [
+        c.profiles,
+        c.attempts,
+        c.columns,
+        c.words,
+        c.reverse_searches,
+        c.trace_bytes,
+        c.checkpoint_bytes,
+        c.checkpoints,
+        c.certified_cuts,
+        c.recomputed_columns,
+    ]
+}
+
+#[cfg(edlib_counters)]
+fn print_work(totals: [u64; 10], #[cfg(edlib_schedule)] passes: Vec<(usize, bool, u64)>) {
+    for total in totals {
+        print!("\t{total}");
+    }
+    print!("\t");
+    #[cfg(edlib_schedule)]
+    for (i, (k, hit, words)) in passes.into_iter().enumerate() {
+        if i != 0 {
+            print!(",");
+        }
+        print!("{k}{}{words}", if hit { '+' } else { '-' });
+    }
+    println!();
 }
 
 struct Case<'a> {
@@ -161,22 +190,9 @@ impl Case<'_> {
             }
             #[cfg(edlib_counters)]
             {
-                let c = rust_edlib::counters::snapshot();
                 #[cfg(edlib_schedule)]
                 passes.extend(rust_edlib::counters::take_passes());
-                let work = [
-                    c.profiles,
-                    c.attempts,
-                    c.columns,
-                    c.words,
-                    c.reverse_searches,
-                    c.trace_bytes,
-                    c.checkpoint_bytes,
-                    c.checkpoints,
-                    c.certified_cuts,
-                    c.recomputed_columns,
-                ];
-                for (total, n) in totals.iter_mut().zip(work) {
+                for (total, n) in totals.iter_mut().zip(work()) {
                     *total += n;
                 }
             }
@@ -203,22 +219,22 @@ impl Case<'_> {
             retained as f64 / n as f64
         );
         #[cfg(edlib_counters)]
-        {
-            for total in totals {
-                print!("\t{total}");
-            }
-            print!("\t");
+        print_work(
+            totals,
             #[cfg(edlib_schedule)]
-            for (i, (k, hit, words)) in passes.into_iter().enumerate() {
-                if i != 0 {
-                    print!(",");
-                }
-                print!("{k}{}{words}", if hit { '+' } else { '-' });
-            }
-            println!();
-        }
+            passes,
+        );
         #[cfg(not(any(edlib_heap, edlib_counters)))]
-        timing(self.q, self.targets, prepare, run);
+        {
+            use std::hint::black_box;
+            let (calls, ns) = sample(n, || {
+                let state = prepare(black_box(self.q));
+                for &t in self.targets {
+                    let _ = black_box(run(&state, black_box(self.q), black_box(t)));
+                }
+            });
+            println!("\t{calls}\t{ns:.1}");
+        }
     }
 
     fn score(&self, api: &str, run: impl Fn(&[u8], &[u8]) -> usize) {
@@ -1265,12 +1281,16 @@ fn main() {
     let columns = "profiles\tattempts\tcolumns\twords\treverse_searches\ttrace_bytes\tcheckpoint_bytes\tcheckpoints\tcertified_cuts\trecomputed_columns\tpasses";
     #[cfg(not(any(edlib_heap, edlib_counters)))]
     let columns = "calls_per_sample\tns_per_call";
-    println!("case\tm\tn\ttargets\td\tstatus\tspans\tchecksum\t{columns}");
     let panel = std::env::args().nth(1).unwrap();
+    let smoke = std::env::args().nth(2).as_deref() == Some("--smoke");
+    #[cfg(edlib_neon_panel)]
+    if panel == "neon" {
+        return neon::run(columns, smoke);
+    }
+    println!("case\tm\tn\ttargets\td\tstatus\tspans\tchecksum\t{columns}");
     if panel == "profiles" {
         return profiles();
     }
-    let smoke = std::env::args().nth(2).as_deref() == Some("--smoke");
     match panel.as_str() {
         "trace" => return traceback(),
         "history" => return history(smoke),

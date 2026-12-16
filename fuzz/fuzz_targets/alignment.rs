@@ -79,16 +79,36 @@ fuzz_target!(|data: &[u8]| {
     // Exercise long moving bands without quadratic reference work. Every 255
     // needs one edit; removing or replacing just those markers realizes it.
     if input.flags & 0x7f == 0x20 && !t.is_empty() {
-        let n = 1023 + q.len();
+        // The high bit selects a large rectangle. The dense checkpoint
+        // seeds add 192 rows so even the band-aware trace exceeds 1 MiB.
+        let base = if input.limit & 0x80 == 0 { 1023 } else { 2047 };
+        let n = base + q.len();
+        // Wide trials with a compact, dense alphabet exercise the local
+        // carry kernel; keep the sparse byte-alphabet cases as controls.
+        let wide = input.limit & 0xc0 == 0xc0;
         let stride = 4 + input.limit % 64;
         let mut a = Vec::with_capacity(n);
         let mut b = Vec::with_capacity(n);
         let mut distance = 0;
         for (i, &byte) in t.iter().cycle().take(n).enumerate() {
-            let edit = i % stride == 0 || i == n - 1;
-            a.push(if edit { 255 } else { byte & 127 });
-            if !edit || byte & 128 == 0 {
-                b.push(byte & 127);
+            let (edit, symbol, delete) = if wide {
+                // Reserve four distinct symbols every 32 positions so every
+                // full word stays dense, even in reverse. Fuzz the remaining
+                // symbols and which side of each interior pair is edited.
+                let pair = i / 2;
+                let slot = pair % 16;
+                let symbol = if slot < 4 { slot as u8 } else { byte & 3 };
+                let side = usize::from(t[pair % t.len()] >> 7);
+                // Delete the first marker rather than substituting it. The
+                // lengths differ, ruling out the literal diagonal shortcut.
+                (i % 2 == side, symbol, i == 0)
+            } else {
+                (i % stride == 0, byte & 127, byte & 128 != 0)
+            };
+            let edit = edit || i == 0 || i == n - 1;
+            a.push(if edit { 255 } else { symbol });
+            if !edit || !delete {
+                b.push(symbol);
             }
             distance += usize::from(edit);
         }

@@ -1,18 +1,21 @@
-// bash tools/differential.sh [current [avx512|native]]
+// bash tools/differential.sh [current [avx512|native|neon|neon-native]]
 // bash tools/differential.sh V0.5.1_DIR [default|avx512|native]
 // Compile this same public-API consumer against each independent rlib.
 // check [--paths FILE] runs the corpus; check --audit isolates native dispatch.
 // check score|path|runs QUERY TARGET none|CUTOFF reads two raw byte files.
 #[path = "../tests/common/mod.rs"]
 mod common;
+#[cfg(edlib_neon)]
+#[path = "differential/neon.rs"]
+mod neon;
 
 use common::{
-    Expected, MODES, Rng, Snapshot, TASKS, assert_snapshot, check_literal, limits, quadratic, replay,
-    replay_runs,
+    Expected, MODES, Rng, Snapshot, TASKS, assert_snapshot, check_literal, limits, quadratic,
+    replay, replay_runs,
 };
 use rust_edlib::{
-    AlignConfig, AlignmentMode, AlignmentMode::*, AlignmentTask, EditOperation, EqualityPair, align,
-    align_runs, distance, distance_at_most, distance_with_hint,
+    AlignConfig, AlignmentMode, AlignmentMode::*, AlignmentTask, EditOperation, EqualityPair,
+    align, align_runs, distance, distance_at_most, distance_with_hint,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -361,10 +364,19 @@ fn main() {
         "runtime avx512f available: {available} ({})",
         std::env::consts::ARCH
     );
+    #[cfg(edlib_neon)]
+    eprintln!(
+        "runtime neon target: {}",
+        cfg!(all(target_arch = "aarch64", target_feature = "neon"))
+    );
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let paths = match args.as_slice() {
         [] => None,
         [flag, path] if flag == "--paths" => Some(BufWriter::new(File::create(path).unwrap())),
+        #[cfg(edlib_neon)]
+        [flag] if flag == "--audit-neon" => return neon::exercise(),
+        #[cfg(edlib_neon)]
+        [flag] if flag == "--fallback-neon" => return neon::fallback(),
         [flag] if flag == "--audit" => {
             assert!(
                 available,
@@ -375,6 +387,11 @@ fn main() {
         _ => return inspect(&args),
     };
     configured_trace();
+    #[cfg(edlib_neon)]
+    {
+        neon::exercise();
+        neon::fallback();
+    }
     let mut corpus = Corpus { paths };
     corpus.run();
     if let Some(mut paths) = corpus.paths {

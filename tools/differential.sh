@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bash tools/differential.sh [current [avx512|native]]
+# bash tools/differential.sh [current [avx512|native|neon|neon-native]]
 # bash tools/differential.sh /path/to/pristine-v0.5.1 [default|avx512|native]
 # No arguments: current portable vs current avx512 (runtime fallback allowed).
 # native requires observed AVX-512F distance, checkpoint and traceback work.
@@ -7,8 +7,9 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 reference=${1:-current}
 mode=${2:-avx512}
-if (( $# > 2 )) || [[ $reference == current && $mode == default ]]; then
-    echo 'usage: differential.sh [current [avx512|native] | V0.5.1_DIR [default|avx512|native]]' >&2
+if (( $# > 2 )) || [[ $reference == current && $mode == default ]] ||
+   [[ $reference != current && $mode == neon* ]]; then
+    echo 'usage: differential.sh [current [avx512|native|neon|neon-native] | V0.5.1_DIR [default|avx512|native]]' >&2
     exit 2
 fi
 if [[ $reference == current ]]; then
@@ -38,10 +39,14 @@ if [[ $reference != current ]]; then
     baseline=$tmp/snapshot
 fi
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_TARGET
+driver_cfg=
+if [[ $mode == neon || $mode == neon-native ]]; then driver_cfg=--cfg=edlib_neon; fi
 build_driver() {
     local tag=$1 dir=$2; shift 2
-    cargo build --manifest-path "$dir/Cargo.toml" --offline --locked --release --lib --no-default-features --target-dir "$tmp/$tag" "$@"
-    rustc --edition=2024 -O "$root/tools/differential.rs" --extern "rust_edlib=$tmp/$tag/release/librust_edlib.rlib" -o "$tmp/$tag/check"
+    # The standalone rustc driver does not run Cargo's final ThinLTO step.
+    # Give it native objects, not bitcode that GNU ld cannot consume.
+    CARGO_PROFILE_RELEASE_LTO=off cargo build --manifest-path "$dir/Cargo.toml" --offline --locked --release --lib --no-default-features --target-dir "$tmp/$tag" "$@"
+    rustc --edition=2024 -O $driver_cfg "$root/tools/differential.rs" --extern "rust_edlib=$tmp/$tag/release/librust_edlib.rlib" -o "$tmp/$tag/check"
 }
 case $mode in
     default) build_driver candidate "$root" ;;
@@ -54,7 +59,23 @@ case $mode in
         for role in distance trace checkpoint; do
             grep -m1 "^rust-edlib: executed avx512f $role " dispatch || { echo "no SIMD $role observed" >&2; exit 1; }
         done ;;
-    *) echo 'expected default, avx512 or native' >&2; exit 2 ;;
+    neon) build_driver candidate "$root" --features neon ;;
+    neon-native)
+        case $(uname -m) in
+            arm64|aarch64) ;;
+            *) echo 'native NEON audit requires a native ARM64 host' >&2; exit 1 ;;
+        esac
+        build_driver candidate "$root" --features neon-audit
+        candidate/check --audit-neon > /dev/null 2>dispatch || { tail -20 dispatch >&2; exit 1; }
+        for role in distance trace checkpoint split infix {batch,prefix,suffix}-u{8,16,32,64}; do
+            grep -m1 "^rust-edlib: executed neon $role " dispatch || { echo "no NEON $role observed" >&2; exit 1; }
+        done
+        candidate/check --fallback-neon > /dev/null 2>fallback || { tail -20 fallback >&2; exit 1; }
+        if grep '^rust-edlib: executed neon ' fallback; then
+            echo 'unexpected NEON execution in portable controls' >&2
+            exit 1
+        fi ;;
+    *) echo 'expected default, avx512, native, neon or neon-native' >&2; exit 2 ;;
 esac
 build_driver baseline "$baseline"
 for tag in baseline candidate; do

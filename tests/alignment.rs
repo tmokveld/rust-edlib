@@ -1634,6 +1634,32 @@ fn global_paths_keep_a_midpoint_gap_and_late_edits_after_widening() {
 }
 
 #[test]
+fn sparse_custom_masks_cross_a_checkpoint_gap_in_both_directions() {
+    let pairs = [EqualityPair::new(0, 255), EqualityPair::new(255, 128)];
+    // First and last symbols generate carries through long runs of empty
+    // words in the forward and reverse profiles. The gap crosses the split.
+    let mut query = [0; 4_097];
+    query[0] = 1;
+    query[2_048] = 2;
+    query[4_096] = 3;
+    let gap = 769;
+    let mut target = vec![255; query.len() + gap];
+    target[0] = 1;
+    target[2_048..2_048 + gap].fill(128);
+    target[2_048 + gap] = 2;
+    target[4_096 + gap] = 3;
+    target[63..128].fill(128);
+
+    // No query byte matches 128: 0 ~ 255 ~ 128 must not chain. Skipping the
+    // middle run and substituting the other 65 markers attains this bound.
+    let d = gap + 65;
+    for (q, t) in [(&query[..], &target[..]), (&target[..], &query[..])] {
+        check_global_paths(q, t, &pairs, d, Some(d - 1));
+        check_global_paths(q, t, &pairs, d, Some(d));
+    }
+}
+
+#[test]
 fn global_trace_recovers_forced_gaps_across_split_columns() {
     // Only the B bytes can be skipped at optimum. The first gap straddles
     // column 1024. The larger case crosses both 2048 and 4096, even when

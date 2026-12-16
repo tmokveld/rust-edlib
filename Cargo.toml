@@ -19,6 +19,8 @@ include = [
 [features]
 avx512 = []
 avx512-audit = ["avx512"]
+neon = []
+neon-audit = ["neon"]
 
 [lib]
 name = "rust_edlib"

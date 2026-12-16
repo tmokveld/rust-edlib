@@ -9,6 +9,9 @@ cargo-fuzz = true
 
 [workspace]
 
+[features]
+neon = ["rust-edlib/neon"]
+
 [dependencies]
 rust-edlib = { path = ".." }
 libfuzzer-sys = "0.4"

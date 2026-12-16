@@ -29,6 +29,28 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked --features avx512
+      - run: cargo test --locked --features neon --test neon
+      - run: cargo build --locked --features neon,avx512
+      - run: cargo build --locked --all-features
+
+  neon:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      CC: "false"
+      CXX: "false"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+      - run: cargo test --locked --release --features neon
+      - run: cargo build --locked --features neon,avx512
+      - run: cargo build --locked --all-features
+      - run: bash tools/differential.sh current neon-native
 
   benchmark:
     runs-on: ubuntu-24.04

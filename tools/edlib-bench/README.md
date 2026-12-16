@@ -40,8 +40,8 @@ The runner prints a Markdown table of median nanoseconds per call to stdout;
 Criterion progress and confidence intervals go to stderr. With `--against`,
 the table records the resolved commit and adds `Baseline ns/call` and
 `Baseline / Rust`. A ratio above 1× favors the current checkout. The
-[CI benchmark job](../../.github/workflows/ci.yml) appends this table to the job
-summary.
+[CI workflow on GitHub Actions](https://github.com/tmokveld/rust-edlib/actions/workflows/ci.yml)
+publishes this table under **Release benchmark** in the run summary.
 
 ## Native Criterion output
 
@@ -150,17 +150,67 @@ has no audit logging.
   This list excludes sampling and work outside the pass scheduler, so it
   need not sum to the totals. Never time these builds.
 
+## Native ARM64 controls
+
+Use a native `aarch64` Rust toolchain on Apple Silicon or ARM64 Linux, not
+Rosetta, QEMU or a cross compiler. Run the audit below separately. Freeze
+the pre-NEON Rust sources and use the **same current consumer** for each
+library. The panel appends current portable and current NEON automatically;
+the extra `.` gives two identical portable controls.
+
+```sh
+out=$(mktemp -d)
+mkdir "$out/before"
+git archive 1aaaf511 src | tar -x -C "$out/before"
+bash tools/differential.sh current neon-native
+sh tools/controls.sh --panel neon --repeat 4 "$out/before" . > "$out/time.tsv"
+sh tools/controls.sh --panel neon --heap "$out/before" > "$out/heap.tsv"
+sh tools/controls.sh --panel neon --counters "$out/before" > "$out/work.tsv"
+```
+
+These are independent `rustc --edition=2024 -O` builds. Never combine
+allocation tracking, work counters or `neon-audit` with timings. `--smoke`
+selects a short panel. The full panel uses seeds 2 and 6, rotates source
+order across processes, and checks results against the first source.
+Each complete search consumes its score, path or endpoint stream; the
+checksum includes the original query index, end and score, independent
+of cross-query interleaving. `setup` times construction and destruction,
+not a scan. `break` measures time to stop at the first report.
+
+For a completed call taking `t` seconds on `q` queries of `m` bytes against
+one `n`-byte target, ns/alignment is `1e9*t/q`, alignments/s is `q/t`,
+target B/s is `n/t` (one shared target), lane-target B/s is `q*n/t`, and
+logical byte pairs/s is `q*m*n/t`. These last three are **input** rates,
+not memory bandwidth or executed DP cells. Setup and early breaks do not
+receive credit for scanning a target. For batch work counters, columns
+count group iterations and words count updated lanes including padding.
+For global work, words are active 64-bit blocks, not SIMD instructions.
+
+Compare like case, seed, dimensions, cutoff and replicate. Keep the two
+portable controls to estimate variation; repeat on an otherwise idle host.
+Record `rustc -vV`, CPU, OS, load and power mode. On macOS also check
+`pmset -g therm`; a change in core class, clock or thermal state can easily
+swamp a small difference.
+
 ## Portable and native agreement
 
 ```sh
 bash tools/differential.sh                 # current portable vs avx512; fallback allowed
 bash tools/differential.sh current native  # require real AVX-512F execution
+bash tools/differential.sh current neon    # feature comparison, fallback allowed
+bash tools/differential.sh current neon-native  # require native ARM64 execution
 bash tools/differential.sh /path/to/pristine-v0.5.1 default
 ```
 
-Strict native mode requires runtime support and observed SIMD updates for
-distance, checkpoint and trace passes, including custom equalities. The
-comparison checks scores, ordered endpoints and starts, and independently
+`native` requires AVX-512F runtime support and observed SIMD updates for
+distance, checkpoint and trace passes, including custom equalities.
+`neon-native` requires a native NEON build and actual updates for distance,
+trace, checkpoint, split and infix, plus all four lane widths for ordinary
+batches and both overhang directions. It also rejects unexpected NEON
+execution on singleton, sparse-profile and narrow-band controls. Audit
+messages come from the kernels, not from feature detection.
+
+The comparison checks scores, ordered endpoints and starts, and independently
 replays paths. Legacy leaf and one-byte split fixtures require exact unit
 operations. Other optimal unit-path differences are reported separately,
 including the 2,048 versus 2,049 repeated-byte tie. Coalesced runs need not

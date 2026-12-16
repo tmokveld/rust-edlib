@@ -11,6 +11,15 @@ pub(crate) mod tiles;
 #[allow(unsafe_code)]
 mod avx512;
 
+#[cfg(all(
+    feature = "neon",
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_pointer_width = "64"
+))]
+#[allow(unsafe_code)]
+mod neon;
+
 pub(crate) fn buffer<T>(len: usize) -> Result<Vec<T>, AlignError> {
     let mut storage = Vec::new();
     storage
@@ -157,6 +166,13 @@ pub(crate) struct Profile {
     // target column, outside the block loop.
     indices: [u16; 256],
     words: Vec<u64>,
+    #[cfg(all(
+        feature = "neon",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_pointer_width = "64"
+    ))]
+    neon_dense: std::sync::OnceLock<bool>,
 }
 
 impl Profile {
@@ -278,6 +294,13 @@ impl Profile {
             blocks,
             indices,
             words,
+            #[cfg(all(
+                feature = "neon",
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_pointer_width = "64"
+            ))]
+            neon_dense: std::sync::OnceLock::new(),
         })
     }
 
@@ -348,9 +371,11 @@ impl Profile {
 
 #[cfg_attr(
     all(
-        feature = "avx512",
-        target_arch = "x86_64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        any(
+            all(feature = "avx512", target_arch = "x86_64"),
+            all(feature = "neon", target_arch = "aarch64", target_feature = "neon")
+        )
     ),
     repr(C)
 )]
@@ -877,6 +902,7 @@ pub(crate) fn global_recording<'a>(
     )
 }
 
+#[inline]
 fn global_band<'a, const RECORD: bool>(
     profile: &Profile,
     target: Sequence<'_>,
@@ -885,10 +911,9 @@ fn global_band<'a, const RECORD: bool>(
     blocks: &'a mut Vec<Block>,
     _purpose: &'static str,
     reached: &mut usize,
-    mut next: usize,
-    mut record: impl FnMut(usize, Band<'_>) -> usize,
+    next: usize,
+    record: impl FnMut(usize, Band<'_>) -> usize,
 ) -> Option<Band<'a>> {
-    let (m, n, count) = (profile.len as isize, target.len() as isize, profile.blocks);
     if profile.len.abs_diff(target.len()) > bound {
         return None;
     }
@@ -909,6 +934,49 @@ fn global_band<'a, const RECORD: bool>(
         });
     }
 
+    let pass = ColumnPass {
+        profile,
+        target,
+        bound,
+        stop,
+    };
+    #[cfg(all(
+        feature = "neon",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_pointer_width = "64"
+    ))]
+    if let Some(advance) = neon::select(profile, bound, stop, _purpose) {
+        return global_columns::<RECORD>(pass, blocks, reached, next, record, advance);
+    }
+    global_columns::<RECORD>(pass, blocks, reached, next, record, advance_words)
+}
+
+#[derive(Clone, Copy)]
+struct ColumnPass<'a> {
+    profile: &'a Profile,
+    target: Sequence<'a>,
+    bound: usize,
+    stop: usize,
+}
+
+// Column backends share the entire band and recording policy, including
+// trace_capacity's exact width bound and the point at which a pass fails.
+fn global_columns<'a, const RECORD: bool>(
+    pass: ColumnPass<'_>,
+    blocks: &'a mut Vec<Block>,
+    reached: &mut usize,
+    mut next: usize,
+    mut record: impl FnMut(usize, Band<'_>) -> usize,
+    mut advance: impl FnMut(&mut [Block], &[u64], &mut Deltas) -> isize,
+) -> Option<Band<'a>> {
+    let ColumnPass {
+        profile,
+        target,
+        bound,
+        stop,
+    } = pass;
+    let (m, n, count) = (profile.len as isize, target.len() as isize, profile.blocks);
     let mut k = bound.min(profile.len.max(target.len())) as isize;
     let padding = count as isize * 64 - m;
     let mut first = 0;
@@ -942,7 +1010,7 @@ fn global_band<'a, const RECORD: bool>(
         let mut carry = Deltas::ANCHORED;
         // The last block's score stays in a register: the band checks below
         // reload a score from memory only after the band actually shrinks.
-        let mut last_score = advance_words(&mut blocks[first..end], &row[first..end], &mut carry);
+        let mut last_score = advance(&mut blocks[first..end], &row[first..end], &mut carry);
         let c = c as isize;
         let remaining = n - c - 1;
         let below = m - end as isize * 64;
@@ -1289,14 +1357,27 @@ pub(crate) fn advance_semi(
     blocks: &mut Vec<Block>,
     first: usize,
     k: isize,
+    carry: Deltas,
+) -> usize {
+    advance_semi_with(profile, symbol, blocks, first, k, carry, advance_words)
+}
+
+#[inline(always)]
+fn advance_semi_with(
+    profile: &Profile,
+    symbol: u8,
+    blocks: &mut Vec<Block>,
+    first: usize,
+    k: isize,
     mut carry: Deltas,
+    mut advance: impl FnMut(&mut [Block], &[u64], &mut Deltas) -> isize,
 ) -> usize {
     let mut end = blocks.len();
     count!(columns: 1, words: end - first);
     let row = profile.row(symbol);
     let full = profile.len / 64;
     let full_end = end.min(full);
-    let bottom = advance_words(
+    let bottom = advance(
         &mut blocks[first..full_end],
         &row[first..full_end],
         &mut carry,
@@ -1322,12 +1403,35 @@ pub(crate) fn advance_semi(
     end
 }
 
+#[inline]
 fn semi_blocks(
     profile: &Profile,
     target: impl Iterator<Item = u8>,
     free: bool,
     best: &mut SemiBest<'_>,
     blocks: &mut Vec<Block>,
+) {
+    #[cfg(all(
+        feature = "neon",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_pointer_width = "64"
+    ))]
+    if free
+        && let Some(advance) = neon::select(profile, best.k as usize, target.size_hint().0, "infix")
+    {
+        return semi_columns(profile, target, free, best, blocks, advance);
+    }
+    semi_columns(profile, target, free, best, blocks, advance_words);
+}
+
+fn semi_columns(
+    profile: &Profile,
+    target: impl Iterator<Item = u8>,
+    free: bool,
+    best: &mut SemiBest<'_>,
+    blocks: &mut Vec<Block>,
+    mut advance: impl FnMut(&mut [Block], &[u64], &mut Deltas) -> isize,
 ) {
     let count = profile.blocks;
     let mut first = 0;
@@ -1340,7 +1444,7 @@ fn semi_blocks(
     };
     for (c, symbol) in target.enumerate() {
         let k = best.k;
-        let mut end = advance_semi(profile, symbol, blocks, first, k, carry);
+        let mut end = advance_semi_with(profile, symbol, blocks, first, k, carry, &mut advance);
         if c % 2048 == 0 {
             while end > first && blocks[end - 1].all_larger(k, profile.width(end - 1)) {
                 end -= 1;

@@ -2,6 +2,10 @@ use super::{AlignError, EqualityPair, check_lengths};
 use crate::kernel::{self, ProfileLayout, Sequence};
 use std::ops::{BitOrAssign, ControlFlow, Shl};
 
+#[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+#[allow(unsafe_code)]
+mod neon;
+
 /// Reusable infix search for equal-length queries of 1 to 64 bytes.
 ///
 /// Owns the equality masks. Searches use independent stack storage, so the
@@ -37,6 +41,10 @@ const NARROW: usize = 16;
 const WIDE: usize = 8;
 
 enum Masks {
+    #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+    Byte(Vec<[u8; 64]>),
+    #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+    Half(Vec<[u16; 32]>),
     Narrow(Vec<[u32; NARROW]>),
     Wide(Vec<[u64; WIDE]>),
 }
@@ -86,10 +94,15 @@ impl ShortInfixBatch {
         }
         count!(profiles: queries.len());
         let layout = ProfileLayout::new(queries.iter().copied().map(Sequence::new), pairs);
-        let masks = if width <= 32 {
-            Masks::Narrow(pack(&layout, queries, pairs)?)
-        } else {
-            Masks::Wide(pack(&layout, queries, pairs)?)
+        // Narrow only when it saves at least one vector. Pack directly from
+        // the queries: a batch owns exactly one compact table, never a copy.
+        let masks = match width {
+            #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+            1..=8 if queries.len() > 8 => Masks::Byte(pack(&layout, queries, pairs)?),
+            #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+            1..=16 if queries.len() > 4 => Masks::Half(pack(&layout, queries, pairs)?),
+            1..=32 => Masks::Narrow(pack(&layout, queries, pairs)?),
+            _ => Masks::Wide(pack(&layout, queries, pairs)?),
         };
         Some(Self {
             width,
@@ -129,6 +142,10 @@ impl ShortInfixBatch {
         if self.width.saturating_sub(target.len()) > k {
             return Ok(ControlFlow::Continue(()));
         }
+        #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+        return Ok(neon::scan(self, target, k, neon::Ends::Infix, visit));
+
+        #[cfg(not(all(feature = "neon", target_arch = "aarch64", target_feature = "neon")))]
         Ok(match &self.masks {
             Masks::Narrow(masks) => self.scan_narrow(masks, target, k, visit),
             Masks::Wide(masks) => self.scan_wide(masks, target, k, visit),
@@ -157,6 +174,10 @@ impl ShortInfixBatch {
             return Ok(ControlFlow::Continue(()));
         }
         Ok(match &self.masks {
+            #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+            Masks::Byte(masks) => self.single(masks, index, target, k, visit),
+            #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+            Masks::Half(masks) => self.single(masks, index, target, k, visit),
             Masks::Narrow(masks) => self.single(masks, index, target, k, visit),
             Masks::Wide(masks) => self.single(masks, index, target, k, visit),
         })
@@ -213,6 +234,7 @@ pub use overhang::ShortOverhang;
 // Keep each lane's entire Myers state in its native word width. Independent
 // updates and a minimum reduction let LLVM vectorize the fixed-size loop;
 // inspect individual scores only when some lane met the cutoff.
+#[cfg(not(all(feature = "neon", target_arch = "aarch64", target_feature = "neon")))]
 macro_rules! scan {
     ($name:ident, $word:ty, $n:expr) => {
         impl ShortInfixBatch {
@@ -262,5 +284,7 @@ macro_rules! scan {
     };
 }
 
+#[cfg(not(all(feature = "neon", target_arch = "aarch64", target_feature = "neon")))]
 scan!(scan_narrow, u32, NARROW);
+#[cfg(not(all(feature = "neon", target_arch = "aarch64", target_feature = "neon")))]
 scan!(scan_wide, u64, WIDE);

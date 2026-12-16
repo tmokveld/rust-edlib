@@ -4,7 +4,7 @@ rust-edlib is a Rust library for exact pairwise alignment and [approximate subst
 
 rust-edlib uses Myers' bit-parallel algorithm to update up to 64 query positions at a time. The banding and traceback algorithms are adapted from [Martin Šošić's Edlib](https://github.com/Martinsos/edlib).
 
-The [benchmark results](docs/benchmarks.md) compare rust-edlib with C++ Edlib for scoring, finding all optimal ends and recovering an edit path.
+For benchmark results, open a completed [CI run on GitHub Actions](https://github.com/tmokveld/rust-edlib/actions/workflows/ci.yml) and look for **Release benchmark** in the run summary.
 
 ## Add to your project
 
@@ -16,7 +16,12 @@ cargo add rust-edlib
 
 rust-edlib requires Rust 1.89.0 or newer. The default build uses only safe Rust and has no dependencies.
 
-With `--features avx512`, rust-edlib detects AVX-512F at runtime on x86-64 and can use it for multiword global scoring and traceback. Other CPUs use the portable implementation.
+Optional CPU features can be enabled together:
+
+- `--features neon` enables NEON on standard AArch64 targets, including Apple Silicon and native ARM64 Linux. It accelerates short infix batches and overhangs, and wide, dense Myers bands in global scoring, traceback and prepared infix searches. Single-query short scans, sparse multiword profiles and narrow bands keep the portable algorithms.
+- `--features avx512` detects AVX-512F at runtime on x86-64 for multiword global scoring and traceback.
+
+No native CPU flags are needed. NEON is selected only where the Rust target guarantees it. Unsupported targets fall back to portable Rust. The Python wheels and C SDK enable both features.
 
 ## C and C++
 
@@ -272,7 +277,7 @@ CC=false CXX=false cargo test --locked --release
 CC=false CXX=false cargo doc --locked --no-deps
 ```
 
-Open `target/doc/rust_edlib/index.html` to browse the API docs. [GitHub Actions](.github/workflows/ci.yml) runs the portable debug and release tests with both compilers disabled and tests the `avx512` feature separately.
+Open `target/doc/rust_edlib/index.html` to browse the API docs. [GitHub Actions](.github/workflows/ci.yml) runs portable tests with both compilers disabled and tests the CPU-specific features separately. On ARM64, `bash tools/differential.sh current neon-native` requires observed NEON execution as well as agreement with portable Rust. See the [benchmark guide](tools/edlib-bench/README.md#native-arm64-controls) for timing and diagnostic builds.
 
 ### Differential fuzzing
 
@@ -283,6 +288,10 @@ rustup toolchain install nightly --profile minimal
 cargo +nightly install cargo-fuzz --version 0.13.2 --locked
 cargo +nightly fuzz run alignment -- -runs=5000
 cargo +nightly fuzz run search -- -runs=5000
+
+# Extended campaigns on native ARM64; omit --features neon for portable runs.
+cargo +nightly fuzz run --features neon alignment -- -runs=1000000 -timeout=10
+cargo +nightly fuzz run --features neon search -- -runs=1000000 -timeout=10
 ```
 
 `alignment` checks scores, spans, edit paths and CIGARs against scalar dynamic programming in all four modes. `search` checks prepared and batched endpoint streams, including overhangs and early stopping. The [fuzzing workflow](.github/workflows/fuzz.yml) runs both targets on pull requests, nightly and on demand. To replay a failure, pass the saved input after the target name, for example `cargo +nightly fuzz run search fuzz/artifacts/search/crash-…`.

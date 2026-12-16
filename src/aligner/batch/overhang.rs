@@ -141,6 +141,25 @@ impl ShortInfixBatch {
             let end = n.min(self.width.saturating_add(k));
             (&target[..end], 0, 0)
         };
+        #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+        if self.count > 1 {
+            use super::neon::{Ends, scan};
+            let positive = edge.positive;
+            let ends = if SUFFIX {
+                Ends::Suffix {
+                    positive,
+                    n,
+                    limit,
+                    ceiling,
+                }
+            } else {
+                Ends::Prefix {
+                    positive,
+                    score: edge.score,
+                }
+            };
+            return Ok(scan(self, text, bound, ends, visit));
+        }
         let scan = Scan::<SUFFIX> {
             batch: self,
             edge,
@@ -171,6 +190,8 @@ impl ShortInfixBatch {
         match &self.masks {
             Masks::Narrow(masks) => groups!(masks, narrow, NARROW, 4, 8),
             Masks::Wide(masks) => groups!(masks, wide, WIDE, 2, 4),
+            #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+            _ => unreachable!("singletons always use a 32- or 64-bit mask"),
         }
         Ok(ControlFlow::Continue(()))
     }

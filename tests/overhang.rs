@@ -1,8 +1,11 @@
+#[path = "common/batch.rs"]
+mod batch;
 mod common;
 
-use common::{Rng, SEED, endpoint_scores};
+use batch::compare_batch;
+use common::{Rng, SEED};
 use rust_edlib::{EqualityPair, ShortInfixBatch, ShortOverhang};
-use std::ops::ControlFlow::{Break, Continue};
+use std::ops::ControlFlow::Break;
 
 fn compare(
     queries: &[&[u8]],
@@ -12,47 +15,8 @@ fn compare(
     max: Option<usize>,
 ) {
     let m = queries[0].len();
-    let n = target.len();
-    let batch = ShortInfixBatch::with_equalities(queries, pairs).unwrap();
-    let edge = ShortOverhang::new(batch.query_len(), cost, max).unwrap();
-    let expected: Vec<_> = queries
-        .iter()
-        .map(|q| endpoint_scores(q, target, pairs, cost, max))
-        .collect();
-    for k in [0, 1, 3, m / 2, m - 1, m, usize::MAX] {
-        for suffix in [false, true] {
-            let mut hits = vec![Vec::new(); queries.len()];
-            let visit = |index: usize, end, score| {
-                hits[index].push((end, score));
-                Continue(())
-            };
-            let flow = if suffix {
-                batch.overhang_suffix_at_most(target, k, &edge, visit)
-            } else {
-                batch.overhang_prefix_at_most(target, k, &edge, visit)
-            };
-            assert_eq!(flow, Ok(Continue(())));
-            for (index, scores) in expected.iter().enumerate() {
-                let ends: Vec<_> = scores
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter_map(|(end, &score)| {
-                        let wanted = if suffix {
-                            end > n
-                        } else {
-                            end <= n.min(m.saturating_add(k))
-                        };
-                        (wanted && score <= k).then_some((end, score))
-                    })
-                    .collect();
-                assert_eq!(
-                    hits[index], ends,
-                    "index={index}, m={m}, n={n}, cost={cost}, max={max:?}, k={k}, suffix={suffix}"
-                );
-            }
-        }
-    }
+    let cutoffs = [0, 1, 3, m / 2, m - 1, m, usize::MAX];
+    compare_batch(queries, &[target], pairs, cost, max, &cutoffs, false);
 }
 
 #[test]
