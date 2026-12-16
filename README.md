@@ -231,6 +231,19 @@ CC=false CXX=false cargo doc --locked --no-deps
 
 Open `target/doc/rust_edlib/index.html` to browse the API docs. [GitHub Actions](.github/workflows/ci.yml) runs the portable debug and release tests with both compilers disabled and tests the `avx512` feature separately.
 
+### Differential fuzzing
+
+The separate `fuzz/` workspace needs nightly Rust and a C++ compiler for libFuzzer. Run either target from the repository root:
+
+```sh
+rustup toolchain install nightly --profile minimal
+cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+cargo +nightly fuzz run alignment -- -runs=5000
+cargo +nightly fuzz run search -- -runs=5000
+```
+
+`alignment` checks scores, spans, edit paths and CIGARs against scalar dynamic programming in all four modes. `search` checks prepared and batched endpoint streams, including overhangs and early stopping. The [fuzzing workflow](.github/workflows/fuzz.yml) runs both targets on pull requests, nightly and on demand. To replay a failure, pass the saved input after the target name, for example `cargo +nightly fuzz run search fuzz/artifacts/search/crash-…`.
+
 ## Related projects
 
 [Bitfront](https://github.com/tmokveld/bitfront) can switch between wavefront search and rust-edlib’s bit-parallel algorithm during an alignment. Use Bitfront if you need affine gap penalties, local alignment or a command-line tool for searching FASTA and FASTQ files. It also provides Python and C bindings.

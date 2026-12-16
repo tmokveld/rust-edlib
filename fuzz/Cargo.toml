@@ -1,0 +1,28 @@
+[package]
+name = "rust-edlib-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+rust-edlib = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "alignment"
+path = "fuzz_targets/alignment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "search"
+path = "fuzz_targets/search.rs"
+test = false
+doc = false
+bench = false

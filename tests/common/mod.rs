@@ -85,6 +85,97 @@ pub fn quadratic(
     }
 }
 
+/// Full-target suffix scores, independent of search windows and cutoff.
+/// Index zero is the empty target prefix. Only nonempty targets have virtual
+/// ends. Use `Some(0)` to disable overhangs for ordinary endpoint streams.
+pub fn endpoint_scores(
+    query: &[u8],
+    target: &[u8],
+    pairs: &[EqualityPair],
+    cost: f32,
+    max: Option<usize>,
+) -> Vec<usize> {
+    let m = query.len();
+    if target.is_empty() {
+        return vec![m];
+    }
+    let limit = max.unwrap_or(m).min(m.saturating_sub(1));
+    let penalty = |r: usize| (r as f32 * cost).floor() as usize;
+    let mut column: Vec<_> = (0..=m)
+        .map(|i| {
+            let clipped = i.min(limit);
+            i - clipped + penalty(clipped)
+        })
+        .collect();
+    let mut ends = Vec::with_capacity(1 + target.len() + limit);
+    ends.push(m);
+    for &byte in target {
+        let mut diagonal = 0;
+        for (i, &q) in query.iter().enumerate() {
+            let left = column[i + 1];
+            column[i + 1] = (diagonal + usize::from(!equal(q, byte, pairs)))
+                .min(column[i] + 1)
+                .min(left + 1);
+            diagonal = left;
+        }
+        ends.push(column[m]);
+    }
+    ends.extend((1..=limit).map(|r| column[m - r] + penalty(r)));
+    ends
+}
+
+/// Check the score-only and single-location APIs. Tied spans need not agree
+/// with the first reported end, so score the returned span independently.
+pub fn check_literal(
+    q: &[u8],
+    t: &[u8],
+    mode: AlignmentMode,
+    limit: Option<usize>,
+    expected: &Expected,
+) -> Option<Range<usize>> {
+    use rust_edlib::{AlignmentMode::*, *};
+
+    let score = match (mode, limit) {
+        (Global, None) => Some(distance(q, t).unwrap()),
+        (Global, Some(k)) => distance_at_most(q, t, k).unwrap(),
+        (Prefix, None) => Some(prefix_distance(q, t).unwrap()),
+        (Prefix, Some(k)) => prefix_distance_at_most(q, t, k).unwrap(),
+        (Suffix, None) => Some(suffix_distance(q, t).unwrap()),
+        (Suffix, Some(k)) => suffix_distance_at_most(q, t, k).unwrap(),
+        (Infix, None) => Some(infix_distance(q, t).unwrap()),
+        (Infix, Some(k)) => infix_distance_at_most(q, t, k).unwrap(),
+    };
+    let d = expected.distance;
+    assert_eq!(score, limit.is_none_or(|k| d <= k).then_some(d));
+    let location = match (mode, limit) {
+        (Global, _) => return None,
+        (Prefix, None) => Some(prefix_locate(q, t).unwrap()),
+        (Prefix, Some(k)) => prefix_locate_at_most(q, t, k).unwrap(),
+        (Suffix, None) => Some(suffix_locate(q, t).unwrap()),
+        (Suffix, Some(k)) => suffix_locate_at_most(q, t, k).unwrap(),
+        (Infix, None) => Some(infix_locate(q, t).unwrap()),
+        (Infix, Some(k)) => infix_locate_at_most(q, t, k).unwrap(),
+    };
+    assert_eq!(location.as_ref().map(|hit| hit.score), score);
+    let span = location?.target;
+    match mode {
+        Prefix => assert_eq!(span.start, 0),
+        Suffix => assert_eq!(span, expected.starts[0]..t.len()),
+        _ => (),
+    }
+    assert_eq!(quadratic(q, &t[span.clone()], Global, &[]).distance, d);
+    Some(span)
+}
+
+pub fn replay_runs(q: &[u8], t: &[u8], pairs: &[EqualityPair], hit: &rust_edlib::RunAlignment) {
+    assert!(hit.runs.windows(2).all(|w| w[0].op != w[1].op));
+    let ops = hit.runs.iter().flat_map(|r| {
+        assert!(r.len > 0);
+        std::iter::repeat_n(r.op as u8, r.len)
+    });
+    replay(q, t, pairs, hit.target.clone(), hit.score, ops).unwrap();
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub distance: Option<usize>,

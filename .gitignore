@@ -1,4 +1,9 @@
 /internal/
 /target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/corpus/*/*
+!/fuzz/corpus/*/seed-*
 /tools/*/target/
 **/__pycache__/

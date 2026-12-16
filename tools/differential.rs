@@ -6,25 +6,16 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use common::{Expected, MODES, Rng, Snapshot, TASKS, assert_snapshot, limits, quadratic, replay};
+use common::{
+    Expected, MODES, Rng, Snapshot, TASKS, assert_snapshot, check_literal, limits, quadratic, replay,
+    replay_runs,
+};
 use rust_edlib::{
-    AlignConfig, AlignmentMode, AlignmentMode::*, AlignmentTask, EditOperation, EqualityPair,
-    RunAlignment, align, align_runs, distance, distance_at_most, distance_with_hint,
-    infix_distance, infix_distance_at_most, infix_locate, infix_locate_at_most, prefix_distance,
-    prefix_distance_at_most, prefix_locate, prefix_locate_at_most, suffix_distance,
-    suffix_distance_at_most, suffix_locate, suffix_locate_at_most,
+    AlignConfig, AlignmentMode, AlignmentMode::*, AlignmentTask, EditOperation, EqualityPair, align,
+    align_runs, distance, distance_at_most, distance_with_hint,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
-
-fn replay_runs(q: &[u8], t: &[u8], pairs: &[EqualityPair], hit: &RunAlignment) {
-    assert!(hit.runs.windows(2).all(|w| w[0].op != w[1].op));
-    let ops = hit.runs.iter().flat_map(|r| {
-        assert!(r.len > 0);
-        std::iter::repeat_n(r.op as u8, r.len)
-    });
-    replay(q, t, pairs, hit.target.clone(), hit.score, ops).unwrap();
-}
 
 fn global_expected(n: usize, distance: usize) -> Expected {
     Expected {
@@ -57,51 +48,6 @@ fn configured_trace() {
     }
 }
 
-fn check_literal(
-    q: &[u8],
-    t: &[u8],
-    mode: AlignmentMode,
-    limit: Option<usize>,
-    expected: &Expected,
-) {
-    let score = match (mode, limit) {
-        (Global, None) => Some(distance(q, t).unwrap()),
-        (Global, Some(k)) => distance_at_most(q, t, k).unwrap(),
-        (Prefix, None) => Some(prefix_distance(q, t).unwrap()),
-        (Prefix, Some(k)) => prefix_distance_at_most(q, t, k).unwrap(),
-        (Suffix, None) => Some(suffix_distance(q, t).unwrap()),
-        (Suffix, Some(k)) => suffix_distance_at_most(q, t, k).unwrap(),
-        (Infix, None) => Some(infix_distance(q, t).unwrap()),
-        (Infix, Some(k)) => infix_distance_at_most(q, t, k).unwrap(),
-    };
-    let d = expected.distance;
-    assert_eq!(score, limit.is_none_or(|k| d <= k).then_some(d));
-    let location = match (mode, limit) {
-        (Global, _) => return,
-        (Prefix, None) => Some(prefix_locate(q, t).unwrap()),
-        (Prefix, Some(k)) => prefix_locate_at_most(q, t, k).unwrap(),
-        (Suffix, None) => Some(suffix_locate(q, t).unwrap()),
-        (Suffix, Some(k)) => suffix_locate_at_most(q, t, k).unwrap(),
-        (Infix, None) => Some(infix_locate(q, t).unwrap()),
-        (Infix, Some(k)) => infix_locate_at_most(q, t, k).unwrap(),
-    };
-    assert_eq!(location.as_ref().map(|hit| hit.score), score);
-    if let Some(hit) = location {
-        // Single-location searches may choose an optimal empty span even when
-        // all-endpoint reporting omits offset zero for a whole-word query.
-        match mode {
-            Prefix => assert_eq!(hit.target.start, 0),
-            Suffix => assert_eq!(hit.target, expected.starts[0]..t.len()),
-            _ => (),
-        }
-        assert_eq!(
-            quadratic(q, &t[hit.target.clone()], Global, &[]).distance,
-            d
-        );
-        println!("locate {mode:?} {limit:?} {:?}", hit.target);
-    }
-}
-
 struct Corpus {
     paths: Option<BufWriter<File>>,
 }
@@ -126,8 +72,10 @@ impl Corpus {
             }
         }
         for limit in limits(d) {
-            if pairs.is_empty() {
-                check_literal(q, t, mode, limit, &expected);
+            if pairs.is_empty()
+                && let Some(span) = check_literal(q, t, mode, limit, &expected)
+            {
+                println!("locate {mode:?} {limit:?} {span:?}");
             }
             let score = limit.is_none_or(|k| d <= k).then_some(d);
             for task in TASKS {

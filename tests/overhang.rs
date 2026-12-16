@@ -1,45 +1,8 @@
 mod common;
 
-use common::{Rng, SEED, equal};
+use common::{Rng, SEED, endpoint_scores};
 use rust_edlib::{EqualityPair, ShortInfixBatch, ShortOverhang};
 use std::ops::ControlFlow::{Break, Continue};
-
-// Full-target Wagner-Fischer DP, independent of the search windows and cutoff.
-// Store scores in order: all real ends starting at one, then all virtual ends.
-fn scalar(
-    query: &[u8],
-    target: &[u8],
-    pairs: &[EqualityPair],
-    cost: f32,
-    max: Option<usize>,
-) -> Vec<usize> {
-    if target.is_empty() {
-        return Vec::new();
-    }
-    let m = query.len();
-    let limit = max.unwrap_or(m).min(m - 1);
-    let penalty = |r: usize| (r as f32 * cost).floor() as usize;
-    let mut column: Vec<_> = (0..=m)
-        .map(|i| {
-            let clipped = i.min(limit);
-            i - clipped + penalty(clipped)
-        })
-        .collect();
-    let mut ends = Vec::new();
-    for &byte in target {
-        let mut diagonal = 0;
-        for (i, &q) in query.iter().enumerate() {
-            let left = column[i + 1];
-            column[i + 1] = (diagonal + usize::from(!equal(q, byte, pairs)))
-                .min(column[i] + 1)
-                .min(left + 1);
-            diagonal = left;
-        }
-        ends.push(column[m]);
-    }
-    ends.extend((1..=limit).map(|r| column[m - r] + penalty(r)));
-    ends
-}
 
 fn compare(
     queries: &[&[u8]],
@@ -54,7 +17,7 @@ fn compare(
     let edge = ShortOverhang::new(batch.query_len(), cost, max).unwrap();
     let expected: Vec<_> = queries
         .iter()
-        .map(|q| scalar(q, target, pairs, cost, max))
+        .map(|q| endpoint_scores(q, target, pairs, cost, max))
         .collect();
     for k in [0, 1, 3, m / 2, m - 1, m, usize::MAX] {
         for suffix in [false, true] {
@@ -73,8 +36,8 @@ fn compare(
                 let ends: Vec<_> = scores
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, &score)| {
-                        let end = i + 1;
+                    .skip(1)
+                    .filter_map(|(end, &score)| {
                         let wanted = if suffix {
                             end > n
                         } else {
