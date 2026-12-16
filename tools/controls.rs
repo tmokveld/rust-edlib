@@ -977,6 +977,28 @@ fn history(smoke: bool) {
             d: q.len() - t.len(),
         };
         case.alignment(Global, Path, t.len(), Some(case.d));
+
+        // A gap-only prefix hit reconstructs the whole target with a known
+        // score. Force a large left leaf followed by a fresh right split.
+        let skew = |name: &str, q: &[u8], t: &[u8]| {
+            let d = q.len() - t.len();
+            Case {
+                name,
+                q,
+                targets: &[t],
+                d,
+            }
+            .alignment(AlignmentMode::Prefix, Path, t.len(), Some(d));
+        };
+        let mut q = vec![b'B'; 65_536];
+        q.resize(q.len() + (1 << 20), b'A');
+        skew("leaf-before-split", &q, &t);
+
+        // The first A forces an over-budget single-column leaf, then
+        // only a three-row, two-column leaf remains.
+        let mut q = vec![b'B'; 3_000_000];
+        q.extend_from_slice(b"AAAB");
+        skew("oversized-column", &q, b"AAA");
     }
 }
 

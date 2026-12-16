@@ -30,7 +30,8 @@ pub(super) fn map_into<'a, T: Sync, R: Send>(
     output: &mut Vec<R>,
     compute: impl Fn(&'a T) -> R + Sync,
 ) {
-    if inputs.len() > 1 && pool_is_local() {
+    // Check for a fork before touching Rayon, even to ask for the pool size.
+    if inputs.len() > 1 && pool_is_local() && rayon::current_num_threads() > 1 {
         inputs.par_iter().map(&compute).collect_into_vec(output);
     } else {
         output.clear();

@@ -760,7 +760,11 @@ pub fn align(
     // allocating starts or a reverse profile for a locations-only request.
     let forward = (config.task == AlignmentTask::Path && distance != 0).then_some(profile);
     let mut starts = kernel::buffer(result.ends.len())?;
-    if config.mode == AlignmentMode::Infix {
+    if config.mode != AlignmentMode::Infix {
+        starts.resize(result.ends.len(), 0);
+    } else if let Some(start) = infix::direct_start(m, distance) {
+        starts.extend(result.end_offsets().map(start));
+    } else {
         let mut reverse = None;
         for end in result.end_offsets() {
             starts.push(infix::start(
@@ -772,8 +776,6 @@ pub fn align(
                 &mut blocks,
             )?);
         }
-    } else {
-        starts.resize(result.ends.len(), 0);
     }
     if config.task == AlignmentTask::Path {
         drop(blocks); // The search band is not needed for path reconstruction.

@@ -41,7 +41,8 @@ pub(crate) fn fill<T: Send>(
     write: impl Fn(&[u8], &mut T) -> Result<()> + Sync,
 ) -> Result<()> {
     debug_assert_eq!(targets.len(), slots.len());
-    if targets.len() > 1 && local_pool() {
+    // Check for a fork before touching Rayon, even to ask for the pool size.
+    if targets.len() > 1 && local_pool() && rayon::current_num_threads() > 1 {
         targets
             .par_iter()
             .zip(slots)

@@ -512,6 +512,7 @@ impl Band<'_> {
 
 /// Saved active blocks. A complete one-word trace has implicit column
 /// addresses: column j (1-based) is block zero at offset j - 1.
+#[derive(Default)]
 pub(crate) struct Trace {
     blocks: Vec<Block>,
     columns: Vec<(usize, Range<usize>)>,
@@ -527,6 +528,21 @@ impl Trace {
         } else {
             Self::new(blocks, columns)
         }
+    }
+
+    pub fn reset_leaf(&mut self, blocks: usize, columns: usize) -> Result<(), AlignError> {
+        // Reuse a previous leaf only if both arrays fit. Otherwise release
+        // both before allocating, so two different shapes can't combine
+        // their high-water marks and exceed the trace budget.
+        if blocks.saturating_mul(columns) <= self.blocks.capacity()
+            && (blocks == 1 || self.columns.capacity() >= columns)
+        {
+            self.clear();
+        } else {
+            *self = Self::default();
+            *self = Self::leaf(blocks, columns)?;
+        }
+        Ok(())
     }
 
     pub fn new(max_blocks: usize, columns: usize) -> Result<Self, AlignError> {

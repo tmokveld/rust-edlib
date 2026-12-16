@@ -2,7 +2,7 @@
 //! sweep can certify cuts for many descendants without changing a single tie.
 
 use super::{
-    Output, TRACE_BYTES, WORD_BITS, append_alignment, split, split_rows, trace_fits,
+    Output, Recovery, TRACE_BYTES, WORD_BITS, append_alignment, split, split_rows, trace_fits,
     trace_fits_budget,
 };
 use crate::aligner::{AlignError, EqualityPair};
@@ -208,7 +208,7 @@ impl Cuts {
         &mut self,
         query: &[u8],
         target: &[u8],
-        pairs: &[EqualityPair],
+        recovery: &mut Recovery<'_>,
         d: usize,
         origin: (usize, usize, usize),
         output: &mut O,
@@ -225,7 +225,7 @@ impl Cuts {
             {
                 self.sites = Vec::new();
             }
-            return append_alignment(query, target, pairs, d, None, output);
+            return append_alignment(query, target, recovery, d, None, output);
         }
         let (q0, t0, d0) = origin;
         let middle = n / 2;
@@ -239,12 +239,12 @@ impl Cuts {
             });
         let (row, left) = match cut {
             Some(cut) => cut,
-            None => split(query, target, pairs, d, None)?,
+            None => split(query, target, recovery, d, None)?,
         };
         self.append(
             &query[..row],
             &target[..middle],
-            pairs,
+            recovery,
             left,
             origin,
             output,
@@ -252,7 +252,7 @@ impl Cuts {
         self.append(
             &query[row..],
             &target[middle..],
-            pairs,
+            recovery,
             d - left,
             (q0 + row, t0 + middle, d0 + left),
             output,

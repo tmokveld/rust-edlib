@@ -243,6 +243,13 @@ pub(super) fn score_profile(
     Ok(hit.or(empty))
 }
 
+/// Select once for all tied ends. Exact hits span m bytes. At score m
+/// no byte matches, so every span up to m ties; take the longest one.
+#[inline]
+pub(super) fn direct_start(m: usize, score: usize) -> Option<impl Fn(usize) -> usize> {
+    (score == 0 || score == m).then_some(move |end: usize| end.saturating_sub(m))
+}
+
 /// Earliest start for a known optimal infix end. `prefix` ends at that
 /// exclusive offset. Share the reverse profile and band across ambiguous ties.
 #[inline]
@@ -258,13 +265,8 @@ pub(super) fn start(
     if end == 0 || end == m - score {
         return Ok(0); // Only start zero can supply the minimum required length.
     }
-    if score == 0 {
-        return Ok(end - m);
-    }
-    if score == m {
-        // Even one matching byte anywhere would yield a span costing m - 1.
-        // With no matches, every span of length <= m costs exactly m.
-        return Ok(end.saturating_sub(m));
+    if let Some(start) = direct_start(m, score) {
+        return Ok(start(end));
     }
 
     let profile = match reverse {

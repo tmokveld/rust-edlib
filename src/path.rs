@@ -303,6 +303,18 @@ pub(crate) fn find_global<O: Output>(
     let profile = Profile::new(Sequence::new(query), pairs)?;
     let seq = Sequence::new(target);
     let mut blocks = profile.scratch()?;
+    let recover = |d, profile| {
+        let mut output = buffer(d)?;
+        append_alignment(
+            query,
+            target,
+            &mut Recovery::new(pairs),
+            d,
+            Some(profile),
+            &mut output,
+        )?;
+        Ok(Some((d, output)))
+    };
     if trace_fits(profile.blocks, n) {
         if let Some(k) = limit {
             // A concrete diagonal path (plus the length gap) certifies a hit.
@@ -313,9 +325,7 @@ pub(crate) fn find_global<O: Output>(
                     return Ok(None);
                 };
                 drop(blocks);
-                let mut output = buffer(d)?;
-                append_alignment(query, target, pairs, d, Some(profile), &mut output)?;
-                return Ok(Some((d, output)));
+                return recover(d, profile);
             }
         }
         let mut trace = Trace::leaf(profile.blocks, n)?;
@@ -404,21 +414,25 @@ pub(crate) fn find_global<O: Output>(
         // The successful forward pass already proved d. Drop *all* partial
         // output (including a possibly merged prefix) and the arena first.
         drop(output);
-        let mut output = buffer(d)?;
-        append_alignment(query, target, pairs, d, Some(profile), &mut output)?;
-        return Ok(Some((d, output)));
+        return recover(d, profile);
     }
     let mut cuts = cuts.unwrap();
-    let mut output = buffer(d)?;
     if cuts.is_empty() {
         drop(blocks);
-        append_alignment(query, target, pairs, d, Some(profile), &mut output)?;
-    } else {
-        drop(profile);
-        cuts.resolve(query, target, pairs, d, &mut blocks)?;
-        drop(blocks);
-        cuts.append(query, target, pairs, d, (0, 0, 0), &mut output)?;
+        return recover(d, profile);
     }
+    drop(profile);
+    cuts.resolve(query, target, pairs, d, &mut blocks)?;
+    drop(blocks);
+    let mut output = buffer(d)?;
+    cuts.append(
+        query,
+        target,
+        &mut Recovery::new(pairs),
+        d,
+        (0, 0, 0),
+        &mut output,
+    )?;
     Ok(Some((d, output)))
 }
 
@@ -448,7 +462,14 @@ pub(crate) fn reconstruct<O: Output>(
     profile: Option<Profile>,
 ) -> Result<O, AlignError> {
     let mut output = O::buffer(query.len(), target.len(), distance)?;
-    append_alignment(query, target, pairs, distance, profile, &mut output)?;
+    append_alignment(
+        query,
+        target,
+        &mut Recovery::new(pairs),
+        distance,
+        profile,
+        &mut output,
+    )?;
     Ok(output)
 }
 
@@ -466,12 +487,27 @@ fn operation_buffer(m: usize, n: usize, distance: usize) -> Result<Vec<EditOpera
     crate::kernel::buffer(capacity)
 }
 
+// Sibling leaves are traced in order, so only one trace is live per path.
+struct Recovery<'a> {
+    pairs: &'a [EqualityPair],
+    trace: Trace,
+}
+
+impl<'a> Recovery<'a> {
+    fn new(pairs: &'a [EqualityPair]) -> Self {
+        Self {
+            pairs,
+            trace: Trace::default(),
+        }
+    }
+}
+
 /// `profile`, when present, is the forward profile of exactly `query` and
-/// `pairs`. It is consumed here, so it never survives into recursive children.
+/// `recovery.pairs`. It is consumed here, before either recursive child.
 fn append_alignment<O: Output>(
     query: &[u8],
     target: &[u8],
-    pairs: &[EqualityPair],
+    recovery: &mut Recovery<'_>,
     distance: usize,
     profile: Option<Profile>,
     output: &mut O,
@@ -490,16 +526,18 @@ fn append_alignment<O: Output>(
     let blocks = (query.len() - 1) / WORD_BITS + 1;
     // A one-column matrix cannot be divided further. Its trace is linear in
     // the query even when it exceeds the usual small-trace memory threshold.
-    if target.len() == 1 || trace_fits(blocks, target.len()) {
+    let fits = trace_fits(blocks, target.len());
+    if fits || target.len() == 1 {
         count!(recomputed_columns: target.len());
         let profile = match profile {
             Some(profile) => profile,
-            None => Profile::new(Sequence::new(query), pairs)?,
+            None => Profile::new(Sequence::new(query), recovery.pairs)?,
         };
         debug_assert_eq!(profile.len, query.len());
-        let mut trace = Trace::leaf(blocks, target.len())?;
+        let trace = &mut recovery.trace;
+        trace.reset_leaf(blocks, target.len())?;
         let score = if blocks == 1 {
-            Some(trace_single(&profile, Sequence::new(target), &mut trace))
+            Some(trace_single(&profile, Sequence::new(target), trace))
         } else {
             global(
                 &profile,
@@ -507,7 +545,7 @@ fn append_alignment<O: Output>(
                 distance,
                 target.len(),
                 &mut profile.scratch()?,
-                Some(&mut trace),
+                Some(trace),
             )
             .expect("a known optimal path must remain in the global band")
             .value(query.len())
@@ -517,16 +555,21 @@ fn append_alignment<O: Output>(
             Some(isize::try_from(distance).map_err(|_| AlignError::InputTooLong)?)
         );
         drop(profile);
-        return append_traceback(query.len(), target.len(), distance, &trace, output);
+        append_traceback(query.len(), target.len(), distance, trace, output)?;
+        if !fits {
+            // The one-column exception applies only to this leaf.
+            *trace = Trace::default();
+        }
+        return Ok(());
     }
 
     let middle = target.len() / 2;
-    let (row, left_distance) = split(query, target, pairs, distance, profile)?;
-    // No profiles or columns survive into either child.
+    let (row, left_distance) = split(query, target, recovery, distance, profile)?;
+    // The split bands are gone before either child starts.
     append_alignment(
         &query[..row],
         &target[..middle],
-        pairs,
+        recovery,
         left_distance,
         None,
         output,
@@ -534,7 +577,7 @@ fn append_alignment<O: Output>(
     append_alignment(
         &query[row..],
         &target[middle..],
-        pairs,
+        recovery,
         distance - left_distance,
         None,
         output,
@@ -608,10 +651,14 @@ fn append_traceback<O: Output>(
 fn split(
     query: &[u8],
     target: &[u8],
-    pairs: &[EqualityPair],
+    recovery: &mut Recovery<'_>,
     distance: usize,
     forward: Option<Profile>,
 ) -> Result<(usize, usize), AlignError> {
+    // A fresh split needs two bands and a profile. Do not keep a sibling's
+    // trace live alongside them. Certified cuts need no bands and skip this.
+    recovery.trace = Trace::default();
+    let pairs = recovery.pairs;
     let profile = match forward {
         Some(profile) => profile,
         None => Profile::new(Sequence::new(query), pairs)?,
