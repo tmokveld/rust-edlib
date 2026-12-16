@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  # Manual runs produce a candidate only. A tag creates a draft for review.
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  CC: "false"
+  CXX: "false"
+
+jobs:
+  check:
+    if: >-
+      (github.event_name != 'push' || !github.event.deleted) &&
+      (github.event_name != 'release' || !github.event.release.prerelease)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Match the stable release tag to the crate version
+        id: package
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rust-edlib") | .version')
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$version" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Expected a stable release tagged v$version, got $GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test the portable library
+        run: cargo test --locked
+      - name: Build API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --lib
+      - name: Verify the crates.io package
+        run: cargo publish --locked --dry-run
+      - name: Stage the crate and its checksum
+        if: github.event_name != 'release'
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          cd target/package
+          sha256sum "rust-edlib-$VERSION.crate" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'release'
+        with:
+          name: release-candidate
+          path: |
+            target/package/rust-edlib-${{ steps.package.outputs.version }}.crate
+            target/package/SHA256SUMS
+          if-no-files-found: error
+
+  test:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Test optimized builds with runtime AVX-512 detection
+        run: cargo test --locked --release --features avx512
+
+  draft:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-candidate
+      - name: Draft the GitHub release for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            Add the Rust library with `cargo add rust-edlib`.
+            Verify the source crate with `sha256sum --check SHA256SUMS`.
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "rust-edlib $GITHUB_REF_NAME" --generate-notes --notes "$NOTES" \
+            rust-edlib-*.crate SHA256SUMS
+
+  publish:
+    # Publishing the reviewed GitHub release is the only crates.io trigger.
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: test
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish rust-edlib
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
