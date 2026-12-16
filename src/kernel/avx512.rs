@@ -50,6 +50,8 @@ impl Kernel {
         )
     }
 
+    /// Return the active word range or, on a miss, the number of target
+    /// columns processed so the next score pass can estimate its band.
     pub(super) fn run<const RECORD: bool>(
         &self,
         profile: &Profile,
@@ -60,7 +62,7 @@ impl Kernel {
         purpose: &'static str,
         mut next: usize,
         mut record: impl FnMut(usize, Band<'_>) -> usize,
-    ) -> Option<Range<usize>> {
+    ) -> Result<Range<usize>, usize> {
         let (m, n) = (profile.len, target.len());
         // Diagonals are query rows minus target columns. At the origin an
         // alignment through z needs at least |z| + |finish - z| edits.
@@ -105,7 +107,7 @@ impl Kernel {
             let end =
                 (((start + width) as isize + high).clamp(0, m as isize) as usize).div_ceil(64);
             if first >= end {
-                return None;
+                return Err(start);
             }
             active = first..end;
             // If the bottom grows again after a cut, its old slots are stale.
@@ -168,12 +170,12 @@ impl Kernel {
                     },
                 );
             }
-            // Every real cell in a word is within 63 of its bottom score.
-            // Row zero can still be viable while start + width <= k.
-            if start + width > k && band.iter().all(|b| b.score > k as isize + 63) {
-                return None;
-            }
             start += width;
+            // Every real cell in a word is within 63 of its bottom score.
+            // Row zero can still be viable through column k.
+            if start > k && band.iter().all(|b| b.score > k as isize + 63) {
+                return Err(start);
+            }
             if start < stop {
                 // A path crossing this cut on diagonal x at cost s, then
                 // visiting z, pays at least s + |z-x| + |finish-z|. Thus
@@ -188,11 +190,11 @@ impl Kernel {
                 low = low.max((left + (x_top + top) + 1) >> 1);
                 high = high.min((right + (x_bottom - band[band.len() - 1].score)) >> 1);
                 if finish < low || high < finish {
-                    return None;
+                    return Err(start);
                 }
             }
         }
-        Some(active)
+        Ok(active)
     }
 }
 

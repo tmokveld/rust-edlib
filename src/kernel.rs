@@ -570,7 +570,7 @@ pub(crate) fn distance_global(
     distance_trial(profile, target, k, blocks, &mut 0)
 }
 
-/// A failed portable multiword pass can also report how many columns it
+/// A failed multiword pass can also report how many columns it
 /// traversed. Zero means no forecast is available, not a distance bound.
 pub(crate) fn distance_trial(
     profile: &Profile,
@@ -823,8 +823,10 @@ fn global_band<'a, const RECORD: bool>(
         target_pointer_width = "64"
     ))]
     if let Some(kernel) = avx512::Kernel::select(profile, stop) {
-        let active =
-            kernel.run::<RECORD>(profile, target, bound, stop, blocks, _purpose, next, record)?;
+        let active = kernel
+            .run::<RECORD>(profile, target, bound, stop, blocks, _purpose, next, record)
+            .inspect_err(|&columns| *reached = columns)
+            .ok()?;
         return Some(Band {
             first: active.start,
             blocks: &blocks[active],
