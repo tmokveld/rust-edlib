@@ -142,6 +142,31 @@ impl ShortInfixBatch {
         if self.width.saturating_sub(target.len()) > k {
             return Ok(ControlFlow::Continue(()));
         }
+        #[cfg(all(
+            any(feature = "avx2", feature = "avx512"),
+            target_arch = "x86_64",
+            target_pointer_width = "64"
+        ))]
+        {
+            #[cfg(feature = "avx2")]
+            let ymm = avx2::Kernel::detect();
+            #[cfg(feature = "avx512")]
+            let zmm = avx512::Kernel::detect();
+            // Use a ZMM when it replaces two occupied YMM halves.
+            #[cfg(all(feature = "avx2", feature = "avx512"))]
+            let zmm = zmm.filter(|_| {
+                let lanes = if self.width <= 32 { NARROW } else { WIDE };
+                self.count > lanes / 2 || ymm.is_none()
+            });
+            #[cfg(feature = "avx512")]
+            if let Some(zmm) = zmm {
+                return Ok(zmm.scan(self, target, k, visit));
+            }
+            #[cfg(feature = "avx2")]
+            if let Some(ymm) = ymm {
+                return Ok(ymm.scan(self, target, k, visit));
+            }
+        }
         #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
         return Ok(neon::scan(self, target, k, neon::Ends::Infix, visit));
 
@@ -183,6 +208,16 @@ impl ShortInfixBatch {
         })
     }
 
+    // Keep the scalar recurrence out of the multi-backend caller. Inlining
+    // there can spill the profile pointer on every target byte.
+    #[cfg_attr(
+        all(
+            any(feature = "avx2", feature = "avx512"),
+            target_arch = "x86_64",
+            target_pointer_width = "64"
+        ),
+        inline(never)
+    )]
     fn single<W: Copy + Into<u64>, const N: usize>(
         &self,
         masks: &[[W; N]],
@@ -226,6 +261,108 @@ macro_rules! advance_lane {
         $mv = (ph << 1) & d;
         (ph, mh)
     }};
+}
+
+// Each backend specializes the same two mask layouts. The token and the
+// target-feature functions stay private to the corresponding ISA module.
+#[cfg(all(
+    any(feature = "avx2", feature = "avx512"),
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+macro_rules! x86_kernel {
+    ($isa:tt) => {
+        pub(super) struct Kernel(());
+
+        impl Kernel {
+            pub(super) fn detect() -> Option<Self> {
+                is_x86_feature_detected!($isa).then_some(Self(()))
+            }
+
+            pub(super) fn scan(
+                &self,
+                batch: &ShortInfixBatch,
+                target: &[u8],
+                k: usize,
+                visit: impl FnMut(usize, usize, usize) -> ControlFlow<()>,
+            ) -> ControlFlow<()> {
+                // SAFETY: only detect constructs self, after checking CPU and OS.
+                unsafe {
+                    match &batch.masks {
+                        Masks::Narrow(t) => narrow(batch, t, target, k, visit),
+                        Masks::Wide(t) => wide(batch, t, target, k, visit),
+                    }
+                }
+            }
+        }
+    };
+}
+
+#[cfg(all(feature = "avx2", target_arch = "x86_64", target_pointer_width = "64"))]
+#[allow(unsafe_code)]
+mod avx2;
+
+#[cfg(all(
+    feature = "avx512",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[allow(unsafe_code)]
+mod avx512;
+
+#[cfg(all(
+    any(feature = "avx2", feature = "avx512"),
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+impl ShortInfixBatch {
+    #[inline(always)]
+    fn begin_group<const N: usize>(
+        &self,
+        group: usize,
+        k: usize,
+        visit: &mut impl FnMut(usize, usize, usize) -> ControlFlow<()>,
+    ) -> ControlFlow<(), (usize, usize)> {
+        count!(attempts: 1);
+        let start = group * N;
+        let used = (self.count - start).min(N);
+        if k >= self.width {
+            for index in start..start + used {
+                visit(index, 0, self.width)?;
+            }
+        }
+        ControlFlow::Continue((start, used))
+    }
+}
+
+#[cfg(all(
+    any(feature = "avx2", feature = "avx512"),
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[inline(always)]
+fn visit_hits<W: Copy + Into<u64>>(
+    mut hits: u32,
+    active: u32,
+    scores: &[W],
+    start: usize,
+    end: usize,
+    visit: &mut impl FnMut(usize, usize, usize) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    // A permissive cutoff or repetitive text can make every query hit.
+    // Walk contiguous scores instead of decoding one bit per callback.
+    if hits == active {
+        for (lane, &score) in scores[..active.trailing_ones() as usize].iter().enumerate() {
+            visit(start + lane, end, score.into() as usize)?;
+        }
+        return ControlFlow::Continue(());
+    }
+    while hits != 0 {
+        let lane = hits.trailing_zeros() as usize;
+        visit(start + lane, end, scores[lane].into() as usize)?;
+        hits &= hits - 1;
+    }
+    ControlFlow::Continue(())
 }
 
 mod overhang;

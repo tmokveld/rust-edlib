@@ -4,6 +4,17 @@ use std::ops::{ControlFlow, Range};
 pub(crate) mod tiles;
 
 #[cfg(all(
+    any(feature = "avx2", feature = "avx512"),
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+mod strips;
+
+#[cfg(all(feature = "avx2", target_arch = "x86_64", target_pointer_width = "64"))]
+#[allow(unsafe_code)]
+mod avx2;
+
+#[cfg(all(
     feature = "avx512",
     target_arch = "x86_64",
     target_pointer_width = "64"
@@ -705,17 +716,15 @@ pub(crate) fn distance_trial(
         return (score <= k as isize).then_some(score as usize);
     }
 
-    let band = global_band::<false>(
+    let pass = ColumnPass {
         profile,
         target,
-        k,
-        target.len(),
-        blocks,
-        "distance",
-        reached,
-        usize::MAX,
-        |_, _| usize::MAX,
-    )?;
+        bound: k,
+        stop: target.len(),
+    };
+    let band = global_band(pass, blocks, Distance)
+        .inspect_err(|&columns| *reached = columns)
+        .ok()?;
     // A surviving boundary word need not contain an admissible final cell.
     *reached = target.len();
     band.distance(profile.len, k)
@@ -732,33 +741,17 @@ pub(crate) fn global<'a>(
     blocks: &'a mut Vec<Block>,
     trace: Option<&mut Trace>,
 ) -> Option<Band<'a>> {
+    let pass = ColumnPass {
+        profile,
+        target,
+        bound,
+        stop,
+    };
     match trace {
-        Some(trace) => global_band::<true>(
-            profile,
-            target,
-            bound,
-            stop,
-            blocks,
-            "trace",
-            &mut 0,
-            1,
-            |col, band| {
-                trace.push(band);
-                col + 1
-            },
-        ),
-        None => global_band::<false>(
-            profile,
-            target,
-            bound,
-            stop,
-            blocks,
-            "split",
-            &mut 0,
-            usize::MAX,
-            |_, _| usize::MAX,
-        ),
+        Some(trace) => global_band(pass, blocks, trace),
+        None => global_band(pass, blocks, Split),
     }
+    .ok()
 }
 
 pub(crate) struct TraceCapacity {
@@ -770,16 +763,12 @@ pub(crate) struct TraceCapacity {
 
 pub(crate) fn trace_capacity(profile: &Profile, n: usize, k: usize) -> TraceCapacity {
     #[cfg(all(
-        feature = "avx512",
+        any(feature = "avx2", feature = "avx512"),
         target_arch = "x86_64",
         target_pointer_width = "64"
     ))]
-    if let Some(kernel) = avx512::Kernel::select(profile, n) {
-        let (words, slack) = kernel.trace_capacity(profile, k);
-        return TraceCapacity {
-            words,
-            strip_slack: Some(slack),
-        };
+    if let Some(kernel) = strips::Kernel::select(profile, n, k) {
+        return kernel.trace_capacity(profile, k);
     }
     let _ = n;
     // In column j, let r and R be the bottom rows of the first and last
@@ -889,67 +878,136 @@ pub(crate) fn global_recording<'a>(
     next: usize,
     record: impl FnMut(usize, Band<'_>) -> usize,
 ) -> Option<Band<'a>> {
-    global_band::<false>(
-        profile,
-        target,
-        bound,
-        stop,
-        blocks,
-        "checkpoint",
-        &mut 0,
-        next,
-        record,
-    )
-}
-
-#[inline]
-fn global_band<'a, const RECORD: bool>(
-    profile: &Profile,
-    target: Sequence<'_>,
-    bound: usize,
-    stop: usize,
-    blocks: &'a mut Vec<Block>,
-    _purpose: &'static str,
-    reached: &mut usize,
-    next: usize,
-    record: impl FnMut(usize, Band<'_>) -> usize,
-) -> Option<Band<'a>> {
-    if profile.len.abs_diff(target.len()) > bound {
-        return None;
-    }
-    count!(attempts: 1);
-    #[cfg(all(
-        feature = "avx512",
-        target_arch = "x86_64",
-        target_pointer_width = "64"
-    ))]
-    if let Some(kernel) = avx512::Kernel::select(profile, stop) {
-        let active = kernel
-            .run::<RECORD>(profile, target, bound, stop, blocks, _purpose, next, record)
-            .inspect_err(|&columns| *reached = columns)
-            .ok()?;
-        return Some(Band {
-            first: active.start,
-            blocks: &blocks[active],
-        });
-    }
-
     let pass = ColumnPass {
         profile,
         target,
         bound,
         stop,
     };
+    global_band(pass, blocks, Checkpoints { next, record }).ok()
+}
+
+// Each pass has one statically selected consumer. Column kernels offer the
+// pruned band after each step. Strips can instead write a dense trace in place
+// or stop at the next requested column and offer just that final band.
+trait Recording {
+    const ROLE: &'static str;
+
+    // Slice the active band only when the consumer needs it. In particular,
+    // don't pay for a second range check per column in a score-only pass.
+    #[inline]
+    fn column<'a>(&mut self, _: usize, _: impl FnOnce() -> Band<'a>) {}
+
+    #[cfg(all(
+        any(feature = "avx2", feature = "avx512"),
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    fn strip(&mut self, stop: usize) -> strips::Output<'_> {
+        strips::Output::ScoreUntil(stop)
+    }
+}
+
+// Keep full-distance and split calls distinct so the compiler can specialize
+// the former for stop == target.len() and matching scratch/profile widths.
+struct Distance;
+struct Split;
+
+impl Recording for Distance {
+    const ROLE: &'static str = "distance";
+}
+
+impl Recording for Split {
+    const ROLE: &'static str = "split";
+}
+
+impl Recording for &mut Trace {
+    const ROLE: &'static str = "trace";
+
+    #[inline]
+    fn column<'a>(&mut self, _: usize, band: impl FnOnce() -> Band<'a>) {
+        self.push(band());
+    }
+
+    #[cfg(all(
+        any(feature = "avx2", feature = "avx512"),
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    fn strip(&mut self, _: usize) -> strips::Output<'_> {
+        strips::Output::Trace(self)
+    }
+}
+
+struct Checkpoints<F> {
+    next: usize,
+    record: F,
+}
+
+impl<F: FnMut(usize, Band<'_>) -> usize> Recording for Checkpoints<F> {
+    const ROLE: &'static str = "checkpoint";
+
+    #[inline]
+    fn column<'a>(&mut self, column: usize, band: impl FnOnce() -> Band<'a>) {
+        if column == self.next {
+            self.next = (self.record)(column, band());
+            debug_assert!(self.next > column);
+        }
+    }
+
+    #[cfg(all(
+        any(feature = "avx2", feature = "avx512"),
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    fn strip(&mut self, stop: usize) -> strips::Output<'_> {
+        strips::Output::ScoreUntil(stop.min(self.next))
+    }
+}
+
+// A miss returns the number of columns traversed for distance_trial's retry
+// estimate. A length-bound rejection has not visited any column.
+#[inline]
+fn global_band<'a, R: Recording>(
+    pass: ColumnPass<'_>,
+    blocks: &'a mut Vec<Block>,
+    recording: R,
+) -> Result<Band<'a>, usize> {
+    let _purpose = R::ROLE;
+    if pass.profile.len.abs_diff(pass.target.len()) > pass.bound {
+        return Err(0);
+    }
+    count!(attempts: 1);
+    #[cfg(all(
+        any(feature = "avx2", feature = "avx512"),
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    if let Some(kernel) = strips::Kernel::select(pass.profile, pass.stop, pass.bound) {
+        let active = kernel.run(
+            pass.profile,
+            pass.target,
+            pass.bound,
+            pass.stop,
+            blocks,
+            recording,
+        )?;
+        return Ok(Band {
+            first: active.start,
+            blocks: &blocks[active],
+        });
+    }
+
     #[cfg(all(
         feature = "neon",
         target_arch = "aarch64",
         target_feature = "neon",
         target_pointer_width = "64"
     ))]
-    if let Some(advance) = neon::select(profile, bound, stop, _purpose) {
-        return global_columns::<RECORD>(pass, blocks, reached, next, record, advance);
+    if let Some(advance) = neon::select(pass.profile, pass.bound, pass.stop, _purpose) {
+        return global_columns(pass, blocks, recording, advance);
     }
-    global_columns::<RECORD>(pass, blocks, reached, next, record, advance_words)
+    global_columns(pass, blocks, recording, advance_words)
 }
 
 #[derive(Clone, Copy)]
@@ -962,14 +1020,12 @@ struct ColumnPass<'a> {
 
 // Column backends share the entire band and recording policy, including
 // trace_capacity's exact width bound and the point at which a pass fails.
-fn global_columns<'a, const RECORD: bool>(
+fn global_columns<'a>(
     pass: ColumnPass<'_>,
     blocks: &'a mut Vec<Block>,
-    reached: &mut usize,
-    mut next: usize,
-    mut record: impl FnMut(usize, Band<'_>) -> usize,
+    mut recording: impl Recording,
     mut advance: impl FnMut(&mut [Block], &[u64], &mut Deltas) -> isize,
-) -> Option<Band<'a>> {
+) -> Result<Band<'a>, usize> {
     let ColumnPass {
         profile,
         target,
@@ -1085,21 +1141,15 @@ fn global_columns<'a, const RECORD: bool>(
             }
         }
         if first == end {
-            *reached = c as usize + 1;
-            return None;
+            return Err(c as usize + 1);
         }
-        if RECORD || c as usize + 1 == next {
-            next = record(
-                c as usize + 1,
-                Band {
-                    first,
-                    blocks: &blocks[first..end],
-                },
-            );
-        }
+        recording.column(c as usize + 1, || Band {
+            first,
+            blocks: &blocks[first..end],
+        });
     }
 
-    Some(Band {
+    Ok(Band {
         first,
         blocks: &blocks[first..end],
     })
@@ -1563,6 +1613,39 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn checkpoints_stop_inside_strips_and_leave_the_split_band_live() {
+        let query = [b'A'; 2049];
+        let mut text = query;
+        for b in text.iter_mut().step_by(17) {
+            *b = b'B';
+        }
+        let profile = Profile::new(Sequence::new(&query), &[]).unwrap();
+        let mut blocks = profile.scratch().unwrap();
+        for stop in [1025, text.len()] {
+            let sites = [1, 31, 32, 33, 63, 65, 513, 1024];
+            let mut seen = 0;
+            let end = super::global_recording(
+                &profile,
+                Sequence::new(&text),
+                1024,
+                stop,
+                &mut blocks,
+                sites[0],
+                |column, band| {
+                    assert_eq!(column, sites[seen]);
+                    // Each B must cost one edit; substitutions attain this bound.
+                    assert_eq!(band.value(column), Some(column.div_ceil(17) as isize));
+                    seen += 1;
+                    sites.get(seen).copied().unwrap_or(usize::MAX)
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, sites.len());
+            assert_eq!(end.value(stop), Some(stop.div_ceil(17) as isize));
         }
     }
 

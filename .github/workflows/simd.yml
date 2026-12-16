@@ -1,0 +1,46 @@
+name: Native SIMD measurements
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native execution and compare the same fixtures
+        run: |
+          mkdir results original
+          git archive 1aaaf51107e18c5b705f8656bcdccfe889082de7 src | tar -x -C original
+          lscpu > results/cpu
+          rustc -vV > results/rustc
+          echo "$GITHUB_SHA" > results/revision
+          bash tools/differential.sh current native-avx2 --audit-only | tee results/avx2
+          if grep -qw avx512f /proc/cpuinfo; then
+            bash tools/differential.sh current native --audit-only | tee results/avx512
+          fi
+          set -- original . avx2:. avx512:. auto:. . avx512:original
+          for panel in width simd; do
+            sh tools/controls.sh --panel "$panel" --repeat 7 "$@" \
+              > "results/$panel-time.tsv" 2> "results/$panel-time.log"
+            python3 tools/simd-summary.py "results/$panel-time.tsv" \
+              > "results/$panel-summary.tsv"
+            for mode in heap counters; do
+              sh tools/controls.sh --panel "$panel" "--$mode" "$@" \
+                > "results/$panel-$mode.tsv" 2> "results/$panel-$mode.log"
+            done
+          done
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: native-simd
+          path: results/
+          if-no-files-found: error

@@ -112,7 +112,7 @@ fn advance(blocks: &mut [Block], row: &[u64], carry: &mut Deltas) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::{Band, ColumnPass, Sequence, global_columns, trace_capacity};
+    use crate::kernel::{Band, ColumnPass, Sequence, Trace, global_columns, trace_capacity};
 
     fn scalar(blocks: &mut [Block], row: &[u64], carry: &mut Deltas) -> isize {
         for (b, &eq) in blocks.iter_mut().zip(row) {
@@ -180,8 +180,9 @@ mod tests {
                 let t = Sequence { bytes, reverse };
                 let k = 1024;
                 for stop in [t.len() / 2, t.len()] {
-                    let mut expected = Vec::new();
-                    let mut progress = 0;
+                    let cap = trace_capacity(&profile, t.len(), k).words;
+                    let mut expected = Trace::new(cap, stop).unwrap();
+                    let mut trace = Trace::new(cap, stop).unwrap();
                     let mut blocks = Vec::new();
                     let snapshot = |band: Band<'_>| {
                         (
@@ -195,39 +196,28 @@ mod tests {
                         bound: k,
                         stop,
                     };
-                    let reference = global_columns::<true>(
+                    let reference =
+                        global_columns(pass, &mut blocks, &mut expected, scalar).map(snapshot);
+                    let actual = global_columns(
                         pass,
                         &mut blocks,
-                        &mut progress,
-                        1,
-                        |c, band| {
-                            expected.push(snapshot(band));
-                            c + 1
-                        },
-                        scalar,
-                    )
-                    .map(snapshot);
-                    let mut reached = 0;
-                    let mut seen = 0;
-                    let cap = trace_capacity(&profile, t.len(), k).words;
-                    let actual = global_columns::<true>(
-                        pass,
-                        &mut blocks,
-                        &mut reached,
-                        1,
-                        |c, band| {
-                            assert!(band.blocks.len() <= cap);
-                            assert_eq!(snapshot(band), expected[c - 1]);
-                            seen += 1;
-                            c + 1
-                        },
+                        &mut trace,
                         select(&profile, k, stop, "trace").unwrap(),
                     )
                     .map(snapshot);
-                    assert_eq!(seen, expected.len());
                     assert_eq!(actual, reference);
-                    assert_eq!(progress, reached);
-                    assert_eq!(reached != 0, miss);
+                    assert_eq!(actual.is_err(), miss);
+                    assert_eq!(trace.columns, expected.columns);
+                    assert!(trace.columns.iter().all(|(_, range)| range.len() <= cap));
+                    assert!(
+                        trace
+                            .blocks
+                            .iter()
+                            .map(state)
+                            .eq(expected.blocks.iter().map(state))
+                    );
+                    // An empty column ends the pass before it is recorded.
+                    assert_eq!(trace.columns.len(), actual.err().map_or(stop, |c| c - 1));
                 }
             }
         }

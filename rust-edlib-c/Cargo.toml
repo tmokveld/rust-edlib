@@ -16,7 +16,7 @@ name = "rust_edlib_1"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
-rust-edlib = { path = "..", features = ["avx512", "neon"] }
+rust-edlib = { path = "..", features = ["avx2", "avx512", "neon"] }
 rayon = "1.11"
 self_cell = "1.2"
 

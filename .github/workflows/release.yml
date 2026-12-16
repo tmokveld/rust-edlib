@@ -28,8 +28,19 @@ jobs:
       - name: Match the library, Python bindings, C SDK and stable release tag
         id: package
         run: bash tools/check-version.sh
-      - name: Test the portable library
-        run: cargo test --locked
+      - name: Test the portable library and build each optional ISA independently
+        run: |
+          cargo build --locked
+          cargo test --locked
+          cargo build --locked --features avx2
+          cargo build --locked --features avx512
+          cargo build --locked --features neon
+          if grep -qw avx2 /proc/cpuinfo; then
+            bash tools/differential.sh current native-avx2 --audit-only
+          fi
+          if grep -qw avx512f /proc/cpuinfo; then
+            bash tools/differential.sh current native --audit-only
+          fi
       - name: Build API documentation
         env:
           RUSTDOCFLAGS: -D warnings
@@ -64,8 +75,11 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Test optimized builds with runtime AVX-512 detection
-        run: cargo test --locked --release --features avx512
+      - name: Test optimized builds with runtime SIMD detection
+        run: cargo test --locked --release --features "avx2,avx512,neon"
+      - name: Require native NEON updates on ARM64
+        if: runner.arch == 'ARM64'
+        run: bash tools/differential.sh current neon-native --audit-only
 
   sdk:
     if: github.event_name != 'release'

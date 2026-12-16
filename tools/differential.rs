@@ -1,7 +1,8 @@
-// bash tools/differential.sh [current [avx512|native|neon|neon-native]]
-// bash tools/differential.sh V0.5.1_DIR [default|avx512|native]
+// bash tools/differential.sh [current [avx2|avx512|both|native-avx2|native|neon|neon-native]]
+// bash tools/differential.sh V0.5.1_DIR [default|avx2|avx512|both|native-avx2|native]
+// bash tools/differential.sh avx2 avx512
 // Compile this same public-API consumer against each independent rlib.
-// check [--paths FILE] runs the corpus; check --audit isolates native dispatch.
+// check [--paths FILE] runs the corpus; --audit* flags isolate native dispatch.
 // check score|path|runs QUERY TARGET none|CUTOFF reads two raw byte files.
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -28,27 +29,45 @@ fn global_expected(n: usize, distance: usize) -> Expected {
     }
 }
 
-// Deliberately just two calls: a distance and one inclusive unit traceback.
-// Every 128 costs one, since equality is symmetric but not transitive. The
-// full trace exceeds the checkpoint budget even with a band-aware layout.
-fn configured_trace() {
-    let q = [0; 8192];
-    let mut t = [255; 8192];
-    for byte in t.iter_mut().step_by(16) {
+// Only configured distances and inclusive unit paths. Every 128 costs one:
+// equality is symmetric but not transitive. All other columns match directly.
+fn configured_trace<const N: usize>(stride: usize) {
+    let pairs = [
+        EqualityPair::new(0, 255),
+        EqualityPair::new(255, 128),
+        EqualityPair::new(1, 254),
+    ];
+    let mut q = [0; N];
+    let mut t = [255; N];
+    for byte in t[stride - 1..].iter_mut().step_by(stride) {
         *byte = 128;
     }
-    let pairs = [EqualityPair::new(0, 255), EqualityPair::new(255, 128)];
-    let expected = global_expected(t.len(), 512);
-    for task in [AlignmentTask::Distance, AlignmentTask::Path] {
-        let config = AlignConfig {
-            task,
-            max_distance: Some(expected.distance),
-            additional_equalities: &pairs,
-            ..Default::default()
-        };
-        let result = align(&q, &t, &config).unwrap();
-        assert_snapshot(&q, &t, &config, &expected, &Snapshot::capture(&result));
+    let expected = global_expected(N, N / stride);
+    for sparse in [false, true] {
+        if sparse {
+            // The first column generates a minus carry in word zero. No
+            // later word matches 254, so it ripples across whole groups.
+            q[0] = 1;
+            t[0] = 254;
+        }
+        for task in [AlignmentTask::Distance, AlignmentTask::Path] {
+            let config = AlignConfig {
+                task,
+                max_distance: Some(expected.distance),
+                additional_equalities: &pairs,
+                ..Default::default()
+            };
+            let result = align(&q, &t, &config).unwrap();
+            assert_snapshot(&q, &t, &config, &expected, &Snapshot::capture(&result));
+        }
     }
+}
+
+fn audit_cases() {
+    // Force checkpoints even with band-aware storage, then a wide trace
+    // leaf independent of the distances chosen at the checkpoint cuts.
+    configured_trace::<8192>(4);
+    configured_trace::<1280>(2);
 }
 
 struct Corpus {
@@ -242,7 +261,7 @@ impl Corpus {
         // Closed-form sparse substitutions around the first word and its rounded
         // trace capacity. Every 255 requires a distinct edit, in either direction.
         let q: Vec<_> = rng.bytes(7137).into_iter().map(|x| x % 255).collect();
-        for edits in [63, 64, 65, 94, 95, 96, 97] {
+        for edits in [63, 64, 65, 94, 95, 96, 97, 191, 192, 193, 255, 256, 257] {
             let mut t = q.clone();
             for byte in t.iter_mut().step_by(q.len() / edits).take(edits) {
                 *byte = 255;
@@ -277,14 +296,15 @@ impl Corpus {
         self.both(&q, &t);
 
         // Cross the dispatch and strip widths with partial final words and
-        // partial eight-word groups. Include partner-only non-transitive chains.
+        // partial four- and eight-word groups. Include non-transitive chains.
         let pairs = [
             EqualityPair::new(0, 255),
             EqualityPair::new(255, 128),
             EqualityPair::new(7, 8),
         ];
         for m in [
-            447, 448, 449, 511, 512, 513, 575, 576, 577, 1023, 1024, 1025,
+            447, 448, 449, 511, 512, 513, 575, 576, 577, 1023, 1024, 1025, 191, 192, 193, 255, 256,
+            257, 319, 320, 321, 383, 384, 385,
         ] {
             let mut q = rng.bytes(m);
             for x in &mut q {
@@ -312,6 +332,29 @@ impl Corpus {
         }
         self.oracle(&q, &t, &pairs);
         self.oracle(&t, &q, &pairs);
+
+        // Wide bands, including a high-bit-only match followed by empty
+        // words. Compare both carry strategies to DP with unknown symbols,
+        // non-transitive partners and a partial last strip in either direction.
+        for m in [1279, 1280, 1281] {
+            let mut q = vec![0; m];
+            let mut t = vec![129; m];
+            for i in (0..m).step_by(4) {
+                t[i] = 255;
+                if i + 1 < m {
+                    t[i + 1] = 128;
+                }
+            }
+            for sparse in [false, true] {
+                if sparse {
+                    q[63] = 1;
+                    t[0] = 1;
+                }
+                for (a, b) in [(&q, &t), (&t, &q)] {
+                    self.check(a, b, Global, &pairs, quadratic(a, b, Global, &pairs), None);
+                }
+            }
+        }
     }
 }
 
@@ -357,13 +400,15 @@ fn inspect(args: &[std::ffi::OsString]) {
 
 fn main() {
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-    let available = is_x86_feature_detected!("avx512f");
-    #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "64")))]
-    let available = false;
-    eprintln!(
-        "runtime avx512f available: {available} ({})",
-        std::env::consts::ARCH
+    let (avx2, avx512f) = (
+        is_x86_feature_detected!("avx2"),
+        is_x86_feature_detected!("avx512f"),
     );
+    #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "64")))]
+    let (avx2, avx512f) = (false, false);
+    let arch = std::env::consts::ARCH;
+    eprintln!("runtime avx512f available: {avx512f} ({arch})");
+    eprintln!("runtime avx2 available: {avx2} ({arch})");
     #[cfg(edlib_neon)]
     eprintln!(
         "runtime neon target: {}",
@@ -377,16 +422,21 @@ fn main() {
         [flag] if flag == "--audit-neon" => return neon::exercise(),
         #[cfg(edlib_neon)]
         [flag] if flag == "--fallback-neon" => return neon::fallback(),
-        [flag] if flag == "--audit" => {
-            assert!(
-                available,
-                "native audit requires x86-64 with runtime AVX-512F support"
-            );
-            return configured_trace();
+        [flag] if flag == "--audit" || flag == "--audit-avx2" => {
+            let (isa, available) = if flag == "--audit-avx2" {
+                ("AVX2", avx2)
+            } else {
+                ("AVX-512F", avx512f)
+            };
+            if !available {
+                eprintln!("native audit requires x86-64 with runtime {isa} support");
+                std::process::exit(1);
+            }
+            return audit_cases();
         }
         _ => return inspect(&args),
     };
-    configured_trace();
+    audit_cases();
     #[cfg(edlib_neon)]
     {
         neon::exercise();

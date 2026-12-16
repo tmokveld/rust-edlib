@@ -516,7 +516,7 @@ fn subsequence_blocks(
 }
 
 #[inline]
-fn chunk<const REVERSE: bool>(bytes: &[u8]) -> Option<(&[u8; 32], &[u8])> {
+fn chunk<const REVERSE: bool, const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
     if REVERSE {
         bytes.split_last_chunk().map(|(rest, last)| (last, rest))
     } else {
@@ -524,17 +524,26 @@ fn chunk<const REVERSE: bool>(bytes: &[u8]) -> Option<(&[u8; 32], &[u8])> {
     }
 }
 
-fn common_end<const REVERSE: bool>(mut a: &[u8], mut b: &[u8]) -> usize {
-    // Skip equal blocks, then inspect only the first unequal or partial block.
-    let mut matched = 0;
-    while let (Some((x, tail_a)), Some((y, tail_b))) = (chunk::<REVERSE>(a), chunk::<REVERSE>(b)) {
+#[inline]
+fn skip_equal<const REVERSE: bool, const N: usize>(a: &mut &[u8], b: &mut &[u8]) {
+    while let (Some((x, tail_a)), Some((y, tail_b))) =
+        (chunk::<REVERSE, N>(a), chunk::<REVERSE, N>(b))
+    {
         if x != y {
             break;
         }
-        matched += x.len();
-        (a, b) = (tail_a, tail_b);
+        (*a, *b) = (tail_a, tail_b);
     }
-    matched
+}
+
+fn common_end<const REVERSE: bool>(mut a: &[u8], mut b: &[u8]) -> usize {
+    let len = a.len();
+    // On x86-64 bulk equality amortizes the loop on long matching flanks.
+    // On Apple Silicon the 32-byte loop was faster, especially in reverse.
+    #[cfg(target_arch = "x86_64")]
+    skip_equal::<REVERSE, 1024>(&mut a, &mut b);
+    skip_equal::<REVERSE, 32>(&mut a, &mut b);
+    len - a.len()
         + if REVERSE {
             a.iter()
                 .rev()

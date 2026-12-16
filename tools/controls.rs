@@ -115,7 +115,7 @@ fn work() -> [u64; 10] {
 
 #[cfg(edlib_counters)]
 fn print_work(totals: [u64; 10], #[cfg(edlib_schedule)] passes: Vec<(usize, bool, u64)>) {
-    for total in totals {
+    for total in &totals {
         print!("\t{total}");
     }
     print!("\t");
@@ -126,7 +126,12 @@ fn print_work(totals: [u64; 10], #[cfg(edlib_schedule)] passes: Vec<(usize, bool
         }
         print!("{k}{}{words}", if hit { '+' } else { '-' });
     }
-    println!();
+    let [_, _, columns, words, ..] = totals;
+    if columns == 0 {
+        println!("\t-");
+    } else {
+        println!("\t{:.4}", words as f64 / columns as f64);
+    }
 }
 
 struct Case<'a> {
@@ -1222,80 +1227,455 @@ fn regressions(smoke: bool) {
     }
 }
 
-fn width() {
-    // Sweep budgets, not just dimensions. The counter run records actual
-    // active words; the workload name only identifies the nominal width.
-    for words in [1, 2, 7, 8, 9, 16, 17] {
-        let k = 64 * words;
-        for (label, alphabet) in [("local", 4), ("carry", 97)] {
-            let q: Vec<_> = (0..4097).map(|i| (i % alphabet) as u8).collect();
-            let mut t = q.clone();
-            // Crossing mismatch alphabets defeat the literal certificate.
-            t[0] = q[1];
-            t[1] = q[0];
-            t[q.len() - 1] = 255;
-            // A dense center keeps the wide-bound pilot from replacing
-            // the requested sweep by a narrow one.
-            t[1984..2016].fill(255);
-            let case = Case {
-                name: &format!("{label}-{words}"),
-                q: &q,
-                targets: &[&t],
-                d: distance(&q, &t).unwrap(),
-            };
-            case.bounded("bound", k);
-            if words == 1 {
-                // A complete wide leaf even when a trial dispatches narrow
-                // bands to portable. Its 512 unknown bytes force 512 edits.
-                let mut wide = q[..1024].to_vec();
-                wide[..511].fill(255);
-                wide[1023] = 255;
+fn width(smoke: bool, filter: &str) {
+    for (label, alphabet) in [("local", 4), ("carry", 97)] {
+        let mut source: Vec<_> = (0..8192).map(|i| (i % alphabet) as u8).collect();
+        let q = &source[..4097];
+        let mut t = q.to_vec();
+        // Crossing mismatch alphabets defeat the literal certificate. A dense
+        // center prevents the wide-bound pilot from replacing the sweep.
+        t[0] = q[1];
+        t[1] = q[0];
+        t[q.len() - 1] = 255;
+        t[1984..2016].fill(255);
+        let d = std::cell::OnceCell::new();
+        for words in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32, 33, 48, 64] {
+            if smoke && !matches!(words, 1 | 3 | 7 | 12 | 24 | 48) {
+                continue;
+            }
+            let name = format!("{label}-{words}");
+            if name.contains(filter) {
                 Case {
-                    name: &format!("{label}-leaf"),
-                    q: &q[..1024],
-                    targets: &[&wide],
-                    d: 512,
-                }
-                .alignment(Global, Path, 1024, Some(512));
-                for v in t.iter_mut().step_by(8) {
-                    *v = 255;
-                }
-                t[0] = q[1];
-                let retry = Case {
-                    name: &format!("{label}-widen"),
-                    q: &q,
+                    name: &name,
+                    q,
                     targets: &[&t],
-                    d: distance(&q, &t).unwrap(),
+                    d: *d.get_or_init(|| distance(q, &t).unwrap()),
+                }
+                .bounded("bound", 64 * words);
+            }
+        }
+
+        let name = format!("{label}-widen");
+        if name.contains(filter) {
+            for v in t.iter_mut().step_by(8) {
+                *v = 255;
+            }
+            t[0] = q[1];
+            let retry = Case {
+                name: &name,
+                q,
+                targets: &[&t],
+                d: distance(q, &t).unwrap(),
+            };
+            retry.score("score", |q, t| distance(q, t).unwrap());
+            retry.alignment(Global, Path, t.len(), None);
+        }
+
+        // Each unknown byte costs one edit. Include one- and two-word
+        // controls as well as leaves wide enough to trace in a single pass.
+        for (suffix, n, d) in [
+            ("leaf-64", 64, 32),
+            ("leaf-128", 128, 64),
+            ("leaf", 1024, 512),
+            ("leaf-1536", 1536, 1024),
+        ] {
+            let name = format!("{label}-{suffix}");
+            if name.contains(filter) {
+                let mut wide = q[..n].to_vec();
+                wide[..d - 1].fill(255);
+                wide[n - 1] = 255;
+                Case {
+                    name: &name,
+                    q: &q[..n],
+                    targets: &[&wide],
+                    d,
+                }
+                .alignment(Global, Path, n, Some(d));
+            }
+        }
+
+        // A unit path preserves orientation. A score-only API could swap
+        // inputs and turn these short target strips into a one-word query.
+        for n in [15, 16, 17, 31, 32, 33, 63, 64, 65] {
+            let name = format!("{label}-strip-{n}");
+            if !name.contains(filter) || (smoke && !matches!(n, 31 | 32 | 33)) {
+                continue;
+            }
+            let mut short = q[..n].to_vec();
+            short[0] = 255;
+            short[n - 1] = 255;
+            let d = 1024 - n + 2;
+            Case {
+                name: &name,
+                q: &q[..1024],
+                targets: &[&short],
+                d,
+            }
+            .alignment(Global, Path, n, Some(d));
+        }
+
+        // The full band doesn't fit a single saved trace. Use the same
+        // known score for a configured distance with a real extra equality.
+        let checkpoint = format!("{label}-checkpoint");
+        let custom = format!("{label}-custom");
+        if checkpoint.contains(filter) || custom.contains(filter) {
+            let mut target = source.clone();
+            for byte in target.iter_mut().step_by(4) {
+                *byte = 255;
+            }
+            let d = source.len() / 4;
+            if checkpoint.contains(filter) {
+                Case {
+                    name: &checkpoint,
+                    q: &source,
+                    targets: &[&target],
+                    d,
+                }
+                .alignment(Global, Path, target.len(), Some(d));
+            }
+            if custom.contains(filter) {
+                // In carry-custom only the first query bit matches 254.
+                // It generates a minus carry into a run of empty words.
+                if alphabet == 97 {
+                    source[0] = 253;
+                }
+                target[0] = 254;
+                target[1] = 255; // Keep exactly d forced substitutions.
+                let config = AlignConfig {
+                    max_distance: Some(d),
+                    additional_equalities: &[EqualityPair::new(source[0], 254)],
+                    ..Default::default()
                 };
-                retry.score("score", |q, t| distance(q, t).unwrap());
-                retry.alignment(Global, Path, t.len(), None);
+                Case {
+                    name: &custom,
+                    q: &source,
+                    targets: &[&target],
+                    d,
+                }
+                .measure(
+                    "distance",
+                    Some(d),
+                    |q, t| align(q, t, &config).unwrap().edit_distance(),
+                    |score, _, _| (score, 0),
+                );
+            }
+        }
+    }
+}
+
+// Only this panel requires the short batch API from the source under test.
+#[cfg(edlib_simd)]
+mod simd {
+    use super::*;
+    use rust_edlib::ShortInfixBatch;
+    use std::ops::ControlFlow;
+
+    fn compare(name: &str, q: &[u8], t: &[u8], planted: usize, trace: bool) {
+        // The generated script is an upper bound; indels can cancel.
+        let d = distance_at_most(q, t, planted).unwrap().unwrap();
+        assert_ne!(d, 0, "{name} needs a nonzero score for the cutoff miss");
+        let case = Case {
+            name,
+            q,
+            targets: &[t],
+            d,
+        };
+        case.score("score", |q, t| distance(q, t).unwrap());
+        if t.len() < 1_000_000 {
+            case.bounded("k=d", d);
+            case.bounded("k=d-1", d - 1);
+        }
+        if trace {
+            for (api, hint) in [("hint=d/4", d / 4), ("hint=d", d), ("hint=2d", 2 * d)] {
+                case.score(api, |q, t| distance_with_hint(q, t, hint).unwrap());
+            }
+            case.alignment(Global, Path, t.len(), None);
+            case.runs(Global);
+        }
+    }
+
+    fn sizes(seed: u32, smoke: bool, filter: &str) {
+        let mut query = Vec::new();
+        for n in [64, 128, 256, 512, 1024, 4096, 10_000, 100_000, 1_000_000] {
+            if smoke && !matches!(n, 64 | 1024 | 4096 | 10_000) {
+                continue;
+            }
+            // Filtering out a long pair must also skip building and scoring it.
+            let dna = std::cell::OnceCell::new();
+            let reference = || dna.get_or_init(|| dna_reference(n, seed.wrapping_mul(0x84c9_62b5)));
+            for (pattern, edits) in [("exact", 0), ("single", 1), ("sparse", 8)] {
+                let name = format!("{pattern}-{n}-s{seed}");
+                if !name.contains(filter) || (edits == 8 && n < 1024) {
+                    continue;
+                }
+                let t = reference();
+                query.clear();
+                query.extend_from_slice(t);
+                for i in 0..edits {
+                    let j = if edits == 1 { n / 2 } else { i * (n - 1) / 7 };
+                    query[j] = if t[j] == b'A' { b'C' } else { b'A' };
+                }
+                let d = if edits <= 1 {
+                    edits
+                } else {
+                    distance_at_most(&query, t, edits).unwrap().unwrap()
+                };
+                Case {
+                    name: &name,
+                    q: &query,
+                    targets: &[t],
+                    d,
+                }
+                .score("score", |q, t| distance(q, t).unwrap());
+            }
+
+            let rates: &[(&str, u64)] = match n {
+                1_000_000 => &[("0.01%", 100)],
+                100_000 => &[("0.1%", 1000), ("1%", 10_000)],
+                4096 | 10_000 => &[
+                    ("1%", 10_000),
+                    ("5%", 50_000),
+                    ("10%", 100_000),
+                    ("20%", 200_000),
+                ],
+                _ => &[("20%", 200_000)],
+            };
+            for &(rate, ppm) in rates {
+                let name = format!("mixed-{n}-{rate}-s{seed}");
+                if name.contains(filter) {
+                    let t = reference();
+                    let planted = mixed_query(&mut query, t, seed, [ppm; 4]);
+                    let trace = matches!((n, ppm), (1024 | 10_000, 200_000) | (4096, 100_000));
+                    compare(&name, &query, t, planted, trace);
+                }
+            }
+        }
+    }
+
+    fn distributions(seed: u32, filter: &str) {
+        let state = seed.wrapping_mul(0x84c9_62b5);
+        let n = 4096;
+        let dna = std::cell::OnceCell::new();
+        let reference = || dna.get_or_init(|| dna_reference(n, state));
+        let cluster = format!("cluster-{n}-s{seed}");
+        if cluster.contains(filter) {
+            let mut q = Vec::with_capacity(n);
+            let t = reference();
+            let planted = mixed_query(&mut q, t, seed, [1000, 200_000, 200_000, 1000]);
+            compare(&cluster, &q, t, planted, false);
+        }
+        let insert = format!("insert-{n}-s{seed}");
+        let delete = format!("delete-{n}-s{seed}");
+        if insert.contains(filter) || delete.contains(filter) {
+            // Absent markers at both ends prevent trimming to a trivial gap.
+            let q = reference();
+            let gap = 1024;
+            let mut t = Vec::with_capacity(n + gap);
+            t.extend_from_slice(&q[..n / 2]);
+            t.resize(t.len() + gap, 255);
+            t.extend_from_slice(&q[n / 2..]);
+            t[0] = 255;
+            *t.last_mut().unwrap() = 255;
+            if insert.contains(filter) {
+                compare(&insert, &t, q, gap + 2, true);
+            }
+            if delete.contains(filter) {
+                compare(&delete, q, &t, gap + 2, true);
+            }
+        }
+        let repeat = format!("repeat-{n}-s{seed}");
+        if repeat.contains(filter) {
+            let q: Vec<_> = reference()[..8].iter().copied().cycle().take(n).collect();
+            let mut t = q.clone();
+            t.rotate_left(1);
+            for byte in t.iter_mut().step_by(8) {
+                *byte = 255;
+            }
+            compare(&repeat, &q, &t, n / 8 + 2, false);
+        }
+        let binary = format!("binary-{n}-s{seed}");
+        if binary.contains(filter) {
+            let mut rng = state;
+            let q: Vec<_> = (0..n)
+                .map(|_| (next_random(&mut rng) >> 24) as u8)
+                .collect();
+            let mut t = q.clone();
+            for byte in t.iter_mut().step_by(8) {
+                *byte ^= 255;
+            }
+            compare(&binary, &q, &t, n / 8, true);
+        }
+        let divergent = format!("divergent-{n}-s{seed}");
+        if divergent.contains(filter) {
+            let t = dna_reference(n, !state);
+            compare(&divergent, reference(), &t, n, false);
+        }
+    }
+
+    fn batches(seed: u32, smoke: bool, filter: &str) {
+        for n in [128, 4096] {
+            if smoke && n == 128 {
+                continue;
+            }
+            let dna = std::cell::OnceCell::new();
+            for (m, lanes) in [(32, 8), (64, 4)] {
+                for count in [1, lanes - 1, lanes, lanes + 1, 2 * lanes, 2 * lanes + 1, 64] {
+                    if smoke && count != lanes && count != lanes + 1 {
+                        continue;
+                    }
+                    let name = format!("batch-{m}x{count}-n{n}-s{seed}");
+                    if !name.contains(filter) {
+                        continue;
+                    }
+                    let t = dna.get_or_init(|| dna_reference(n, seed));
+                    let mut queries: Vec<_> = (0..count)
+                        .map(|i| {
+                            let start = i * (n - m) / count;
+                            &t[start..start + m]
+                        })
+                        .collect();
+                    if count % lanes == 1 && count > 1 {
+                        queries[count - 1] = queries[0];
+                    }
+                    let batch = ShortInfixBatch::new(&queries).unwrap();
+                    // Different group sizes can interleave callbacks differently.
+                    // Check a commutative digest against the single-query scans.
+                    let empty = (usize::MAX, 0usize, 0u64);
+                    let record =
+                        |hits: &mut (usize, usize, u64), index: usize, end: usize, score: usize| {
+                            hits.0 = hits.0.min(score);
+                            hits.1 += 1;
+                            let key = ((index * (n + 1) + end) * (m + 1) + score) as u64;
+                            let mix = key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
+                            hits.2 = hits.2.wrapping_add(mix);
+                            ControlFlow::<()>::Continue(())
+                        };
+                    let mut expected = empty;
+                    for i in 0..count {
+                        let _ = batch
+                            .query_endpoints_at_most(i, t, 2, |end, d| {
+                                record(&mut expected, i, end, d)
+                            })
+                            .unwrap();
+                    }
+                    Case {
+                        name: &name,
+                        q: queries[0],
+                        targets: &[t],
+                        d: 0,
+                    }
+                    .measure(
+                        "scan",
+                        None,
+                        |_, t| {
+                            let mut hits = empty;
+                            let _ = batch
+                                .endpoints_at_most(t, 2, |i, end, d| record(&mut hits, i, end, d))
+                                .unwrap();
+                            hits
+                        },
+                        |hits, _, hash| {
+                            assert_eq!(hits, expected);
+                            hits.2.hash(hash);
+                            (Some(hits.0), hits.1)
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // Only the first query in the second half-row matches. Time the break,
+    // not preparation or a full scan with a nearly empty hit stream.
+    fn early_stops(filter: &str) {
+        for (m, half) in [(1, 8), (32, 8), (64, 4)] {
+            let name = format!("stop-{m}x{}-n1000000", half + 1);
+            if !name.contains(filter) {
+                continue;
+            }
+            let target = vec![b'A'; 1_000_000];
+            let miss = vec![b'B'; m];
+            let mut queries = vec![miss.as_slice(); half];
+            queries.push(&target[..m]);
+            let batch = ShortInfixBatch::new(&queries).unwrap();
+            Case {
+                name: &name,
+                q: queries[0],
+                targets: &[&target],
+                d: 0,
+            }
+            .measure(
+                "break",
+                Some(0),
+                |_, t| {
+                    let mut hit = None;
+                    let flow = batch
+                        .endpoints_at_most(t, 0, |i, end, score| {
+                            hit = Some((i, end, score));
+                            ControlFlow::Break(())
+                        })
+                        .unwrap();
+                    (flow, hit)
+                },
+                |result, _, hash| {
+                    assert_eq!(result, (ControlFlow::Break(()), Some((half, m, 0))));
+                    result.1.hash(hash);
+                    (Some(0), 1)
+                },
+            );
+        }
+    }
+
+    pub(super) fn run(smoke: bool, filter: &str) {
+        early_stops(filter);
+        for seed in [2, 6] {
+            sizes(seed, smoke, filter);
+            distributions(seed, filter);
+            batches(seed, smoke, filter);
+            if smoke {
+                break;
             }
         }
     }
 }
 
 fn main() {
+    #[cfg(target_arch = "x86_64")]
+    eprintln!(
+        "runtime x86_64 avx2={} avx512f={}",
+        is_x86_feature_detected!("avx2"),
+        is_x86_feature_detected!("avx512f")
+    );
+    #[cfg(target_arch = "aarch64")]
+    eprintln!(
+        "runtime aarch64 neon={}",
+        std::arch::is_aarch64_feature_detected!("neon")
+    );
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    eprintln!("runtime {} portable", std::env::consts::ARCH);
     #[cfg(edlib_heap)]
     let columns = "allocs_per_call\tpeak_bytes\tretained_bytes_per_call";
     #[cfg(edlib_counters)]
-    let columns = "profiles\tattempts\tcolumns\twords\treverse_searches\ttrace_bytes\tcheckpoint_bytes\tcheckpoints\tcertified_cuts\trecomputed_columns\tpasses";
+    let columns = "profiles\tattempts\tcolumns\twords\treverse_searches\ttrace_bytes\tcheckpoint_bytes\tcheckpoints\tcertified_cuts\trecomputed_columns\tpasses\tmean_words";
     #[cfg(not(any(edlib_heap, edlib_counters)))]
     let columns = "calls_per_sample\tns_per_call";
-    let panel = std::env::args().nth(1).unwrap();
-    let smoke = std::env::args().nth(2).as_deref() == Some("--smoke");
+    let mut args = std::env::args().skip(1);
+    let panel = args.next().unwrap();
+    let smoke = args.next().as_deref() == Some("--smoke");
+    let filter = args.next().unwrap_or_default();
     #[cfg(edlib_neon_panel)]
     if panel == "neon" {
         return neon::run(columns, smoke);
     }
     println!("case\tm\tn\ttargets\td\tstatus\tspans\tchecksum\t{columns}");
-    if panel == "profiles" {
-        return profiles();
-    }
     match panel.as_str() {
+        "profiles" => return profiles(),
         "trace" => return traceback(),
         "history" => return history(smoke),
         "regressions" => return regressions(smoke),
-        "width" => return width(),
+        "width" => return width(smoke, &filter),
+        #[cfg(edlib_simd)]
+        "simd" => return simd::run(smoke, &filter),
         #[cfg(edlib_reuse)]
         "reuse" => return prepared_infix(),
         _ => (),

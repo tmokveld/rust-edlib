@@ -66,6 +66,72 @@ fn check(
     }
 }
 
+fn check_markers(
+    q: &[u8],
+    t: &[u8],
+    pairs: &[EqualityPair],
+    distance: usize,
+    cutoff: usize,
+    hint: usize,
+) {
+    let expected = Expected {
+        distance,
+        ends: vec![t.len() as isize - 1],
+        starts: vec![0],
+    };
+    check(q, t, Global, pairs, &expected, Some(cutoff), hint);
+}
+
+// W, shape, flags, repeating motif. Hit both sides of four words and of
+// the 64-bit trace budget (27 * 24 bytes per column at 1618/1619 columns).
+// The longest shape crosses multiple checkpoints. No quadratic DP here.
+fn wide(shape: u8, flags: u8, motif: &[u8]) {
+    let m = [255, 256, 257, 1024, 1025, 1619, 1620, 8193][usize::from(shape & 7)];
+    let sparse = flags & 1 != 0;
+    let custom = flags & 2 != 0;
+    let miss = flags & 4 != 0;
+    let reverse = flags & 8 != 0;
+    let extra = [EqualityPair::new(b'A', b'N'), EqualityPair::new(b'N', b'C')];
+    let pairs: &[EqualityPair] = if custom { &extra } else { &[] };
+
+    // A never matches the other side, even via A=N and N=C. Delete the
+    // first A and replace all remaining As to realize that lower bound.
+    // The unequal lengths and mismatched ends defeat diagonal and trim proofs.
+    let mut a = Vec::with_capacity(m);
+    let mut b = Vec::with_capacity(m - 1);
+    let mut distance = 0;
+    for (i, &byte) in motif.iter().cycle().take(m).enumerate() {
+        let edit = i == m - 1
+            || match m {
+                255..=257 => i % 8 != 1,
+                8193 => i % 8 == 0,
+                _ => i % 2 == 0,
+            };
+        let literal = byte & 63;
+        let (x, y) = if edit {
+            distance += 1;
+            (b'A', if custom { b'C' } else { literal })
+        } else if sparse && i == 1 {
+            // The first target column matches only bit 1. With P initially
+            // all ones, its sum carries through every subsequent active word.
+            (b'S', b'S')
+        } else if custom && i % 4 == 1 {
+            (b'N', b'C')
+        } else {
+            (literal, literal)
+        };
+        a.push(x);
+        if i != 0 {
+            b.push(y);
+        }
+    }
+    if reverse {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let k = distance - usize::from(miss);
+    check_markers(&a, &b, pairs, distance, k, distance);
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some(input) = Input::parse(data) else {
         return;
@@ -75,6 +141,12 @@ fuzz_target!(|data: &[u8]| {
     let expected = quadratic(q, t, mode, pairs);
     let limit = input.cutoff(expected.distance);
     check(q, t, mode, pairs, &expected, limit, input.limit);
+
+    if let [b'W', shape, flags, motif @ ..] = data
+        && !motif.is_empty()
+    {
+        wide(*shape, *flags, motif);
+    }
 
     // Exercise long moving bands without quadratic reference work. Every 255
     // needs one edit; removing or replacing just those markers realizes it.
@@ -115,11 +187,6 @@ fuzz_target!(|data: &[u8]| {
         if input.flags & 0x80 != 0 {
             std::mem::swap(&mut a, &mut b);
         }
-        let expected = Expected {
-            distance,
-            ends: vec![b.len() as isize - 1],
-            starts: vec![0],
-        };
-        check(&a, &b, Global, &[], &expected, Some(distance), input.limit);
+        check_markers(&a, &b, &[], distance, distance, input.limit);
     }
 });

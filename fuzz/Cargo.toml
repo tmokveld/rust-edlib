@@ -10,6 +10,8 @@ cargo-fuzz = true
 [workspace]
 
 [features]
+avx2 = ["rust-edlib/avx2"]
+avx512 = ["rust-edlib/avx512"]
 neon = ["rust-edlib/neon"]
 
 [dependencies]

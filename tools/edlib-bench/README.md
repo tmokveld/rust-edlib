@@ -85,9 +85,10 @@ sh tools/controls.sh --panel width --repeat 3 . > "$out/portable.tsv"
 sh tools/controls.sh --panel width --native --repeat 3 . > "$out/native.tsv" 2>"$out/audit.log"
 ```
 
-Source IDs are positional. Repeating a directory gives an identical-source
-control. Each replicate rotates the starting source and launches a separate
-process per source. Keep runs serial on an idle machine. The runner checks
+Source IDs are positional. Repeating a directory with the same feature set
+reuses the same executable as a control. Each replicate rotates the starting
+source and launches a separate process per source. Keep runs serial on an
+idle machine. The runner checks
 workload dimensions, realized distances, hit/miss status and result counts
 across builds. The consumer validates locations and replays paths outside
 timing. The checksum also captures tied choices; a change deserves inspection
@@ -124,14 +125,110 @@ infix scoring for 1, 8, 64 and 1,024 distinct targets per query, including
 preparation and destruction once per batch. Times and allocations are per
 target. Peak bytes include the prepared masks; work counts are per batch.
 
-`--panel width` varies the nominal band at a fixed query length, with both
-local and propagating carries. Compare `words / columns` in `--counters`
-runs for actual mean update widths. The `widen` cases exercise multiple
-passes on one profile. `--native` is restricted to this panel. It first
-runs a separate audit build and requires observed AVX-512F score and trace
-execution for both carry cases. Individual passes can still be portable:
-inspect the audit log before attributing results to SIMD. The timing build
-has no audit logging.
+### Native SIMD comparison
+
+Prefix a source directory with `portable:`, `avx2:`, `avx512:` or `auto:`.
+A plain directory means portable. `auto:` enables both features and leaves
+the choice to runtime dispatch. These are **build configurations**:
+unsupported CPUs and ineligible workloads can still run portable code.
+Use a source revision that implements the requested features.
+
+The manual [Native SIMD measurements workflow](../../.github/workflows/simd.yml)
+archives both panels, compiler flags, CPU information and native audit results.
+It also includes the original AVX-512 build as a seventh control. A runner
+without AVX-512F measures fallback for that ID, not AVX-512 performance.
+
+```sh
+# Small selections; --filter matches a literal substring of the fixture
+# name before /API on the width and simd panels.
+sh tools/controls.sh --panel width --smoke --counters . avx2:.
+sh tools/controls.sh --panel simd --filter batch- --repeat 4 . avx2:. avx512:. auto:.
+sh tools/controls.sh --panel simd --filter mixed-10000-20%-s2 . avx2:.
+
+# Freeze the pre-AVX2 library. The current driver builds all configurations.
+out=$(mktemp -d)
+mkdir "$out/original"
+git archive 1aaaf51 src | tar -x -C "$out/original"
+
+# Strict native audits, each on an x86-64 machine supporting that ISA.
+# Include both batch word widths and the scalar suffix oracle.
+bash tools/differential.sh current native-avx2 --audit-only
+bash tools/differential.sh current native --audit-only
+
+# Width-panel measurements with a separate global-kernel audit.
+sh tools/controls.sh --panel width --native-avx2 --smoke . \
+  > "$out/avx2.tsv" 2> "$out/avx2.log"
+sh tools/controls.sh --panel width --native --smoke . \
+  > "$out/avx512.tsv" 2> "$out/avx512.log"
+
+# IDs: original portable, current portable, AVX2 only, AVX-512 only,
+# automatic, duplicate current portable. Six rounds rotate every ID first.
+set -- "$out/original" . avx2:. avx512:. auto:. .
+for panel in width simd; do
+  sh tools/controls.sh --panel "$panel" --repeat 6 "$@" \
+    > "$out/$panel-time.tsv" 2> "$out/$panel-time.log"
+  sh tools/controls.sh --panel "$panel" --heap "$@" \
+    > "$out/$panel-heap.tsv" 2> "$out/$panel-heap.log"
+  sh tools/controls.sh --panel "$panel" --counters "$@" \
+    > "$out/$panel-work.tsv" 2> "$out/$panel-work.log"
+done
+```
+
+To compare the old and new AVX-512 builds, use `avx512:"$out/original"`
+and `avx512:.`. To isolate AVX2 even on an AVX-512 machine, use `avx2:.`.
+The runner logs the source IDs, paths and features, `rustc -Vv`, compile
+arguments, OS, architecture, CPU model where available, runtime AVX2 and
+AVX-512F support on x86-64, and executable SHA-256 hashes when `sha256sum`
+or `shasum` is installed. Both library and driver use `--edition=2024 -O`
+without global `target-cpu` or `target-feature` flags. Keep the logs and
+the exact source revisions or patches with the TSVs. Use native x86-64,
+not emulation, translation or a cross-build, for performance claims.
+
+`--native-avx2` and `--native` are **strict width audits** for AVX2 and
+AVX-512F respectively. Each requires runtime support and observed distance,
+trace and checkpoint execution with both dense and sparse profiles.
+AVX2 also requires the kernel to report an actual propagated carry. In
+`carry-custom`, the first target byte matches only the first query bit,
+so the carry crosses subsequent words with empty masks.
+The separate audit executable always runs the whole width panel, even if
+`--smoke` or `--filter` narrows the measured rows. Match the logged role,
+dimensions, cutoff and carry mode to the case of interest; an audit pass
+does not imply that every call used SIMD. No audit code runs during timing.
+
+- `width` sweeps `k = 64 × W` at 4,097 bytes for nominal widths from one
+  and two words through 3–4, 5–8, 9–16, 17–32 and up to 64. `local-W`
+  uses four frequent symbols; `carry-W` uses 97 for sparse mask rows.
+  Use **`mean_words` from the matching counter row** for the observed band,
+  not `W`: strip rounding, edge pruning and retries can change it. `widen`
+  exercises retries on one profile. `strip` keeps the query at 1,024 bytes
+  and the target just below, at or above 16, 32 and 64 columns. `leaf`
+  includes one- and two-word controls and full trace recording; `custom`
+  and `checkpoint` use 8,192 bytes and 2,048 forced edits. `--smoke` thins
+  the width and strip sweeps.
+- `simd` requires `ShortInfixBatch`. It uses deterministic seeds 2 and 6,
+  with 64, 128, 256, 512, 1,024, 4,096, 10,000, 100,000 and 1,000,000 byte
+  references. It compares exact DNA, a central substitution and eight
+  spread substitutions. Uniform mixed edits use 0.01% at one million,
+  0.1% and 1% at 100,000, and up to 5%, 10% and 20% on shorter inputs.
+  Rates describe the generator; compare the realized `d`. There are also
+  clustered edits, a 1,024-byte indel in both directions, repeats, random
+  bytes and divergent DNA. Compare unbounded scores to `k=d` hits and
+  `k=d-1` misses, with hints, unit paths and runs on selected pairs.
+  `--smoke` uses seed 2 and skips the longest inputs.
+- `batch-MxB-nN-sS/scan` scans one `N`-byte target with `B` prepared
+  `M`-byte queries and cutoff 2. It covers 32- and 64-bit words, partial
+  and complete groups, and duplicate indices across group boundaries.
+  Each query has an exact hit. The driver compares hit counts and an
+  order-independent checksum with single-query scans. `spans` counts
+  callbacks. Timing includes the callback but excludes batch construction.
+  AVX2 advances both occupied halves of a group together at each target
+  byte and skips an empty second half. Count one scan per group, not one
+  per vector.
+- `stop-MxB-n1000000/break` stops on the first exact hit in the second
+  half-row. Only that query matches. A one-byte query must not wait for the
+  first half to scan a million bytes. Report time to break, not throughput.
+
+### Reading the measurements
 
 - **Time** reports the median of five calibrated batches in ns/call, including
   result destruction. No heap or work instrumentation is compiled in.
@@ -142,13 +239,34 @@ has no audit logging.
 - **Counters** compiles both sides with `--cfg edlib_counters` and skips
   sources without the hooks. Counts are totals over the target set. Attempts
   are Myers passes, not shortcut hits. Word and column updates include
-  projection samples. Trace bytes count payload written; checkpoint bytes
+  projection samples and checkpoint tile refills, including unsuccessful
+  refill attempts. Trace bytes count payload written; checkpoint bytes
   count saved blocks retained for the reverse sweep. Recomputed columns are
   reconstruction passes over a known-score span. Where available, `passes`
   lists scheduled bounds and word counts in order: `64-2590,321+20579`
   means a miss at 64 after 2,590 word updates, then a hit at 321 after 20,579.
   This list excludes sampling and work outside the pass scheduler, so it
-  need not sum to the totals. Never time these builds.
+  need not sum to the totals. `mean_words` is total `words / columns` or
+  `-` when no columns ran. For a short batch this measures lane work per
+  group column, not a global band. Never time these builds.
+
+For each case and seed, report the first process separately, then take
+the median and range of `ns_per_call` across the remaining processes.
+Throughput is `1e9 / ns_per_call` alignments/s (multiply by
+`B` for a batch scan). Divide the median for ID 1 or 2 by the candidate
+median for speedup versus the original or current portable implementation.
+Compare IDs 2 and 6 to gauge run-to-run noise before interpreting a ratio.
+Report the build configuration and observed ISA separately. Include the
+realized distance, cutoff, `mean_words` and retry schedule from the matching
+counter row. For batch scans, report the query count, target length, callbacks
+and ns/scan as well as alignments/s; padding is work, not extra alignments.
+
+Summarize the two timing matrices with the source order shown above:
+
+```sh
+python3 tools/simd-summary.py "$out/width-time.tsv" > "$out/width-summary.tsv"
+python3 tools/simd-summary.py "$out/simd-time.tsv" > "$out/simd-summary.tsv"
+```
 
 ## Native ARM64 controls
 
@@ -168,10 +286,12 @@ sh tools/controls.sh --panel neon --heap "$out/before" > "$out/heap.tsv"
 sh tools/controls.sh --panel neon --counters "$out/before" > "$out/work.tsv"
 ```
 
-These are independent `rustc --edition=2024 -O` builds. Never combine
-allocation tracking, work counters or `neon-audit` with timings. `--smoke`
-selects a short panel. The full panel uses seeds 2 and 6, rotates source
-order across processes, and checks results against the first source.
+Each distinct source and feature set gets a `rustc --edition=2024 -O` build.
+The duplicate portable control runs the same binary in another process.
+Never combine allocation tracking, work counters or `neon-audit` with
+timings. `--smoke` selects a short panel. The full panel uses seeds 2 and 6,
+rotates source order across processes, and checks results against the first
+source.
 Each complete search consumes its score, path or endpoint stream; the
 checksum includes the original query index, end and score, independent
 of cross-query interleaving. `setup` times construction and destruction,
@@ -195,22 +315,36 @@ swamp a small difference.
 ## Portable and native agreement
 
 ```sh
-bash tools/differential.sh                 # current portable vs avx512; fallback allowed
-bash tools/differential.sh current native  # require real AVX-512F execution
-bash tools/differential.sh current neon    # feature comparison, fallback allowed
+bash tools/differential.sh                      # portable vs avx512; fallback allowed
+bash tools/differential.sh current avx2         # portable vs avx2; fallback allowed
+bash tools/differential.sh avx2 avx512          # compare independent single-ISA builds
+bash tools/differential.sh current both         # portable vs automatic dispatch
+bash tools/differential.sh current native-avx2  # require AVX2, even on AVX-512 CPUs
+bash tools/differential.sh current native       # require AVX-512F
+bash tools/differential.sh current neon         # portable vs neon; fallback allowed
 bash tools/differential.sh current neon-native  # require native ARM64 execution
 bash tools/differential.sh /path/to/pristine-v0.5.1 default
 ```
 
-`native` requires AVX-512F runtime support and observed SIMD updates for
-distance, checkpoint and trace passes, including custom equalities.
+Append `--audit-only` to `current native-avx2`, `current native` or
+`current neon-native` to run the native checks without the full differential
+corpus. Audit messages come from the kernels, not from feature detection.
+Do not use audit builds for timing.
+
+`native-avx2` and `native` enable `avx2-audit` and `avx512-audit` respectively
+in isolation. They require runtime support, observed updates for distance,
+checkpoint and trace passes with custom equalities and both carry modes,
+and batch scans using both 32-bit and 64-bit lanes. The batch tests count
+columns to catch scans that do too much work before stopping at a callback
+break. The AVX2 audit also checks that a carry actually propagated through a
+word.
+
 `neon-native` requires a native NEON build and actual updates for distance,
 trace, checkpoint, split and infix, plus all four lane widths for ordinary
 batches and both overhang directions. It also rejects unexpected NEON
-execution on singleton, sparse-profile and narrow-band controls. Audit
-messages come from the kernels, not from feature detection.
+execution on singleton, sparse-profile and narrow-band controls.
 
-The comparison checks scores, ordered endpoints and starts, and independently
+The full comparison checks scores, ordered endpoints and starts, and independently
 replays paths. Legacy leaf and one-byte split fixtures require exact unit
 operations. Other optimal unit-path differences are reported separately,
 including the 2,048 versus 2,049 repeated-byte tie. Coalesced runs need not

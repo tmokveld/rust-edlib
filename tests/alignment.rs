@@ -1443,6 +1443,53 @@ fn check_global_band_edges(mut query: Vec<u8>, mut target: Vec<u8>) {
 }
 
 #[test]
+fn global_paths_across_partial_vector_groups() {
+    for n in [
+        63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025,
+    ] {
+        let q: Vec<_> = (0..n).map(|i| ((i * 71 + i / 97) % 253) as u8).collect();
+        let mut t = q.clone();
+        for byte in t.iter_mut().step_by(3) {
+            *byte = 255;
+        }
+        t.insert(n / 2, 254);
+        *t.last_mut().unwrap() = 255;
+        let pairs = [EqualityPair::new(0, 254), EqualityPair::new(254, 255)];
+        for equalities in [&[][..], &pairs[..]] {
+            let d = quadratic(&q, &t, AlignmentMode::Global, equalities).distance;
+            for k in [Some(d - 1), Some(d), None] {
+                check_global_paths(&q, &t, equalities, d, k);
+            }
+            if equalities.is_empty() {
+                for hint in [d / 4, d * 2] {
+                    assert_eq!(distance_with_hint(&q, &t, hint), Ok(d));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn global_trace_crosses_a_carry_chain_interrupted_by_a_gap() {
+    // Both flanks must be aligned despite the unknowns on the ends.
+    // The extra 1024 unknowns force a long gap across a checkpoint.
+    let mut state = 2u32.wrapping_mul(0x84c9_62b5);
+    let t: Vec<_> = (0..4096)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 30) as u8
+        })
+        .collect();
+    let mut q = [&t[..2048], &[255; 1024], &t[2048..]].concat();
+    q[0] = 255;
+    *q.last_mut().unwrap() = 255;
+    for k in [Some(1025), Some(1026), None] {
+        check_global_paths(&q, &t, &[], 1026, k);
+        check_global_paths(&t, &q, &[], 1026, k);
+    }
+}
+
+#[test]
 fn global_band_edges_follow_alternating_indel_excursions() {
     let (a, b, c, d) = ([b'A'; 63], [b'B'; 97], [b'C'; 97], [b'D'; 131]);
     // Opposing gaps cross both sides of the main diagonal. The shared blocks

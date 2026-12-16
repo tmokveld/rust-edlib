@@ -283,6 +283,20 @@ fn underestimated_hint_still_finds_the_exact_score() {
 }
 
 #[test]
+fn long_equal_flanks_stop_at_the_first_mismatch_in_either_direction() {
+    let a: Vec<_> = (0..8193).map(|i| (i % 251) as u8).collect();
+    for n in [31, 32, 33, 1023, 1024, 1025, 4095, 4096, 4097] {
+        for pos in [n, a.len() - n - 1] {
+            let mut b = a.clone();
+            b[pos] = 255;
+            check(&a, &b, 1);
+            b.insert(pos, 254);
+            check(&a, &b, 2);
+        }
+    }
+}
+
+#[test]
 fn trimmed_global_scores_keep_the_ordered_gap_lower_bound() {
     let head = [0; 65];
     let tail = [255; 97];

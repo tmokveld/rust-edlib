@@ -17,6 +17,8 @@ include = [
 ]
 
 [features]
+avx2 = []
+avx2-audit = ["avx2"]
 avx512 = []
 avx512-audit = ["avx512"]
 neon = []

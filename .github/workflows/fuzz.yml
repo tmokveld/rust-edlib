@@ -15,9 +15,24 @@ jobs:
       fail-fast: false
       matrix:
         target: [alignment, search]
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        backend: [portable, avx2, neon]
+        include:
+          - backend: portable
+            runner: ubuntu-24.04
+            features: --no-default-features
+          - backend: avx2
+            runner: ubuntu-24.04
+            features: --features=avx2
+          - backend: neon
+            runner: ubuntu-24.04-arm
+            features: --features=neon
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    env:
+      # Keep x86 generic: only runtime dispatch may enable AVX2.
+      RUSTFLAGS: ${{ matrix.backend != 'neon' && '-Ctarget-cpu=x86-64' || '' }}
+      FEATURES: ${{ matrix.features }}
+      LIMIT: ${{ github.event_name == 'pull_request' && '-runs=5000' || github.event_name == 'workflow_dispatch' && '-runs=1000000' || '-max_total_time=300' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -25,13 +40,10 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
       - name: Check against independent oracles
-        env:
-          LIMIT: ${{ github.event_name == 'pull_request' && '-runs=5000' || github.event_name == 'workflow_dispatch' && '-runs=1000000' || '-max_total_time=300' }}
-          FEATURES: ${{ matrix.runner == 'ubuntu-24.04-arm' && '--features neon' || '' }}
-        run: cargo +nightly fuzz run $FEATURES "${{ matrix.target }}" -- "$LIMIT" -timeout=10
+        run: cargo +nightly fuzz run "$FEATURES" "${{ matrix.target }}" -- "$LIMIT" -timeout=10
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
-          name: fuzz-failures-${{ matrix.target }}-${{ matrix.runner }}
+          name: fuzz-failures-${{ matrix.target }}-${{ matrix.backend }}
           path: fuzz/artifacts/
           if-no-files-found: ignore

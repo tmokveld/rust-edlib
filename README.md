@@ -4,7 +4,9 @@ rust-edlib is a Rust library for exact pairwise alignment and [approximate subst
 
 rust-edlib uses Myers' bit-parallel algorithm to update up to 64 query positions at a time. The banding and traceback algorithms are adapted from [Martin Šošić's Edlib](https://github.com/Martinsos/edlib).
 
-For benchmark results, open a completed [CI run on GitHub Actions](https://github.com/tmokveld/rust-edlib/actions/workflows/ci.yml) and look for **Release benchmark** in the run summary.
+## Benchmark results
+
+Open a completed [CI run on GitHub Actions](https://github.com/tmokveld/rust-edlib/actions/workflows/ci.yml) and look for **Release benchmark** in the run summary.
 
 ## Add to your project
 
@@ -16,12 +18,18 @@ cargo add rust-edlib
 
 rust-edlib requires Rust 1.89.0 or newer. The default build uses only safe Rust and has no dependencies.
 
-Optional CPU features can be enabled together:
+Enable the CPU features you want to ship together:
 
-- `--features neon` enables NEON on standard AArch64 targets, including Apple Silicon and native ARM64 Linux. It accelerates short infix batches and overhangs, and wide, dense Myers bands in global scoring, traceback and prepared infix searches. Single-query short scans, sparse multiword profiles and narrow bands keep the portable algorithms.
-- `--features avx512` detects AVX-512F at runtime on x86-64 for multiword global scoring and traceback.
+```sh
+cargo add rust-edlib --features avx2
+cargo add rust-edlib --features avx2,avx512
+cargo add rust-edlib --features avx2,avx512,neon
+```
 
-No native CPU flags are needed. NEON is selected only where the Rust target guarantees it. Unsupported targets fall back to portable Rust. The Python wheels and C SDK enable both features.
+- On x86-64, `avx2` and `avx512` check CPU and OS support at runtime. Both accelerate multiword global scores, traceback and `ShortInfixBatch::endpoints_at_most`, including custom equalities. A narrow band or small batch can use AVX2 even on an AVX-512F CPU. Short inputs, specialized fast paths and some very wide sparse bands stay portable.
+- On standard ARM64 targets, `neon` accelerates short infix batches and overhangs, and wide, dense Myers bands in global scoring, traceback and prepared infix searches. Single-query short scans, sparse multiword profiles and narrow bands keep the portable algorithms.
+
+No native compiler flags are needed. NEON is selected only where the Rust target guarantees it. Unsupported CPUs use portable Rust. The Python wheels and C SDK enable all three features.
 
 ## C and C++
 
@@ -277,7 +285,17 @@ CC=false CXX=false cargo test --locked --release
 CC=false CXX=false cargo doc --locked --no-deps
 ```
 
-Open `target/doc/rust_edlib/index.html` to browse the API docs. [GitHub Actions](.github/workflows/ci.yml) runs portable tests with both compilers disabled and tests the CPU-specific features separately. On ARM64, `bash tools/differential.sh current neon-native` requires observed NEON execution as well as agreement with portable Rust. See the [benchmark guide](tools/edlib-bench/README.md#native-arm64-controls) for timing and diagnostic builds.
+Open `target/doc/rust_edlib/index.html` to browse the API docs. [GitHub Actions](.github/workflows/ci.yml) tests the portable build with both compilers disabled, individual features and the combined build on x86-64 and ARM64.
+
+```sh
+cargo test --locked --features avx2,avx512,neon
+bash tools/differential.sh current both         # x86 features, allow fallback
+bash tools/differential.sh current native-avx2  # require observed AVX2 execution
+bash tools/differential.sh current native       # require observed AVX-512F execution
+bash tools/differential.sh current neon-native  # require observed NEON execution
+```
+
+See the [x86-64](tools/edlib-bench/README.md#native-simd-comparison) and [ARM64](tools/edlib-bench/README.md#native-arm64-controls) controls for native measurements and diagnostics. For comparisons by CPU and workload, see the [Native SIMD measurements workflow](https://github.com/tmokveld/rust-edlib/actions/workflows/simd.yml).
 
 ### Differential fuzzing
 
@@ -288,6 +306,10 @@ rustup toolchain install nightly --profile minimal
 cargo +nightly install cargo-fuzz --version 0.13.2 --locked
 cargo +nightly fuzz run alignment -- -runs=5000
 cargo +nightly fuzz run search -- -runs=5000
+
+# On x86-64, exercise AVX2 dispatch with the same oracles and corpus.
+RUSTFLAGS=-Ctarget-cpu=x86-64 cargo +nightly fuzz run --features=avx2 alignment -- -runs=5000
+RUSTFLAGS=-Ctarget-cpu=x86-64 cargo +nightly fuzz run --features=avx2 search -- -runs=5000
 
 # Extended campaigns on native ARM64; omit --features neon for portable runs.
 cargo +nightly fuzz run --features neon alignment -- -runs=1000000 -timeout=10

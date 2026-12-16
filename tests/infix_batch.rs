@@ -81,6 +81,61 @@ fn ambiguous_bytes_match_in_both_directions_without_chaining() {
 }
 
 #[test]
+fn last_lane_and_partial_row_preserve_duplicate_hits_and_early_stop() {
+    for (width, lanes) in [(32, 16), (64, 8)] {
+        let miss = vec![b'C'; width];
+        let hit = vec![b'A'; width];
+        let text = vec![b'N'; width + 1];
+        let pairs = [EqualityPair::new(b'A', b'N')];
+        let mut queries = vec![miss.as_slice(); lanes - 1];
+        queries.extend([hit.as_slice(), hit.as_slice()]);
+        let batch = ShortInfixBatch::with_equalities(&queries, &pairs).unwrap();
+
+        // Only the highest bit of the first row's hit mask is set.
+        // Nothing may be emitted after breaking, even in the next row.
+        let mut stopped = false;
+        let flow = batch.endpoints_at_most(&text, 0, |index, end, score| {
+            assert!(!stopped);
+            if index == lanes - 1 {
+                assert_eq!((end, score), (width, 0));
+                stopped = true;
+                Break(())
+            } else {
+                Continue(())
+            }
+        });
+        assert_eq!(flow, Ok(Break(())));
+        assert!(stopped);
+        compare(&batch, &queries, &text, &pairs);
+    }
+}
+
+#[test]
+fn an_early_hit_in_the_second_half_can_stop_the_whole_group() {
+    let target = vec![b'A'; 1_000_000];
+    for (width, half) in [(1, 8), (32, 8), (33, 4), (64, 4)] {
+        let miss = vec![b'B'; width];
+        let hit = &target[..width];
+        let mut queries = vec![miss.as_slice(); half];
+        queries.push(hit);
+        let batch = ShortInfixBatch::new(&queries).unwrap();
+
+        #[cfg(edlib_counters)]
+        rust_edlib::counters::reset();
+        let mut seen = None;
+        let flow = batch.endpoints_at_most(&target, 0, |index, end, score| {
+            assert_eq!(seen.replace((index, end, score)), None);
+            Break(())
+        });
+        assert_eq!(flow, Ok(Break(())));
+        assert_eq!(seen, Some((half, width, 0)));
+        // No half-row may scan the entire target before checking its neighbor.
+        #[cfg(edlib_counters)]
+        assert!(rust_edlib::counters::snapshot().columns <= 2 * width as u64);
+    }
+}
+
+#[test]
 fn all_256_literal_bytes_have_distinct_rows() {
     let bytes: Vec<_> = (0..=255).collect();
     let queries: Vec<_> = bytes.chunks_exact(1).collect();

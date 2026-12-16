@@ -266,7 +266,10 @@ fn refill(
         score += 64;
         tile.push(Block::new(score));
     }
-    count!(recomputed_columns:text.len(),words:width*text.len(),trace_bytes:len*size_of::<Block>());
+    count!(
+        columns: text.len(), words: width * text.len(),
+        recomputed_columns: text.len(), trace_bytes: len * size_of::<Block>(),
+    );
     for &symbol in text {
         let start = tile.len();
         tile.extend_from_within(start - width..start);
