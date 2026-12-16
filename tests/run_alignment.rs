@@ -221,6 +221,29 @@ fn coalesces_a_run_across_checkpoint_and_traceback_leaves() {
 }
 
 #[test]
+fn long_gap_recovery_preserves_both_trimmed_ends_and_coalesces_runs() {
+    // The gap starts one byte before a checkpoint in the trimmed core.
+    // The larger gap can exhaust tile space after recovering the right flank.
+    for gap in [513, 9973] {
+        let mut short = vec![b'A'; 16_387];
+        short[8192..].fill(b'B');
+        let mut long = short.clone();
+        long.splice(8192..8192, std::iter::repeat_n(128, gap));
+        // Neither byte occurs in long: both cost an edit beyond the length gap.
+        short[1] = 0;
+        short[16_385] = 255;
+        for (query, target) in [(&long, &short), (&short, &long)] {
+            let hit = align_runs(query, target, AlignmentMode::Global, None, &[])
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.score, gap + 2);
+            assert_eq!(hit.target, 0..target.len());
+            replay(query, target, &[], &hit);
+        }
+    }
+}
+
+#[test]
 fn skewed_trimmed_runs_hit_the_gap_and_retry_a_failed_embedding() {
     let head = [0; 65];
     let tail = [255; 65];

@@ -347,6 +347,10 @@ pub(crate) fn find_global<O: Output>(
     let capacity = crate::kernel::trace_capacity(&profile, n, first_bound);
     let mut cuts = None;
     let mut single_trace = None;
+    let mut saved = None;
+    // Restrictive cutoffs often miss; don't reserve dense checkpoints for them.
+    // Only the literal run API permits choosing a different optimal crossing.
+    let tiled = limit.is_none() && !O::LEGACY_SPLIT_TIES && pairs.is_empty() && m.min(n) >= 2048;
     let distance = budget.search_global(&profile, seq, None, |k, _| {
         // Avoid writing a portable trace on tight misses. A failed cheap
         // script is inconclusive: still score with the checkpoint plan.
@@ -365,6 +369,17 @@ pub(crate) fn find_global<O: Output>(
             single_trace = Some(trace);
             Some(d)
         } else {
+            // Required storage grows monotonically with k. Once we need the
+            // original cut plan, keep it on subsequent widening attempts.
+            if tiled
+                && cuts.is_none()
+                && let Some(mut history) =
+                    crate::kernel::tiles::History::plan(&profile, n, k, TRACE_BYTES)
+            {
+                let d = history.score(&profile, seq, k, &mut blocks)?;
+                saved = Some(history);
+                return Some(d);
+            }
             cuts.get_or_insert_with(|| cuts::Cuts::new(m, n))
                 .score(&profile, seq, k, &mut blocks)
         }
@@ -378,6 +393,19 @@ pub(crate) fn find_global<O: Output>(
         drop(profile);
         let mut output = buffer(d)?;
         append_traceback(m, n, d, &trace, &mut output)?;
+        return Ok(Some((d, output)));
+    }
+    if let Some(history) = saved {
+        drop(blocks);
+        let mut output = buffer(d)?;
+        if history.recover(&profile, query, target, d, &mut output)? {
+            return Ok(Some((d, output)));
+        }
+        // The successful forward pass already proved d. Drop *all* partial
+        // output (including a possibly merged prefix) and the arena first.
+        drop(output);
+        let mut output = buffer(d)?;
+        append_alignment(query, target, pairs, d, Some(profile), &mut output)?;
         return Ok(Some((d, output)));
     }
     let mut cuts = cuts.unwrap();

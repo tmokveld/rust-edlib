@@ -1,6 +1,8 @@
 use crate::aligner::{AlignError, EqualityPair, inclusive_end};
 use std::ops::{ControlFlow, Range};
 
+pub(crate) mod tiles;
+
 #[cfg(all(
     feature = "avx512",
     target_arch = "x86_64",
