@@ -231,6 +231,10 @@ CC=false CXX=false cargo doc --locked --no-deps
 
 Open `target/doc/rust_edlib/index.html` to browse the API docs. [GitHub Actions](.github/workflows/ci.yml) runs the portable debug and release tests with both compilers disabled and tests the `avx512` feature separately.
 
+## Related projects
+
+[Bitfront](https://github.com/tmokveld/bitfront) can switch between wavefront search and rust-edlib’s bit-parallel algorithm during an alignment. Use Bitfront if you need affine gap penalties, local alignment or a command-line tool for searching FASTA and FASTQ files. It also provides Python and C bindings.
+
 ## License
 
 [MIT](LICENSE).
