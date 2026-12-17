@@ -84,7 +84,7 @@ impl History {
                 start: self.saved.len(),
             });
             self.saved.extend_from_slice(band.blocks);
-            count!(checkpoints:1, checkpoint_bytes:size_of_val(band.blocks));
+            count!(checkpoint_writes: 1, checkpoint_write_bytes: size_of_val(band.blocks));
             j + self.step
         })?;
         end.distance(profile.len, k)
@@ -101,6 +101,8 @@ impl History {
         if self.sites.len() != (t.len() - 1) / self.step {
             return Ok(false);
         }
+        #[cfg(edlib_counters)]
+        let _phase = crate::counters::Phase::Replay.start();
         let room = self.allowance - self.saved.capacity();
         let mut tile = Vec::new();
         let (first, tail) = output.begin_leaf();
@@ -119,6 +121,7 @@ impl History {
             } else {
                 let site = self.sites[index - 1];
                 let blocks = &self.saved[site.start..end];
+                count!(checkpoints: 1, checkpoint_bytes: size_of_val(blocks));
                 end = site.start;
                 Left {
                     column: index * self.step,
@@ -268,7 +271,7 @@ fn refill(
     }
     count!(
         columns: text.len(), words: width * text.len(),
-        recomputed_columns: text.len(), trace_bytes: len * size_of::<Block>(),
+        trace_bytes: len * size_of::<Block>(),
     );
     for &symbol in text {
         let start = tile.len();

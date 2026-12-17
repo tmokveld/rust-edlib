@@ -112,8 +112,9 @@ gaps with sparse and dense edits. `--panel budgets` varies the estimate and
 cutoff on identical inputs, including a cutoff made vacuous by trimming.
 Compare early, late and distributed misses around the sliding band with hits.
 `--panel trace` spans the one-word leaf boundary and early/late bounded
-failures. `--panel history` covers retries, shifted matches, and checkpoint
-exhaustion. `--smoke` reduces the larger variable-size cases.
+failures. `--panel history` covers retries, shifted matches, checkpoint
+exhaustion, a long one-substitution path and two one-edit children of a
+checkpoint split. `--smoke` reduces the larger variable-size cases.
 
 `--panel regressions` varies the DNA and edits over 12 deterministic seeds.
 It covers uniform edits (1% at 100,000 bp; 0.01% and 0.1% at one million bp)
@@ -281,10 +282,25 @@ allows interleaving across queries; it is not the correctness check.
   missing column count at the refill site in a temporary counters-only copy.
   It logs this adjustment and leaves timing, heap and source trees unchanged.
   Do not add all `recomputed_columns` to historical totals: other reconstruction
-  passes already counted their columns. Trace bytes count payload written; checkpoint bytes
-  count saved blocks retained for the reverse sweep. Recomputed columns are
-  reconstruction passes over a known-score span. Where available, `passes`
-  lists scheduled bounds and word counts in order: `64-2590,321+20579`
+  passes already counted their columns. A dash in a counter column means the
+  source lacks that hook.
+  - `forward_columns` and `forward_words` include scoring, samples and passes
+    that score and record a trace together. `reverse_columns` and `reverse_words`
+    measure infix start recovery. `recomputed_columns` and `replay_words`
+    measure recovery after the score is known. These three pairs sum to
+    `columns` and `words`. `splits`, `split_columns` and `split_words` isolate
+    fresh Hirschberg splits within replay, not certified cuts or logical ties.
+  - `trace_bytes` counts trace payload written. `checkpoint_writes` and
+    `checkpoint_write_bytes` count saved bands and their block payload, even
+    on retries or when no sweep follows. `checkpoints` and `checkpoint_bytes`
+    count bands and bytes read. Before separate write counters, these last two
+    counted reads for cuts but writes for tiles.
+  - `direct_tracebacks` counts one-edit recoveries, including children.
+    `direct_bytes` counts aligned byte positions inspected by these scans,
+    not physical memory traffic.
+
+  Where available, `passes` lists scheduled bounds and word counts in
+  order: `64-2590,321+20579`
   means a miss at 64 after 2,590 word updates, then a hit at 321 after 20,579.
   This list excludes sampling and work outside the pass scheduler, so it
   need not sum to the totals. `mean_words` is total `words / columns` or

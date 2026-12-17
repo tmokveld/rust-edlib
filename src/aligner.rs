@@ -6,7 +6,7 @@ use crate::search::{Budget, anchored_extent};
 use std::{fmt, ops::Range};
 
 mod batch;
-mod global;
+pub(crate) mod global;
 mod infix;
 mod stats;
 pub use batch::{ShortInfixBatch, ShortOverhang};
@@ -756,9 +756,9 @@ pub fn align(
         return Ok(result);
     }
 
-    // Only nontrivial traceback needs the forward profile. Release it before
-    // allocating starts or a reverse profile for a locations-only request.
-    let forward = (config.task == AlignmentTask::Path && distance != 0).then_some(profile);
+    // Release unused masks before allocating starts or a reverse profile.
+    let forward = (config.task == AlignmentTask::Path && needs_forward_profile(distance, pairs))
+        .then_some(profile);
     let mut starts = kernel::buffer(result.ends.len())?;
     if config.mode != AlignmentMode::Infix {
         starts.resize(result.ends.len(), 0);
@@ -850,6 +850,13 @@ pub fn align_runs(
     }
 
     let mut forward = None;
+    // Literal placements agree in both policies. At k=1 no hit needs a
+    // profile for traceback, so short infix queries can use stack masks.
+    let placement = if max_distance == Some(1) && additional_equalities.is_empty() {
+        Placement::Locate
+    } else {
+        Placement::Runs(&mut forward)
+    };
     let Some(Location {
         score,
         target: span,
@@ -859,7 +866,7 @@ pub fn align_runs(
         mode,
         max_distance,
         additional_equalities,
-        Placement::Runs(&mut forward),
+        placement,
     )?
     else {
         return Ok(None);
@@ -887,6 +894,11 @@ pub fn align_runs(
         target: span,
         runs,
     }))
+}
+
+// Exact paths need no comparisons; one literal edit needs only the input slices.
+fn needs_forward_profile(distance: usize, pairs: &[EqualityPair]) -> bool {
+    distance > 1 || (distance == 1 && !pairs.is_empty())
 }
 
 // Only traceback retains the forward profile. Keep its noncanonical tie
@@ -949,7 +961,6 @@ fn semiglobal_location(
     }
     let mut blocks;
     let hit = if literal_infix && (m == 1 || (locate && m <= crate::word::WIDTH)) {
-        // Nontrivial run traceback reuses the profile built below.
         blocks = Vec::new();
         infix::short_literal::<true>(query, target, budget)
     } else {
@@ -978,8 +989,8 @@ fn semiglobal_location(
         });
         if let (Placement::Runs(slot), Some((score, end))) = (placement, hit)
             && !suffix
-            && score != 0
             && end != 0
+            && needs_forward_profile(score, additional_equalities)
         {
             *slot = Some(profile);
         }

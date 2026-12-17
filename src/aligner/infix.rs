@@ -345,7 +345,8 @@ pub(super) fn start(
 fn reverse_start(profile: &Profile, prefix: &[u8], score: usize, blocks: &mut Vec<Block>) -> usize {
     let extent = anchored_extent(profile.len, prefix.len(), score);
     let window = prefix.iter().rev().take(extent).copied();
-    count!(reverse_searches: 1);
+    #[cfg(edlib_counters)]
+    let _phase = crate::counters::Phase::Reverse.start();
     let (reverse_score, len) = kernel::anchored_last(profile, window, score, blocks)
         .expect("the selected optimal end has an optimal start");
     debug_assert_eq!(reverse_score, score);

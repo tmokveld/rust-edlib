@@ -99,53 +99,62 @@ fn sample(calls_per_repeat: usize, mut run: impl FnMut()) -> (usize, f64) {
 }
 
 #[cfg(edlib_counters)]
-type Work =
-    [u64; 10 + 5 * cfg!(edlib_start_counters) as usize + 4 * cfg!(edlib_exact_counters) as usize];
+use rust_edlib::counters::{Counts as Work, snapshot as work};
+
+// Keep the header, accumulation and historical placeholders in the same
+// order, including when a source has only a subset of the optional hooks.
+#[cfg(edlib_counters)]
+macro_rules! work_columns {
+    ($($field:ident $(: $available:ident)?),+ $(,)?) => {
+        const WORK_COLUMNS: &str = concat!($(stringify!($field), "\t",)+ "passes\tmean_words");
+
+        fn add_work(total: &mut Work, next: Work) {
+            $(
+                $(#[cfg($available)])?
+                { total.$field += next.$field; }
+            )+
+        }
+
+        fn print_counts(total: &Work) {
+            $(
+                $(#[cfg($available)])?
+                print!("\t{}", total.$field);
+                $(#[cfg(not($available))] print!("\t-");)?
+            )+
+        }
+    };
+}
 
 #[cfg(edlib_counters)]
-fn work() -> Work {
-    let c = rust_edlib::counters::snapshot();
-    [
-        c.profiles,
-        c.attempts,
-        c.columns,
-        c.words,
-        c.reverse_searches,
-        c.trace_bytes,
-        c.checkpoint_bytes,
-        c.checkpoints,
-        c.certified_cuts,
-        c.recomputed_columns,
-        #[cfg(edlib_start_counters)]
-        c.start_probes,
-        #[cfg(edlib_start_counters)]
-        c.start_bytes,
-        #[cfg(edlib_start_counters)]
-        c.start_mask_words,
-        #[cfg(edlib_start_counters)]
-        c.start_reuses,
-        #[cfg(edlib_start_counters)]
-        c.start_uniform,
-        #[cfg(edlib_exact_counters)]
-        c.exact_continuations,
-        #[cfg(edlib_exact_counters)]
-        c.exact_windows,
-        #[cfg(edlib_exact_counters)]
-        c.exact_verify_bytes,
-        #[cfg(edlib_exact_counters)]
-        c.exact_fallbacks,
-    ]
+work_columns! {
+    profiles, attempts, columns, words, reverse_searches, trace_bytes,
+    checkpoint_bytes, checkpoints, certified_cuts, recomputed_columns,
+    start_probes: edlib_start_counters,
+    start_bytes: edlib_start_counters,
+    start_mask_words: edlib_start_counters,
+    start_reuses: edlib_start_counters,
+    start_uniform: edlib_start_counters,
+    exact_continuations: edlib_exact_counters,
+    exact_windows: edlib_exact_counters,
+    exact_verify_bytes: edlib_exact_counters,
+    exact_fallbacks: edlib_exact_counters,
+    direct_tracebacks: edlib_direct_counters,
+    direct_bytes: edlib_direct_counters,
+    forward_columns: edlib_phase_counters,
+    forward_words: edlib_phase_counters,
+    reverse_columns: edlib_phase_counters,
+    reverse_words: edlib_phase_counters,
+    replay_words: edlib_phase_counters,
+    splits: edlib_phase_counters,
+    split_columns: edlib_phase_counters,
+    split_words: edlib_phase_counters,
+    checkpoint_writes: edlib_phase_counters,
+    checkpoint_write_bytes: edlib_phase_counters,
 }
 
 #[cfg(edlib_counters)]
 fn print_work(totals: Work, #[cfg(edlib_schedule)] passes: Vec<(usize, bool, u64)>) {
-    for total in &totals {
-        print!("\t{total}");
-    }
-    #[cfg(not(edlib_start_counters))]
-    print!("\t-\t-\t-\t-\t-");
-    #[cfg(not(edlib_exact_counters))]
-    print!("\t-\t-\t-\t-");
+    print_counts(&totals);
     print!("\t");
     #[cfg(edlib_schedule)]
     for (i, (k, hit, words)) in passes.into_iter().enumerate() {
@@ -154,7 +163,7 @@ fn print_work(totals: Work, #[cfg(edlib_schedule)] passes: Vec<(usize, bool, u64
         }
         print!("{k}{}{words}", if hit { '+' } else { '-' });
     }
-    let [_, _, columns, words, ..] = totals;
+    let Work { columns, words, .. } = totals;
     if columns == 0 {
         println!("\t-");
     } else {
@@ -209,11 +218,7 @@ impl Case<'_> {
         #[cfg(edlib_heap)]
         let mut retained = 0;
         #[cfg(edlib_counters)]
-        let mut totals = Work::default();
-        #[cfg(edlib_counters)]
-        {
-            totals[0] = rust_edlib::counters::snapshot().profiles;
-        }
+        let mut totals = work();
         #[cfg(edlib_schedule)]
         let mut passes = Vec::new();
         for &t in self.targets {
@@ -233,9 +238,7 @@ impl Case<'_> {
             {
                 #[cfg(edlib_schedule)]
                 passes.extend(rust_edlib::counters::take_passes());
-                for (total, n) in totals.iter_mut().zip(work()) {
-                    *total += n;
-                }
+                add_work(&mut totals, work());
             }
             let (score, reported) = check(result, t, &mut hash);
             assert_eq!(score, expected, "{}/{api}", self.name);
@@ -326,6 +329,7 @@ impl Case<'_> {
             (Path, None) => "path",
             (Path, Some(usize::MAX)) => "path/k=max",
             (Path, Some(k)) if k == self.d => "path/k=d",
+            (Path, Some(k)) if k > self.d => "path/k>d",
             (Path, Some(k)) if k + 1 == self.d => "path/k=d-1",
             (Path, Some(_)) => "path/tight-miss",
         };
@@ -1014,6 +1018,31 @@ fn traceback() {
 }
 
 fn history(smoke: bool) {
+    // Contrast history saved but never read with an ambiguous cut whose
+    // children can both be recovered without further Myers passes.
+    {
+        let n = if smoke { 16_384 } else { 8 * 1024 * 1024 };
+        let q = b"ACGT".repeat(n / 4);
+        let mut t = q.clone();
+        t[n / 2] = b'N';
+        Case {
+            name: "one-substitution",
+            q: &q,
+            targets: &[&t],
+            d: 1,
+        }
+        .alignment(Global, Path, n, None);
+    }
+    let mut q = vec![b'A'; 4095];
+    q[4094] = b'B';
+    Case {
+        name: "one-edit-children",
+        q: &q,
+        targets: &[&[b'A'; 4096]],
+        d: 2,
+    }
+    .alignment(Global, Path, 4096, Some(4095));
+
     // A failed tight search opens very few blocks in a long column.
     let hostile = if smoke { 4097 } else { 131073 };
     let q = vec![b'A'; hostile];
@@ -1799,7 +1828,7 @@ fn main() {
     #[cfg(edlib_heap)]
     let columns = "allocs_per_call\tpeak_bytes\tretained_bytes_per_call";
     #[cfg(edlib_counters)]
-    let columns = "profiles\tattempts\tcolumns\twords\treverse_searches\ttrace_bytes\tcheckpoint_bytes\tcheckpoints\tcertified_cuts\trecomputed_columns\tstart_probes\tstart_bytes\tstart_mask_words\tstart_reuses\tstart_uniform\texact_continuations\texact_windows\texact_verify_bytes\texact_fallbacks\tpasses\tmean_words";
+    let columns = WORK_COLUMNS;
     #[cfg(not(any(edlib_heap, edlib_counters)))]
     let columns = "calls_per_sample\tns_per_call";
     let mut args = std::env::args().skip(1);

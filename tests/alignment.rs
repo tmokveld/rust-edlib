@@ -1,6 +1,9 @@
 mod common;
+#[path = "common/one_edit.rs"]
+mod one_edit;
 
 use common::*;
+use one_edit::ExpectedEdit;
 use rust_edlib::aligner::{
     AlignConfig, Alignment, AlignmentMode, AlignmentTask, CigarFormat, EditOperation, EqualityPair,
     align,
@@ -1198,16 +1201,8 @@ fn score_only_anchored_block_pruning_tracks_the_last_real_row() {
     }
 }
 
-#[test]
-fn exhaustive_nontransitive_and_symmetric_equalities() {
-    // 0~1 and 1~2 never imply 0~2, including after reversing a path.
-    let pairs = [
-        EqualityPair::new(0, 1),
-        EqualityPair::new(1, 2),
-        EqualityPair::new(1, 0),
-        EqualityPair::new(255, 255),
-    ];
-    let sequences: Vec<Vec<u8>> = (0..=2)
+fn ternary_strings(max_len: u32) -> Vec<Vec<u8>> {
+    (0..=max_len)
         .flat_map(|len| {
             (0..3usize.pow(len)).map(move |mut digits| {
                 (0..len)
@@ -1219,7 +1214,57 @@ fn exhaustive_nontransitive_and_symmetric_equalities() {
                     .collect()
             })
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn exhaustive_one_edit_paths_and_runs() {
+    let binary = binary_strings(4);
+    let ternary = ternary_strings(3);
+    let extra = [EqualityPair::new(0, 1), EqualityPair::new(1, 2)];
+    let bounds = limits(1);
+    for (inputs, pairs) in [(&binary, &[][..]), (&ternary, &[]), (&ternary, &extra)] {
+        for query in inputs {
+            for target in inputs {
+                for mode in MODES {
+                    let expected = quadratic(query, target, mode, pairs);
+                    if expected.distance != 1 {
+                        continue;
+                    }
+                    // No full-word origin omission at these lengths. Both
+                    // APIs use the first optimal end and its earliest start.
+                    let span = expected.starts[0]..(expected.ends[0] + 1) as usize;
+                    let (op, index) = leaf_edit(query, &target[span], pairs);
+                    let edit = ExpectedEdit {
+                        op,
+                        unit_at: index,
+                        leaf_at: index,
+                    };
+                    for &max_distance in &bounds {
+                        let config = AlignConfig {
+                            mode,
+                            task: AlignmentTask::Path,
+                            max_distance,
+                            additional_equalities: pairs,
+                        };
+                        edit.check(query, target, &config, &expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exhaustive_nontransitive_and_symmetric_equalities() {
+    // 0~1 and 1~2 never imply 0~2, including after reversing a path.
+    let pairs = [
+        EqualityPair::new(0, 1),
+        EqualityPair::new(1, 2),
+        EqualityPair::new(1, 0),
+        EqualityPair::new(255, 255),
+    ];
+    let sequences = ternary_strings(2);
     for query in &sequences {
         for target in &sequences {
             exercise(query, target, &pairs);

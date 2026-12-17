@@ -411,6 +411,11 @@ impl Profile {
     }
 
     #[inline]
+    pub(super) fn matches(&self, index: usize, symbol: u8) -> bool {
+        self.row(symbol)[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    #[inline]
     pub fn width(&self, block: usize) -> usize {
         if block < self.len / 64 {
             64
@@ -1346,7 +1351,7 @@ pub(crate) fn semiglobal_all(
     let score = if free && m == 1 {
         // Every matching byte is an optimal end. Reserve only for actual
         // hits; a target with no hits falls through to the empty-span ties.
-        let matches = |&b: &u8| profile.row(b)[0] & 1 != 0;
+        let matches = |&b: &u8| profile.matches(0, b);
         let hits = target.iter().copied().filter(matches).count();
         ends.try_reserve_exact(hits)
             .map_err(|_| AlignError::InputTooLong)?;

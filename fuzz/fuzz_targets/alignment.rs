@@ -2,14 +2,16 @@
 
 use libfuzzer_sys::fuzz_target;
 use rust_edlib::{
-    AlignConfig, AlignmentMode, AlignmentMode::*, EqualityPair, GlobalProbe, RunAlignment, align,
-    align_runs, distance_with_hint,
+    AlignConfig, AlignmentMode, AlignmentMode::*, AlignmentTask, EditOperation, EqualityPair,
+    GlobalProbe, RunAlignment, align, align_runs, distance_with_hint,
 };
 use rust_edlib_fuzz::{
     Input,
     common::{
-        Expected, MODES, Snapshot, TASKS, assert_snapshot, check_literal, quadratic, replay_runs,
+        Expected, MODES, Snapshot, TASKS, assert_snapshot, check_literal, one_edit_split,
+        quadratic, replay_runs,
     },
+    one_edit::ExpectedEdit,
 };
 
 fn check(
@@ -93,6 +95,125 @@ fn check_markers(
         starts: vec![0],
     };
     check(q, t, Global, pairs, &expected, Some(cutoff), hint);
+}
+
+// E, shape, flags, motif. The guards force exactly this span: losing a
+// boundary shifts two distinct markers or removes one on top of the edit.
+// Keep the oracle linear even across the logical traceback threshold.
+fn one_edit(shape: u8, flags: u8, motif: &[u8]) {
+    use EditOperation::{Delete, Insert, Mismatch};
+
+    const SHAPES: [(EditOperation, usize); 3] = [
+        (Mismatch, one_edit_split(Mismatch)),
+        (Insert, one_edit_split(Insert)),
+        (Delete, one_edit_split(Delete)),
+    ];
+    let (edit, split) = SHAPES[usize::from((flags >> 2) & 3).min(2)];
+    let mode = MODES[usize::from(flags & 3)];
+    let lengths = [
+        8,
+        15,
+        16,
+        31,
+        32,
+        63,
+        64,
+        65,
+        127,
+        128,
+        129,
+        255,
+        256,
+        257,
+        split - 1,
+        split,
+    ];
+    let n = lengths[usize::from(shape & 15)];
+    let m = n + usize::from(edit == Insert) - usize::from(edit == Delete);
+    let at = match shape >> 4 {
+        0 => 2,
+        1 => m - 3,
+        2 => n / 2 - 1,
+        3 => n / 2,
+        4 => n / 2 + 1,
+        5 => 63,
+        6 => 64,
+        _ => 2 + usize::from(motif[0]) % (m - 4),
+    }
+    .min(m - 3);
+    let end = if flags & 32 != 0 {
+        m - 2
+    } else {
+        at + usize::from(edit != Delete)
+    };
+    let mut q: Vec<_> = motif.iter().map(|b| 8 + (b & 63)).cycle().take(m).collect();
+    q[..2].copy_from_slice(&[0, 1]);
+    q[m - 2..].copy_from_slice(&[2, 3]);
+    q[at..end].fill(252);
+    let mut t = q.clone();
+    let extra = [
+        EqualityPair::new(0, 255),
+        EqualityPair::new(252, 253),
+        EqualityPair::new(253, 254),
+    ];
+    let pairs: &[EqualityPair] = if flags & 16 != 0 {
+        t[0] = 255;
+        t[at..end].fill(253);
+        for byte in q[at..end].iter_mut().skip(1).step_by(2) {
+            *byte = 254;
+        }
+        &extra
+    } else {
+        &[]
+    };
+    let leaf = match edit {
+        Insert => {
+            t.remove(at);
+            end - 1
+        }
+        Delete => {
+            t.insert(at, if pairs.is_empty() { 252 } else { 253 });
+            end
+        }
+        Mismatch => {
+            t[at] = 254; // 252 ~ 253 ~ 254 does not make this a match.
+            at
+        }
+        EditOperation::Match => unreachable!(),
+    };
+    let max_distance = match flags >> 6 {
+        0 => None,
+        3 => Some(0),
+        // Force a full-width Global cut rather than a backend-specific
+        // narrow trace on bounded hits beyond the leaf threshold.
+        _ if mode == Global && n == split => Some(m.max(n) - 1),
+        k => Some(usize::from(k)),
+    };
+    let config = AlignConfig {
+        mode,
+        task: AlignmentTask::Path,
+        max_distance,
+        additional_equalities: pairs,
+    };
+    let expected = Expected {
+        distance: 1,
+        starts: vec![0],
+        ends: vec![n as isize - 1],
+    };
+    // At most one split. A deletion crossing the midpoint takes the
+    // last position on its left. Unbounded Global records a thin trace.
+    let split_trace = n == split && (mode != Global || max_distance.is_some());
+    let unit = if split_trace && edit == Delete && at < n / 2 {
+        leaf.min(n / 2 - 1)
+    } else {
+        leaf
+    };
+    ExpectedEdit {
+        op: edit,
+        unit_at: unit,
+        leaf_at: leaf,
+    }
+    .check(&q, &t, &config, &expected);
 }
 
 // W, shape, flags, repeating motif. Hit both sides of four words and of
@@ -248,6 +369,7 @@ fuzz_target!(|data: &[u8]| {
         && !motif.is_empty()
     {
         match tag {
+            b'E' => one_edit(shape, flags, motif),
             b'I' => improvements(shape, flags, motif),
             b'R' => repeats(shape, flags, motif),
             b'W' => wide(shape, flags, motif),

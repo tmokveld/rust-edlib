@@ -536,7 +536,7 @@ fn skip_equal<const REVERSE: bool, const N: usize>(a: &mut &[u8], b: &mut &[u8])
     }
 }
 
-fn common_end<const REVERSE: bool>(mut a: &[u8], mut b: &[u8]) -> usize {
+pub(crate) fn common_end<const REVERSE: bool>(mut a: &[u8], mut b: &[u8]) -> usize {
     let len = a.len();
     // Bulk equality amortizes the loop on long x86 flanks. Keep the chunk
     // small enough to limit the rescan after a mismatch inside a chunk.

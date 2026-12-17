@@ -125,14 +125,16 @@ build_driver() {
         neon|search) set -- --cfg edlib_neon_panel ;;
     esac
     if [ "$mode" != time ]; then set -- "$@" --cfg "edlib_$mode"; fi
-    if [ "$mode" = counters ] && grep -q 'pub fn take_passes' "$src/src/counters.rs"; then
-        set -- "$@" --cfg edlib_schedule
-    fi
-    if [ "$mode" = counters ] && grep -q 'pub start_probes:' "$src/src/counters.rs"; then
-        set -- "$@" --cfg edlib_start_counters
-    fi
-    if [ "$mode" = counters ] && grep -q 'pub exact_windows:' "$src/src/counters.rs"; then
-        set -- "$@" --cfg edlib_exact_counters
+    if [ "$mode" = counters ]; then
+        for hook in 'edlib_schedule:pub fn take_passes' \
+                    'edlib_start_counters:pub start_probes:' \
+                    'edlib_exact_counters:pub exact_windows:' \
+                    'edlib_direct_counters:pub direct_tracebacks:' \
+                    'edlib_phase_counters:pub replay_words:'; do
+            if grep -Fq "${hook#*:}" "$src/src/counters.rs"; then
+                set -- "$@" --cfg "${hook%%:*}"
+            fi
+        done
     fi
     build "$@" tools/controls.rs --extern "rust_edlib=$lib" -o "$scratch/run$id"
 }

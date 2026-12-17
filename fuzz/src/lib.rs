@@ -2,6 +2,8 @@ use rust_edlib::EqualityPair;
 
 #[path = "../../tests/common/mod.rs"]
 pub mod common;
+#[path = "../../tests/common/one_edit.rs"]
+pub mod one_edit;
 
 pub struct Input<'a> {
     pub flags: u8,

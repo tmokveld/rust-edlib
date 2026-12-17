@@ -97,6 +97,66 @@ pub fn quadratic(
     }
 }
 
+/// Global scalar DP on a *selected* short span. Carry the last edit along
+/// the cheapest path; on ties, a backward leaf takes I, then D, then diagonal.
+/// At distance one its predecessor is exact, so its row, column and path
+/// offset are identical. No traceback matrix or prefix/suffix rule is needed.
+pub fn leaf_edit(
+    query: &[u8],
+    span: &[u8],
+    pairs: &[EqualityPair],
+) -> (rust_edlib::EditOperation, usize) {
+    use rust_edlib::EditOperation::{Delete, Insert, Mismatch};
+
+    let mut row: Vec<_> = (0..=span.len())
+        .map(|j| (j, Delete, j.saturating_sub(1)))
+        .collect();
+    for (i, &a) in query.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = (i + 1, Insert, i);
+        for (j, &b) in span.iter().enumerate() {
+            let above = row[j + 1];
+            if !equal(a, b, pairs) {
+                diagonal = (diagonal.0 + 1, Mismatch, i);
+            }
+            row[j + 1] = [
+                (above.0 + 1, Insert, i),
+                (row[j].0 + 1, Delete, j),
+                diagonal,
+            ]
+            .into_iter()
+            .min_by_key(|cell| cell.0)
+            .unwrap();
+            diagonal = above;
+        }
+    }
+    let (distance, edit, index) = row[span.len()];
+    assert_eq!(distance, 1);
+    (edit, index)
+}
+
+/// First target length requiring a logical split for this one-edit shape.
+/// Charge the original block and column index, including platform padding.
+/// The leaf test is strict and uses the selected span, not the free flanks.
+pub const fn one_edit_split(edit: rust_edlib::EditOperation) -> usize {
+    use rust_edlib::EditOperation::*;
+    let mut n: usize = 1;
+    loop {
+        let m = match edit {
+            Insert => n + 1,
+            Delete => n - 1,
+            Mismatch => n,
+            Match => panic!("not an edit"),
+        };
+        let column =
+            m.div_ceil(64) * size_of::<(u64, u64, isize)>() + size_of::<(usize, Range<usize>)>();
+        if n * column >= 1024 * 1024 {
+            return n;
+        }
+        n += 1;
+    }
+}
+
 /// Full-target suffix scores, independent of search windows and cutoff.
 /// Index zero is the empty target prefix. Only nonempty targets have virtual
 /// ends. Use `Some(0)` to disable overhangs for ordinary endpoint streams.

@@ -304,6 +304,15 @@ pub(crate) fn find_global<O: Output>(
     let seq = Sequence::new(target);
     let mut blocks = profile.scratch()?;
     let recover = |d, profile| {
+        if d == 1 {
+            // Resolve the edit while custom masks are available, but don't
+            // keep the scoring profile live alongside a full unit path.
+            let edit = one_edit(query, target, (!pairs.is_empty()).then_some(&profile));
+            drop(profile);
+            let mut output = buffer(d)?;
+            edit.append(&mut output)?;
+            return Ok(Some((d, output)));
+        }
         let mut output = buffer(d)?;
         append_alignment(
             query,
@@ -417,7 +426,9 @@ pub(crate) fn find_global<O: Output>(
         return recover(d, profile);
     }
     let mut cuts = cuts.unwrap();
-    if cuts.is_empty() {
+    // No saved trace: one edit can reproduce the cuts without a reverse sweep.
+    if d == 1 || cuts.is_empty() {
+        drop(cuts);
         drop(blocks);
         return recover(d, profile);
     }
@@ -502,6 +513,83 @@ impl<'a> Recovery<'a> {
     }
 }
 
+// Compare a query prefix against the same number of target bytes. Even when
+// scanning backward the profile is forward, indexed by the original query row.
+fn matching_end<const REVERSE: bool>(
+    query: &[u8],
+    target: &[u8],
+    masks: Option<&Profile>,
+) -> usize {
+    let len = query.len().min(target.len());
+    let matched = if let Some(profile) = masks {
+        let equal = |&i: &usize| profile.matches(i, target[i]);
+        if REVERSE {
+            (0..len).rev().take_while(equal).count()
+        } else {
+            (0..len).take_while(equal).count()
+        }
+    } else {
+        crate::aligner::global::common_end::<REVERSE>(query, target)
+    };
+    count!(direct_bytes: (matched + 1).min(len));
+    matched
+}
+
+struct OneEdit {
+    op: EditOperation,
+    before: usize,
+    after: usize,
+}
+
+impl OneEdit {
+    fn append(self, output: &mut impl Output) -> Result<(), AlignError> {
+        output.append_run(0, EditOperation::Match, self.before)?;
+        output.append_step(0, self.op)?;
+        output.append_run(0, EditOperation::Match, self.after)
+    }
+}
+
+// Exactly one edit. The equal-length mismatch is unique. For a gap, the
+// unshifted prefix must match before it and the shifted suffix after it.
+// Thus the prefix length is the rightmost valid gap, preferred by backward
+// leaf traceback. An insertion also keeps that choice across splits: at
+// column h the smaller row h (gap still to come) wins over h+1.
+fn one_edit(query: &[u8], target: &[u8], masks: Option<&Profile>) -> OneEdit {
+    count!(direct_tracebacks: 1);
+    let (m, n) = (query.len(), target.len());
+    let edit = |op, before| OneEdit {
+        op,
+        before,
+        after: m.max(n) - before - 1,
+    };
+    let last = matching_end::<false>(query, target, masks);
+    if m == n {
+        return edit(EditOperation::Mismatch, last);
+    }
+    if m > n {
+        return edit(EditOperation::Insert, last);
+    }
+    if trace_fits(m.div_ceil(WORD_BITS), n) {
+        return edit(EditOperation::Delete, last);
+    }
+
+    // Deletion instead prefers row h-1 over h, so follow the leaf containing
+    // the FIRST valid gap. The suffix beyond `last` is already known to match.
+    // A child containing the deletion always has one fewer row than columns.
+    let shift = matching_end::<true>(&query[..last], &target[1..][..last], masks);
+    let first = last - shift;
+    let (mut start, mut end) = (0, n);
+    while !trace_fits((end - start - 1).div_ceil(WORD_BITS), end - start) {
+        let middle = start + (end - start) / 2;
+        if first < middle {
+            end = middle;
+        } else {
+            start = middle;
+        }
+    }
+    edit(EditOperation::Delete, last.min(end - 1))
+}
+
 /// `profile`, when present, is the forward profile of exactly `query` and
 /// `recovery.pairs`. It is consumed here, before either recursive child.
 fn append_alignment<O: Output>(
@@ -523,12 +611,24 @@ fn append_alignment<O: Output>(
         return output.append_run(0, EditOperation::Match, query.len());
     }
 
+    if distance == 1 {
+        let masks = match (recovery.pairs, profile) {
+            ([], _) => None,
+            (_, Some(profile)) => Some(profile),
+            (pairs, None) => Some(Profile::new(Sequence::new(query), pairs)?),
+        };
+        let edit = one_edit(query, target, masks.as_ref());
+        drop(masks);
+        return edit.append(output);
+    }
+
     let blocks = (query.len() - 1) / WORD_BITS + 1;
     // A one-column matrix cannot be divided further. Its trace is linear in
     // the query even when it exceeds the usual small-trace memory threshold.
     let fits = trace_fits(blocks, target.len());
     if fits || target.len() == 1 {
-        count!(recomputed_columns: target.len());
+        #[cfg(edlib_counters)]
+        let _phase = crate::counters::Phase::Replay.start();
         let profile = match profile {
             Some(profile) => profile,
             None => Profile::new(Sequence::new(query), recovery.pairs)?,
@@ -664,7 +764,8 @@ fn split(
         None => Profile::new(Sequence::new(query), pairs)?,
     };
     let middle = target.len() / 2;
-    count!(recomputed_columns: target.len());
+    #[cfg(edlib_counters)]
+    let _phase = crate::counters::Phase::Split.start();
     // Keep the full target length: pruning depends on the far endpoint.
     // Even one-word split passes retain their column for split_rows.
     let mut forward_blocks = crate::kernel::buffer(profile.blocks)?;

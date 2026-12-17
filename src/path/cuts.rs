@@ -126,6 +126,7 @@ impl Cuts {
                 }
             }
             history.extend_from_slice(band.blocks);
+            count!(checkpoint_writes: 1, checkpoint_write_bytes: size_of_val(band.blocks));
             self.sites[i].state = State::Band {
                 first: band.first,
                 range: start..needed,
@@ -152,7 +153,8 @@ impl Cuts {
         };
         let (m, n) = (query.len(), target.len());
         let stop = n - first.column;
-        count!(recomputed_columns: stop);
+        #[cfg(edlib_counters)]
+        let _phase = crate::counters::Phase::Replay.start();
         let profile = Profile::new(Sequence::reversed(query), pairs)?;
         // Request just the split sites, in reverse traversal order.
         let next = n - self.sites.last().unwrap().column;
@@ -215,7 +217,9 @@ impl Cuts {
     ) -> Result<(), AlignError> {
         let (m, n) = (query.len(), target.len());
         let blocks = m.div_ceil(WORD_BITS);
-        let needs_trace = m != 0 && n != 0 && d != 0;
+        // Direct recovery preserves the logical split ties even if a
+        // descendant cut was ambiguous during the reverse sweep.
+        let needs_trace = m != 0 && n != 0 && d > 1;
         if self.is_empty() || !needs_trace || n == 1 || trace_fits(blocks, n) {
             // Keep the original leaf/split boundary (it determines ties). If
             // its rectangle needs the remaining budget, relinquish unused cuts.

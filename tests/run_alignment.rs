@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/one_edit.rs"]
+mod one_edit;
 
 use common::{MODES, binary_strings, equal, limits, quadratic};
 use rust_edlib::{
@@ -100,6 +102,131 @@ fn one_optimal_path_for_all_modes_and_bounds() {
         target.extend([2, 2]);
         check(&query, &target, &pairs);
     }
+}
+
+#[test]
+fn one_edit_ties_at_logical_trace_splits() {
+    use EditOperation::{Delete, Insert};
+    use common::{Expected, one_edit_split};
+    use one_edit::ExpectedEdit;
+
+    let extra = [EqualityPair::new(0, 1), EqualityPair::new(1, 2)];
+    for edit in [Insert, Delete] {
+        let split = one_edit_split(edit);
+        // A deletion can cross at row h-1 or h (h = half the columns).
+        // Row h-1 wins, leaving the last gap of the leftmost leaf. Doubling
+        // the span puts that child itself on either side of the threshold.
+        // An insertion instead crosses at h or h+1, keeping the gap on the right.
+        for (n, deletion) in [
+            (split - 1, split - 4),
+            (split, split / 2 - 1),
+            (2 * (split - 1), split - 2),
+            (2 * split, split / 2 - 1),
+        ] {
+            let m = if edit == Insert { n + 1 } else { n - 1 };
+            let last = m.max(n) - 3;
+            for pairs in [&[][..], &extra] {
+                // Distinct two-byte guards force the full core even in Infix.
+                // In the custom case 0 and 2 both match 1 but not each other.
+                let mut query = vec![0; m];
+                let mut core = vec![u8::from(!pairs.is_empty()); n];
+                if !pairs.is_empty() {
+                    for byte in query.iter_mut().step_by(2) {
+                        *byte = 2;
+                    }
+                }
+                query[..2].copy_from_slice(b"AB");
+                query[m - 2..].copy_from_slice(b"YZ");
+                core[..2].copy_from_slice(b"AB");
+                core[n - 2..].copy_from_slice(b"YZ");
+                for mode in MODES {
+                    use AlignmentMode::*;
+                    // Leave literal insertion hits gap-only at k=1. For
+                    // deletions free flanks must not affect the leaf cutoff.
+                    let start = usize::from(edit == Delete && matches!(mode, Infix | Suffix));
+                    let mut target = vec![255; start];
+                    target.extend_from_slice(&core);
+                    if edit == Delete && matches!(mode, Prefix | Infix) {
+                        target.push(255);
+                    }
+                    let expected = Expected {
+                        distance: 1,
+                        starts: vec![start],
+                        ends: vec![(start + n) as isize - 1],
+                    };
+                    // Global can save a thin first trace without splitting.
+                    // A restrictive, nearly full-width band forces the cuts;
+                    // literal Global runs still trim the common prefix first.
+                    let k = if mode == Global { m.max(n) - 1 } else { 1 };
+                    for max_distance in [None, Some(k)] {
+                        let config = AlignConfig {
+                            mode,
+                            task: AlignmentTask::Path,
+                            max_distance,
+                            additional_equalities: pairs,
+                        };
+                        let unit = if edit == Insert || (mode == Global && max_distance.is_none()) {
+                            last
+                        } else {
+                            deletion
+                        };
+                        ExpectedEdit {
+                            op: edit,
+                            unit_at: unit,
+                            leaf_at: last,
+                        }
+                        .check(&query, &target, &config, &expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checkpoint_children_preserve_split_gap_and_coalesce_matches() {
+    // Every deletion position is optimal. The root sends the gap left;
+    // the ambiguous quarter cut must still pick the end of the first leaf.
+    let mut query = vec![b'A'; 4095];
+    query[4094] = b'B';
+    let target = vec![b'A'; 4096];
+    let config = AlignConfig {
+        mode: AlignmentMode::Global,
+        task: AlignmentTask::Path,
+        max_distance: Some(4095),
+        additional_equalities: &[],
+    };
+    #[cfg(edlib_counters)]
+    rust_edlib::counters::reset();
+    let report = align(&query, &target, &config).unwrap();
+    assert_eq!(report.edit_distance(), Some(2));
+    assert_eq!(
+        report
+            .cigar(rust_edlib::CigarFormat::Extended)
+            .unwrap()
+            .to_string(),
+        "1023=1D3071=1X"
+    );
+    #[cfg(edlib_counters)]
+    {
+        let work = rust_edlib::counters::snapshot();
+        assert!(work.checkpoints > 0);
+        assert_eq!(work.direct_tracebacks, 2);
+        assert_eq!(work.splits, 0);
+        assert_eq!(work.trace_bytes, 0);
+    }
+
+    // A nonliteral target exercises the same cuts in the coalesced API.
+    let pairs = [EqualityPair::new(b'A', b'a')];
+    let lower = vec![b'a'; target.len()];
+    let hit = align_runs(&query, &lower, config.mode, config.max_distance, &pairs)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hit.cigar(rust_edlib::CigarFormat::Extended).to_string(),
+        "1023=1D3071=1X"
+    );
+    replay(&query, &lower, &pairs, &hit);
 }
 
 #[test]
