@@ -99,7 +99,8 @@ fn sample(calls_per_repeat: usize, mut run: impl FnMut()) -> (usize, f64) {
 }
 
 #[cfg(edlib_counters)]
-type Work = [u64; if cfg!(edlib_start_counters) { 15 } else { 10 }];
+type Work =
+    [u64; 10 + 5 * cfg!(edlib_start_counters) as usize + 4 * cfg!(edlib_exact_counters) as usize];
 
 #[cfg(edlib_counters)]
 fn work() -> Work {
@@ -125,6 +126,14 @@ fn work() -> Work {
         c.start_reuses,
         #[cfg(edlib_start_counters)]
         c.start_uniform,
+        #[cfg(edlib_exact_counters)]
+        c.exact_continuations,
+        #[cfg(edlib_exact_counters)]
+        c.exact_windows,
+        #[cfg(edlib_exact_counters)]
+        c.exact_verify_bytes,
+        #[cfg(edlib_exact_counters)]
+        c.exact_fallbacks,
     ]
 }
 
@@ -135,6 +144,8 @@ fn print_work(totals: Work, #[cfg(edlib_schedule)] passes: Vec<(usize, bool, u64
     }
     #[cfg(not(edlib_start_counters))]
     print!("\t-\t-\t-\t-\t-");
+    #[cfg(not(edlib_exact_counters))]
+    print!("\t-\t-\t-\t-");
     print!("\t");
     #[cfg(edlib_schedule)]
     for (i, (k, hit, words)) in passes.into_iter().enumerate() {
@@ -1788,7 +1799,7 @@ fn main() {
     #[cfg(edlib_heap)]
     let columns = "allocs_per_call\tpeak_bytes\tretained_bytes_per_call";
     #[cfg(edlib_counters)]
-    let columns = "profiles\tattempts\tcolumns\twords\treverse_searches\ttrace_bytes\tcheckpoint_bytes\tcheckpoints\tcertified_cuts\trecomputed_columns\tstart_probes\tstart_bytes\tstart_mask_words\tstart_reuses\tstart_uniform\tpasses\tmean_words";
+    let columns = "profiles\tattempts\tcolumns\twords\treverse_searches\ttrace_bytes\tcheckpoint_bytes\tcheckpoints\tcertified_cuts\trecomputed_columns\tstart_probes\tstart_bytes\tstart_mask_words\tstart_reuses\tstart_uniform\texact_continuations\texact_windows\texact_verify_bytes\texact_fallbacks\tpasses\tmean_words";
     #[cfg(not(any(edlib_heap, edlib_counters)))]
     let columns = "calls_per_sample\tns_per_call";
     let mut args = std::env::args().skip(1);

@@ -51,22 +51,28 @@ fn check(query: &[u8], target: &[u8], pairs: &[EqualityPair]) {
                     None => Some(infix_locate(query, target).unwrap()),
                 };
                 assert_eq!(
-                    location.as_ref().map(|l| l.score),
-                    result.as_ref().map(|hit| hit.score)
+                    location.as_ref().map(|hit| (hit.score, &hit.target)),
+                    result.as_ref().map(|hit| (hit.score, &hit.target))
                 );
-                if let Some(hit) = location {
-                    assert_eq!(
-                        quadratic(query, &target[hit.target], AlignmentMode::Global, pairs)
-                            .distance,
-                        expected.distance
-                    );
-                }
             }
             let Some(alignment) = result else { continue };
             match mode {
                 AlignmentMode::Global => assert_eq!(alignment.target, 0..target.len()),
                 AlignmentMode::Prefix => assert_eq!(alignment.target.start, 0),
-                AlignmentMode::Infix => {}
+                AlignmentMode::Infix => {
+                    use rust_edlib::CigarFormat::{Extended, Standard};
+
+                    assert_eq!(alignment.target, expected.first_infix_span(query.len()));
+                    let path: Vec<_> = alignment
+                        .runs
+                        .iter()
+                        .flat_map(|run| std::iter::repeat_n(run.op as u8, run.len))
+                        .collect();
+                    for format in [Standard, Extended] {
+                        let cigar = alignment.cigar(format).to_string();
+                        common::check_cigar(&cigar, &path, format == Extended).unwrap();
+                    }
+                }
                 AlignmentMode::Suffix => {
                     assert_eq!(alignment.target, expected.starts[0]..target.len());
                 }

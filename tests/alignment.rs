@@ -30,13 +30,25 @@ fn check_tasks(
         let location = rust_edlib::locate(query, target, mode, limit, pairs).unwrap();
         assert_eq!(score, wanted, "{mode:?} limit={limit:?} pairs={pairs:?}");
         assert_eq!(location.as_ref().map(|hit| hit.score), wanted);
+        if mode == AlignmentMode::Infix {
+            let runs = rust_edlib::align_runs(query, target, mode, limit, pairs).unwrap();
+            assert_eq!(runs.as_ref().map(|hit| hit.score), wanted);
+            if let Some(hit) = runs {
+                assert_eq!(hit.target, expected.first_infix_span(query.len()));
+                replay_runs(query, target, pairs, &hit);
+            }
+            if pairs.is_empty() {
+                assert_eq!(
+                    location.map(|hit| hit.target),
+                    check_literal(query, target, mode, limit, expected)
+                );
+                continue;
+            }
+        }
         let Some(hit) = location else { continue };
         match mode {
-            AlignmentMode::Prefix | AlignmentMode::Infix if pairs.is_empty() => {
-                // Literal single hits can include the omitted empty prefix.
-                if mode == AlignmentMode::Prefix {
-                    assert_eq!(hit.target.start, 0);
-                }
+            AlignmentMode::Prefix if pairs.is_empty() => {
+                assert_eq!(hit.target.start, 0);
                 let span = &target[hit.target];
                 assert_eq!(
                     quadratic(query, span, AlignmentMode::Global, pairs).distance,
@@ -89,18 +101,52 @@ fn exhaustive_binary_inputs_all_modes_tasks_and_distance_bounds() {
 
 #[test]
 fn one_edit_infix_can_be_improved_by_an_overlapping_exact_match() {
+    check_infix(b"ACGT", b"ACGT", &[]);
+    check_infix(b"ACGT", b"ACGACGT", &[]);
+    check_infix(b"ACGT", b"ACGACGTACGT", &[]);
+    check_infix(b"A", b"xxAA", &[]);
+    check_infix(b"A", b"xx", &[]);
+
+    // T ~ N ~ G does not make ACGG exact. The first improvement is
+    // ACGN, not the later literal ACGT.
+    let pairs = [EqualityPair::new(b'T', b'N'), EqualityPair::new(b'N', b'G')];
+    check_infix(b"ACGT", b"ACGGACGNACGT", &pairs);
+
     for m in [2, 63, 64, 65, 128, 129] {
         let mut query = vec![b'A'; m];
         query[m - 1] = b'C';
         let prepared = rust_edlib::InfixQuery::new(&query).unwrap();
         let mut target = vec![b'A'; m + 3];
         for d in [1, 0] {
+            check_infix(&query, &target, &[]);
             assert_eq!(prepared.distance(&target), Ok(d));
             assert_eq!(
                 rust_edlib::infix_distance_at_most(&query, &target, 1),
                 Ok(Some(d))
             );
             target.push(b'C');
+        }
+    }
+}
+
+#[test]
+fn infix_indel_incumbents_keep_their_span_until_an_exact_improvement() {
+    for m in [63, 64, 65, 127, 128, 129] {
+        let query: Vec<_> = (0..m as u8).collect();
+        for extra in [false, true] {
+            let mut target = query.clone();
+            if extra {
+                target.insert(m / 2, 255);
+            } else {
+                target.remove(m / 2);
+            }
+            // A unique internal gap, then a tied occurrence and finally an
+            // exact improvement at the last possible end.
+            target.push(254);
+            target.extend_from_within(..);
+            check_infix(&query, &target, &[]);
+            target.extend_from_slice(&query);
+            check_infix(&query, &target, &[]);
         }
     }
 }
@@ -127,6 +173,7 @@ fn exact_infix_keeps_the_first_overlap_after_repeated_near_misses() {
                 if hits != 0 {
                     target.extend_from_slice(&query[m - shift..]);
                 }
+                check_infix(query, &target, &[]);
                 let first = target.windows(m).position(|window| window == query);
                 let exact = first.map(|_| 0);
                 assert_eq!(infix_distance_at_most(query, &target, 0), Ok(exact));
@@ -156,8 +203,12 @@ fn exact_infix_tracks_shifting_mismatches_between_identical_flanks() {
         let mut t = vec![b'A'; 130];
         t[24] = 0;
         t[89] = 0;
+        // Shifting interior mismatches exhaust the comparison budget
+        // even when starting from the first one-edit end.
+        check_infix(&query, &t, &[]);
         assert_eq!(infix_locate_at_most(&query, &t, 0), Ok(None));
         t.extend(query);
+        check_infix(&query, &t, &[]);
         let start = if marker == b'A' { 90 } else { 130 };
         assert_eq!(
             infix_locate_at_most(&query, &t, 0),
@@ -174,6 +225,29 @@ fn one_byte_infix_keeps_all_direct_matches_across_runs() {
     let pairs = [EqualityPair::new(b'A', b'B'), EqualityPair::new(b'B', b'C')];
     exercise(b"A", b"CCBAAACBBCA", &pairs);
     exercise(b"A", b"CCCC", &pairs);
+}
+
+#[cfg(edlib_counters)]
+#[test]
+fn one_byte_scoring_counts_membership_scans_separately_from_exact_windows() {
+    use rust_edlib::{InfixQuery, counters, infix_distance, infix_distance_at_most};
+
+    let query = b"A";
+    let prepared = InfixQuery::new(query).unwrap();
+    let miss = [b'x'; 2_048];
+    counters::reset();
+    assert_eq!(infix_distance(query, &miss), Ok(1));
+    assert_eq!(counters::snapshot().exact_verify_bytes, miss.len() as u64);
+
+    counters::reset();
+    assert_eq!(prepared.distance_at_most(b"xAxx", 1), Ok(Some(0)));
+    let work = counters::snapshot();
+    assert_eq!((work.exact_windows, work.exact_verify_bytes), (0, 4));
+
+    counters::reset();
+    assert_eq!(infix_distance_at_most(query, b"xAxx", 0), Ok(Some(0)));
+    let work = counters::snapshot();
+    assert_eq!((work.exact_windows, work.exact_verify_bytes), (2, 0));
 }
 
 #[test]
@@ -781,6 +855,7 @@ fn unbounded_infix_recovers_an_early_optimum_after_a_narrow_band_miss() {
     target.extend([b'a'; 145]);
     // The first run costs 97 deletions, the last costs 112. A wider pass
     // must reconsider the first run, not resume at the end of the target.
+    check_infix(&query, &target, &[]);
     assert_eq!(infix_distance(&query, &target), Ok(97));
     assert_eq!(
         infix_distance_at_most(&query, &target, usize::MAX),
@@ -910,7 +985,9 @@ fn infix_exact_and_disjoint_ties_cross_whole_words() {
     // A !~ x: d=m, including ends beyond m where the earliest start moves.
     // Only the whole-word queries omit the initial empty boundary.
     for m in [64, 65, 128, 129] {
-        check_infix(&vec![b'A'; m], &[b'x'; 263], &pairs);
+        let query = vec![b'A'; m];
+        check_infix(&query, &[b'x'; 263], &[]);
+        check_infix(&query, &[b'x'; 263], &pairs);
     }
 }
 
@@ -927,6 +1004,17 @@ fn exhaustive_infix_starts_across_overlapping_windows() {
                 ..Default::default()
             };
             let expected = quadratic(&query, target, config.mode, &[]);
+            // A prefix ending at the first one-edit hit exposes the
+            // incumbent even when the full search replaces it with an exact hit.
+            if expected.distance == 0 && !query.is_empty() {
+                let end = endpoint_scores(&query, target, &[], 0.0, Some(0))
+                    .into_iter()
+                    .position(|d| d == 1)
+                    .unwrap();
+                let hit = rust_edlib::infix_locate(&query, &target[..end]).unwrap();
+                assert_eq!((hit.score, hit.target.end), (1, end));
+            }
+            check_literal(&query, target, config.mode, Some(1), &expected);
             let result = align(&query, target, &config).unwrap();
             assert_snapshot(
                 &query,

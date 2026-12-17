@@ -31,6 +31,9 @@ fn check(
         let result = align(q, t, &config).unwrap();
         assert_snapshot(q, t, &config, expected, &Snapshot::capture(&result));
     }
+    if mode == Infix && pairs.is_empty() {
+        return check_infix(q, t, expected, limit);
+    }
 
     // Run traceback may choose a different optimum from unit traceback.
     let d = expected.distance;
@@ -63,6 +66,16 @@ fn check(
             );
             check_runs(probe.align_runs(limit).unwrap());
         }
+    }
+}
+
+fn check_infix(q: &[u8], t: &[u8], expected: &Expected, limit: Option<usize>) {
+    let first = check_literal(q, t, Infix, limit, expected);
+    let runs = align_runs(q, t, Infix, limit, &[]).unwrap();
+    assert_eq!(runs.as_ref().map(|hit| &hit.target), first.as_ref());
+    if let Some(hit) = runs {
+        assert_eq!(hit.score, expected.distance);
+        replay_runs(q, t, &[], &hit);
     }
 }
 
@@ -174,6 +187,53 @@ fn repeats(shape: u8, flags: u8, motif: &[u8]) {
     check(&q, &t, Infix, pairs, &expected, limit, 0);
 }
 
+// I, shape, flags, motif. An exact copy completes its own one-short
+// prefix, overlaps an edited period, or follows a whole edited copy.
+// In the last two layouts, test the first of tied exact or one-edit hits.
+fn improvements(shape: u8, flags: u8, motif: &[u8]) {
+    let lengths = [
+        1, 2, 7, 8, 15, 16, 17, 31, 32, 63, 64, 65, 95, 127, 128, 129,
+    ];
+    let m = lengths[usize::from(shape & 15)];
+    let pad = usize::from(shape >> 4);
+    let layout = flags & 3;
+    let near = match layout {
+        0 => 0,
+        1 => motif.len().min(m),
+        _ => m,
+    };
+    let gap = if layout < 2 {
+        0
+    } else {
+        usize::from(flags >> 6)
+    };
+    let q: Vec<_> = motif.iter().map(|&b| b.min(254)).cycle().take(m).collect();
+    let mut t = Vec::with_capacity(pad + near + gap + m + usize::from(layout == 2) * m);
+    t.resize(pad, 255);
+    if near != 0 {
+        t.extend_from_slice(&q[..near]);
+        t[pad + usize::from(motif[0]) % near] = 255;
+        t.resize(t.len() + gap, 255);
+    }
+    if layout == 3 {
+        t.extend_from_within(pad..pad + m);
+    } else {
+        t.extend_from_slice(&q);
+        if layout == 2 {
+            t.extend_from_slice(&q);
+        }
+    }
+
+    let limit = match (flags >> 2) & 3 {
+        0 => None,
+        1 => Some(1),
+        2 => Some(0),
+        _ => Some(usize::MAX),
+    };
+    let expected = quadratic(&q, &t, Infix, &[]);
+    check_infix(&q, &t, &expected, limit);
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some(input) = Input::parse(data) else {
         return;
@@ -184,16 +244,15 @@ fuzz_target!(|data: &[u8]| {
     let limit = input.cutoff(expected.distance);
     check(q, t, mode, pairs, &expected, limit, input.limit);
 
-    if let [b'R', shape, flags, motif @ ..] = data
+    if let &[tag, shape, flags, ref motif @ ..] = data
         && !motif.is_empty()
     {
-        repeats(*shape, *flags, motif);
-    }
-
-    if let [b'W', shape, flags, motif @ ..] = data
-        && !motif.is_empty()
-    {
-        wide(*shape, *flags, motif);
+        match tag {
+            b'I' => improvements(shape, flags, motif),
+            b'R' => repeats(shape, flags, motif),
+            b'W' => wide(shape, flags, motif),
+            _ => {}
+        }
     }
 
     // Exercise long moving bands without quadratic reference work. Every 255

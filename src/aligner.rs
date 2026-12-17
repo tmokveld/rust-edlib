@@ -934,36 +934,60 @@ fn semiglobal_location(
         return Ok(span.map(|target| Location { score: 0, target }));
     }
     checked_extent(mode, m, n, budget.ceiling())?;
-    let sequence = if suffix {
-        Sequence::reversed(query)
-    } else {
-        Sequence::new(query)
-    };
-    let profile = Profile::new(sequence, additional_equalities)?;
-    let mut blocks = profile.scratch()?;
-    let custom_location =
-        matches!(placement, Placement::Locate) && !additional_equalities.is_empty();
-    let hit = budget.doubling(m, |k| {
-        if suffix {
-            let window = target.iter().rev().take(anchored_extent(m, n, k)).copied();
-            kernel::anchored_last(&profile, window, k, &mut blocks)
-        } else {
-            let end = if infix { n } else { anchored_extent(m, n, k) };
-            let window = target[..end].iter().copied();
-            if !infix && custom_location {
-                kernel::anchored_last(&profile, window, k, &mut blocks)
-            } else {
-                kernel::semiglobal_first(&profile, window, k, infix, 0, &mut blocks)
-            }
+    let locate = matches!(placement, Placement::Locate);
+    let custom_location = locate && !additional_equalities.is_empty();
+    let literal_infix = infix && additional_equalities.is_empty();
+    if literal_infix && m > 1 && n >= m {
+        // An exact prefix is already the first possible exact end.
+        count!(exact_windows: 1, exact_verify_bytes: m);
+        if target.starts_with(query) {
+            return Ok(Some(Location {
+                score: 0,
+                target: 0..m,
+            }));
         }
-    });
+    }
+    let mut blocks;
+    let hit = if literal_infix && (m == 1 || (locate && m <= crate::word::WIDTH)) {
+        // Nontrivial run traceback reuses the profile built below.
+        blocks = Vec::new();
+        infix::short_literal::<true>(query, target, budget)
+    } else {
+        let sequence = if suffix {
+            Sequence::reversed(query)
+        } else {
+            Sequence::new(query)
+        };
+        let profile = Profile::new(sequence, additional_equalities)?;
+        blocks = profile.scratch()?;
+        let hit = budget.doubling(m, |k| {
+            if suffix {
+                let window = target.iter().rev().take(anchored_extent(m, n, k)).copied();
+                kernel::anchored_last(&profile, window, k, &mut blocks)
+            } else if literal_infix {
+                infix::first_literal(query, target, &profile, k, &mut blocks)
+            } else {
+                let end = if infix { n } else { anchored_extent(m, n, k) };
+                let window = target[..end].iter().copied();
+                if !infix && custom_location {
+                    kernel::anchored_last(&profile, window, k, &mut blocks)
+                } else {
+                    kernel::semiglobal_first(&profile, window, k, infix, 0, &mut blocks)
+                }
+            }
+        });
+        if let (Placement::Runs(slot), Some((score, end))) = (placement, hit)
+            && !suffix
+            && score != 0
+            && end != 0
+        {
+            *slot = Some(profile);
+        }
+        hit
+    };
     let Some((score, consumed)) = hit else {
         return Ok(None);
     };
-    match placement {
-        Placement::Runs(slot) if !suffix && score != 0 && consumed != 0 => *slot = Some(profile),
-        _ => drop(profile),
-    }
     let span = if suffix {
         n - consumed..n
     } else if infix {
@@ -974,13 +998,12 @@ fn semiglobal_location(
         } else {
             consumed
         };
-        let start = infix::start(
-            query,
-            &target[..consumed],
-            additional_equalities,
-            score,
-            &mut blocks,
-        )?;
+        let prefix = &target[..consumed];
+        let start = if literal_infix && score == 1 {
+            infix::one_edit_start(query, prefix)
+        } else {
+            infix::start(query, prefix, additional_equalities, score, &mut blocks)?
+        };
         start..consumed
     } else {
         0..consumed

@@ -199,14 +199,14 @@ pub(super) fn score(
             return Ok(find_exact(query, target).map(|_| 0));
         }
         if let [byte] = query {
+            count!(exact_verify_bytes: n);
             return Ok(Some(usize::from(!target.contains(byte))));
         }
         if budget.gap_only() {
             return global::distance_at_most(query, target, k);
         }
         if prepared.is_none() && m <= word::WIDTH {
-            let hit = attempt!(budget.ceiling(), word::infix(query, target, k));
-            return Ok(hit.map(|(score, end)| finish_literal(query, target, score, end)));
+            return Ok(short_literal::<false>(query, target, budget).map(|hit| hit.0));
         }
     }
     let owned;
@@ -233,25 +233,85 @@ pub(super) fn score_profile(
     let empty = budget.cutoff.is_none().then_some(m);
     let mut blocks = profile.scratch()?;
     let hit = budget.doubling(m - 1, |k| {
-        let bytes = target.iter().copied();
-        let Some(query) = literal_query else {
-            return kernel::semiglobal(profile, bytes, k, true, &mut blocks);
-        };
-        let (score, end) = kernel::semiglobal_first(profile, bytes, k, true, 1, &mut blocks)?;
-        Some(finish_literal(query, target, score, end))
+        if let Some(query) = literal_query {
+            first_literal(query, target, profile, k, &mut blocks).map(|hit| hit.0)
+        } else {
+            kernel::semiglobal(profile, target.iter().copied(), k, true, &mut blocks)
+        }
     });
     Ok(hit.or(empty))
 }
 
-// Only an exact match can improve on one edit. The first unexamined
-// end is end + 1, so retain the preceding m - 1 bytes for overlaps.
 #[inline]
-fn finish_literal(query: &[u8], target: &[u8], score: usize, end: usize) -> usize {
-    let m = query.len();
-    if score == 1 && end < target.len() && find_exact(query, &target[end + 1 - m..]).is_some() {
-        0
+pub(super) fn short_literal<const LOCATE: bool>(
+    query: &[u8],
+    target: &[u8],
+    budget: Budget,
+) -> Option<(usize, usize)> {
+    let k = budget.ceiling();
+    let (score, end) = if query.len() == 1 {
+        (1, 0) // The empty prefix already costs one.
     } else {
-        score
+        attempt!(k, word::infix::<LOCATE>(query, target, k))?
+    };
+    Some(finish_literal(query, target, score, end))
+}
+
+/// First optimal literal score and exclusive end within this pass's bound.
+#[inline]
+pub(super) fn first_literal(
+    query: &[u8],
+    target: &[u8],
+    profile: &Profile,
+    k: usize,
+    blocks: &mut Vec<Block>,
+) -> Option<(usize, usize)> {
+    let bytes = target.iter().copied();
+    let (score, end) = kernel::semiglobal_first(profile, bytes, k, true, 1, blocks)?;
+    Some(finish_literal(query, target, score, end))
+}
+
+// Only an exact match can improve on one edit. That hit consumed at least
+// m - 1 bytes, so the first unchecked length-m window ends at end + 1.
+// Keep the overlap, and keep the original end if later hits merely tie.
+// Inline so score-only callers discard the absolute endpoint calculation.
+#[inline(always)]
+fn finish_literal(query: &[u8], target: &[u8], score: usize, end: usize) -> (usize, usize) {
+    if score == 1 && end < target.len() {
+        count!(exact_continuations: 1);
+        if let Some(offset) = find_exact(query, &target[end + 1 - query.len()..]) {
+            return (0, end + 1 + offset);
+        }
+    }
+    (score, end)
+}
+
+/// Earliest start for a literal end known to cost exactly one edit.
+pub(super) fn one_edit_start(query: &[u8], prefix: &[u8]) -> usize {
+    let Some(base) = prefix.len().checked_sub(query.len()) else {
+        return 0; // The minimum length m - 1 already uses the whole prefix.
+    };
+    // Strip the common suffix. A skipped target byte can always slide
+    // left through matching bytes, so try skipping at the last mismatch.
+    let window = &prefix[base..];
+    let i = query
+        .iter()
+        .zip(window)
+        .rposition(|(a, b)| a != b)
+        .expect("a one-edit end cannot be exact");
+    count!(start_bytes: query.len() - i);
+    // Check longest first: m + 1 (skip), m (substitute), otherwise m - 1.
+    if base != 0 {
+        count!(start_bytes: i + 1);
+        if prefix[base - 1..base + i] == query[..=i] {
+            return base - 1;
+        }
+    }
+    count!(start_bytes: i);
+    if window[..i] == query[..i] {
+        base
+    } else {
+        base + 1
     }
 }
 
@@ -427,10 +487,27 @@ pub(super) fn find_exact(query: &[u8], target: &[u8]) -> Option<usize> {
     let m = query.len();
     debug_assert!(m > 0 && m <= target.len());
     if let [byte] = query {
-        return target.iter().position(|b| b == byte);
+        return target.iter().position(|b| {
+            count!(exact_windows: 1);
+            b == byte
+        });
     }
     if m < EDGE {
-        return target.windows(m).position(|window| window == query);
+        // Two (possibly overlapping) fixed-width comparisons cover the
+        // window, without a variable-length comparison at every offset.
+        fn small<const N: usize>(query: &[u8], target: &[u8]) -> Option<usize> {
+            let first = &query[..N];
+            let last = &query[query.len() - N..];
+            target.windows(query.len()).position(|window| {
+                count!(exact_windows: 1);
+                &window[..N] == first && &window[window.len() - N..] == last
+            })
+        }
+        return if m < 4 {
+            small::<2>(query, target)
+        } else {
+            small::<4>(query, target)
+        };
     }
 
     // Filter both ends before charging for a full comparison. Allow a near
@@ -440,6 +517,7 @@ pub(super) fn find_exact(query: &[u8], target: &[u8]) -> Option<usize> {
     let mut budget = target.len() + m;
     let mut probe = 0;
     for (start, window) in target.windows(m).enumerate() {
+        count!(exact_windows: 1);
         if window.first_chunk::<EDGE>() != first
             || window.last_chunk::<EDGE>() != last
             || window[probe] != query[probe]
@@ -449,6 +527,7 @@ pub(super) fn find_exact(query: &[u8], target: &[u8]) -> Option<usize> {
         if budget < m {
             return two_way(query, target, start);
         }
+        count!(exact_verify_bytes: m.saturating_sub(2 * EDGE));
         if m <= 2 * EDGE || window[EDGE..m - EDGE] == query[EDGE..m - EDGE] {
             return Some(start);
         }
@@ -460,6 +539,7 @@ pub(super) fn find_exact(query: &[u8], target: &[u8]) -> Option<usize> {
                 .zip(&query[EDGE..])
                 .position(|(a, b)| a != b)
                 .unwrap();
+        count!(exact_verify_bytes: probe - EDGE + 1);
         budget -= m;
     }
     None
@@ -468,6 +548,7 @@ pub(super) fn find_exact(query: &[u8], target: &[u8]) -> Option<usize> {
 // Crochemore–Perrin Two-Way search, starting at the first unchecked window.
 // The later of the two maximal suffixes gives the critical split.
 fn two_way(query: &[u8], target: &[u8], mut start: usize) -> Option<usize> {
+    count!(exact_fallbacks: 1);
     let m = query.len();
     let (split, period) = maximal_suffix(query, false).max(maximal_suffix(query, true));
     let (shift, overlap) = if query[..split] == query[period..period + split] {
@@ -486,6 +567,11 @@ fn two_way(query: &[u8], target: &[u8], mut start: usize) -> Option<usize> {
         while i < m && window[i] == query[i] {
             i += 1;
         }
+        count!(
+            exact_windows: 1,
+            exact_verify_bytes: i - split.max(known) + usize::from(i < m)
+                + if i == m { split.saturating_sub(known) } else { 0 },
+        );
         if i < m {
             start += i - split + 1;
             known = 0;

@@ -131,6 +131,9 @@ build_driver() {
     if [ "$mode" = counters ] && grep -q 'pub start_probes:' "$src/src/counters.rs"; then
         set -- "$@" --cfg edlib_start_counters
     fi
+    if [ "$mode" = counters ] && grep -q 'pub exact_windows:' "$src/src/counters.rs"; then
+        set -- "$@" --cfg edlib_exact_counters
+    fi
     build "$@" tools/controls.rs --extern "rust_edlib=$lib" -o "$scratch/run$id"
 }
 

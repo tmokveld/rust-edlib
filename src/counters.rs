@@ -17,6 +17,15 @@ pub struct Counts {
     pub words: u64,
     /// Reverse searches for infix starts, not suffix searches or traceback.
     pub reverse_searches: u64,
+    /// Literal searches for an improvement after finding one edit.
+    pub exact_continuations: u64,
+    /// Explicit literal search windows, including Two-Way iterations but not `contains`.
+    pub exact_windows: u64,
+    /// Bytes offered beyond fixed-size filters, including prefix probes and
+    /// the whole slice passed to `contains` even when it finds an early match.
+    pub exact_verify_bytes: u64,
+    /// Literal searches that exhausted the comparison budget.
+    pub exact_fallbacks: u64,
     /// Candidate window comparisons, including failed probes.
     pub start_probes: u64,
     /// Bytes offered to slice comparisons or inspected individually during recovery.

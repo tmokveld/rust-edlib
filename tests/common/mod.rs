@@ -26,6 +26,18 @@ pub struct Expected {
     pub starts: Vec<usize>,
 }
 
+impl Expected {
+    /// Literal locate and all run traces consider the origin even when a
+    /// full-word query omits it from the reported ends. It costs exactly m.
+    pub fn first_infix_span(&self, m: usize) -> Range<usize> {
+        if self.distance == m {
+            0..0
+        } else {
+            self.starts[0]..(self.ends[0] + 1) as usize
+        }
+    }
+}
+
 pub fn equal(a: u8, b: u8, pairs: &[EqualityPair]) -> bool {
     a == b
         || pairs
@@ -124,8 +136,8 @@ pub fn endpoint_scores(
     ends
 }
 
-/// Check the score-only and single-location APIs. Tied spans need not agree
-/// with the first reported end, so score the returned span independently.
+/// Check the score-only and single-location APIs, including the selected
+/// infix end and its earliest start, not just the cost of an arbitrary tie.
 pub fn check_literal(
     q: &[u8],
     t: &[u8],
@@ -161,7 +173,11 @@ pub fn check_literal(
     match mode {
         Prefix => assert_eq!(span.start, 0),
         Suffix => assert_eq!(span, expected.starts[0]..t.len()),
-        _ => (),
+        Infix => {
+            assert_eq!(span, expected.first_infix_span(q.len()));
+            return Some(span);
+        }
+        Global => unreachable!(),
     }
     assert_eq!(quadratic(q, &t[span.clone()], Global, &[]).distance, d);
     Some(span)

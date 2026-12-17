@@ -1383,7 +1383,7 @@ pub(crate) fn semiglobal_all(
 }
 
 /// First improving end at or below `stop_at`, or the first optimal end
-/// if no such improvement occurs. Locations always require `stop_at = 0`.
+/// if no such improvement occurs. A nonzero stop needs a continuation.
 pub(crate) fn semiglobal_first(
     profile: &Profile,
     target: impl Iterator<Item = u8>,
