@@ -17,6 +17,16 @@ pub struct Counts {
     pub words: u64,
     /// Reverse searches for infix starts, not suffix searches or traceback.
     pub reverse_searches: u64,
+    /// Candidate window comparisons, including failed probes.
+    pub start_probes: u64,
+    /// Bytes offered to slice comparisons or inspected individually during recovery.
+    pub start_bytes: u64,
+    /// Mask words offered for comparison of distinct target symbols.
+    pub start_mask_words: u64,
+    /// Starts copied at a verified shift.
+    pub start_reuses: u64,
+    /// Starts resolved by a uniform query's matching runs.
+    pub start_uniform: u64,
     /// Trace payload written, including column ranges but excluding spare capacity.
     pub trace_bytes: u64,
     /// Block payload retained for the reverse checkpoint sweep.

@@ -99,7 +99,10 @@ fn sample(calls_per_repeat: usize, mut run: impl FnMut()) -> (usize, f64) {
 }
 
 #[cfg(edlib_counters)]
-fn work() -> [u64; 10] {
+type Work = [u64; if cfg!(edlib_start_counters) { 15 } else { 10 }];
+
+#[cfg(edlib_counters)]
+fn work() -> Work {
     let c = rust_edlib::counters::snapshot();
     [
         c.profiles,
@@ -112,14 +115,26 @@ fn work() -> [u64; 10] {
         c.checkpoints,
         c.certified_cuts,
         c.recomputed_columns,
+        #[cfg(edlib_start_counters)]
+        c.start_probes,
+        #[cfg(edlib_start_counters)]
+        c.start_bytes,
+        #[cfg(edlib_start_counters)]
+        c.start_mask_words,
+        #[cfg(edlib_start_counters)]
+        c.start_reuses,
+        #[cfg(edlib_start_counters)]
+        c.start_uniform,
     ]
 }
 
 #[cfg(edlib_counters)]
-fn print_work(totals: [u64; 10], #[cfg(edlib_schedule)] passes: Vec<(usize, bool, u64)>) {
+fn print_work(totals: Work, #[cfg(edlib_schedule)] passes: Vec<(usize, bool, u64)>) {
     for total in &totals {
         print!("\t{total}");
     }
+    #[cfg(not(edlib_start_counters))]
+    print!("\t-\t-\t-\t-\t-");
     print!("\t");
     #[cfg(edlib_schedule)]
     for (i, (k, hit, words)) in passes.into_iter().enumerate() {
@@ -183,7 +198,7 @@ impl Case<'_> {
         #[cfg(edlib_heap)]
         let mut retained = 0;
         #[cfg(edlib_counters)]
-        let mut totals = [0u64; 10];
+        let mut totals = Work::default();
         #[cfg(edlib_counters)]
         {
             totals[0] = rust_edlib::counters::snapshot().profiles;
@@ -523,6 +538,7 @@ fn ties(n: usize) {
         d: 64,
     };
     word.alignment(Infix, Locations, 1, None); // Edlib omits zero for whole words
+    alias_ties(n / 4);
     let flat = Case {
         name: "plateau",
         q: b"A",
@@ -540,6 +556,45 @@ fn ties(n: usize) {
     };
     late.alignment(Infix, Distance, bs.len(), None);
     late.alignment(Infix, Locations, bs.len(), None);
+}
+
+// A and a have equal query masks. N also matches C but occurs too
+// early for an exact hit. Every shifted full window then fails to match.
+fn alias_ties(m: usize) {
+    let mut q = vec![b'A'; m];
+    q[m - 1] = b'C';
+    let mut t = b"Aa".repeat(3 * m / 4);
+    let config = AlignConfig {
+        mode: Infix,
+        task: Locations,
+        max_distance: Some(1),
+        additional_equalities: &[
+            EqualityPair::new(b'A', b'a'),
+            EqualityPair::new(b'A', b'N'),
+            EqualityPair::new(b'C', b'N'),
+        ],
+    };
+    for (name, marker) in [("alias-clean", b'A'), ("alias-break", b'N')] {
+        t[m - 2] = marker;
+        Case {
+            name,
+            q: &q,
+            targets: &[&t],
+            d: 1,
+        }
+        .measure(
+            "locations",
+            config.max_distance,
+            |q, t| align(q, t, &config).unwrap(),
+            |a, t, hash| {
+                let spans = (m - 1..=t.len()).map(|end| end.saturating_sub(m)..end);
+                assert!(a.locations().unwrap().eq(spans));
+                a.end_locations().hash(hash);
+                a.start_locations().hash(hash);
+                (a.edit_distance(), a.end_locations().len())
+            },
+        );
+    }
 }
 
 fn reuse(q: &[u8]) {
@@ -1733,7 +1788,7 @@ fn main() {
     #[cfg(edlib_heap)]
     let columns = "allocs_per_call\tpeak_bytes\tretained_bytes_per_call";
     #[cfg(edlib_counters)]
-    let columns = "profiles\tattempts\tcolumns\twords\treverse_searches\ttrace_bytes\tcheckpoint_bytes\tcheckpoints\tcertified_cuts\trecomputed_columns\tpasses\tmean_words";
+    let columns = "profiles\tattempts\tcolumns\twords\treverse_searches\ttrace_bytes\tcheckpoint_bytes\tcheckpoints\tcertified_cuts\trecomputed_columns\tstart_probes\tstart_bytes\tstart_mask_words\tstart_reuses\tstart_uniform\tpasses\tmean_words";
     #[cfg(not(any(edlib_heap, edlib_counters)))]
     let columns = "calls_per_sample\tns_per_call";
     let mut args = std::env::args().skip(1);

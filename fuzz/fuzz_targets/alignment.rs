@@ -136,6 +136,44 @@ fn wide(shape: u8, flags: u8, motif: &[u8]) {
     check_markers(&a, &b, pairs, distance, k, distance);
 }
 
+// R, shape, flags, motif. Reserve three symbols outside the motif so
+// mutations can change the winning phases without erasing every edit.
+fn repeats(shape: u8, flags: u8, motif: &[u8]) {
+    let m = [7, 15, 31, 63, 64, 65, 127, 129][usize::from(shape & 7)];
+    let pattern = motif.iter().take(31).map(|b| b & 3).cycle();
+    let mut t: Vec<_> = pattern.take(3 * m + 5).collect();
+    let mut q = t[..m].to_vec();
+    if flags & 1 != 0 {
+        q.fill(0);
+        t.fill(0);
+        for b in t.iter_mut().skip(m - 1).step_by(m) {
+            *b = 254;
+        }
+    } else {
+        q[usize::from(shape >> 3) % m] = 254;
+        if flags & 2 != 0 {
+            q[m - 1] = 254;
+        }
+    }
+    if flags & 4 != 0 {
+        t[m + usize::from(flags) % m] = 253;
+    }
+    let extra = [EqualityPair::new(0, 255), EqualityPair::new(255, 253)];
+    let pairs: &[EqualityPair] = if flags & 8 != 0 {
+        for b in t.iter_mut().step_by(3) {
+            if *b == 0 {
+                *b = 255;
+            }
+        }
+        &extra
+    } else {
+        &[]
+    };
+    let expected = quadratic(&q, &t, Infix, pairs);
+    let limit = (flags & 16 != 0).then_some(expected.distance);
+    check(&q, &t, Infix, pairs, &expected, limit, 0);
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some(input) = Input::parse(data) else {
         return;
@@ -145,6 +183,12 @@ fuzz_target!(|data: &[u8]| {
     let expected = quadratic(q, t, mode, pairs);
     let limit = input.cutoff(expected.distance);
     check(q, t, mode, pairs, &expected, limit, input.limit);
+
+    if let [b'R', shape, flags, motif @ ..] = data
+        && !motif.is_empty()
+    {
+        repeats(*shape, *flags, motif);
+    }
 
     if let [b'W', shape, flags, motif @ ..] = data
         && !motif.is_empty()

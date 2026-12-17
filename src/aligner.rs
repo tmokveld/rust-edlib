@@ -764,18 +764,24 @@ pub fn align(
         starts.resize(result.ends.len(), 0);
     } else if let Some(start) = infix::direct_start(m, distance) {
         starts.extend(result.end_offsets().map(start));
+    } else if let [end] = result.ends[..] {
+        starts.push(infix::start(
+            query,
+            &target[..end_offset(end)],
+            pairs,
+            distance,
+            &mut blocks,
+        )?);
     } else {
-        let mut reverse = None;
-        for end in result.end_offsets() {
-            starts.push(infix::start(
-                query,
-                &target[..end],
-                config.additional_equalities,
-                distance,
-                &mut reverse,
-                &mut blocks,
-            )?);
-        }
+        infix::tied_starts(
+            query,
+            target,
+            pairs,
+            distance,
+            &result.ends,
+            &mut starts,
+            &mut blocks,
+        )?;
     }
     if config.task == AlignmentTask::Path {
         drop(blocks); // The search band is not needed for path reconstruction.
@@ -973,7 +979,6 @@ fn semiglobal_location(
             &target[..consumed],
             additional_equalities,
             score,
-            &mut None,
             &mut blocks,
         )?;
         start..consumed

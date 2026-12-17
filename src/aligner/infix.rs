@@ -1,4 +1,4 @@
-use super::{AlignError, EqualityPair, check_lengths, global};
+use super::{AlignError, EqualityPair, check_lengths, end_offset, global};
 use crate::kernel::{self, Block, Profile, Sequence};
 use crate::search::{Budget, anchored_extent};
 use crate::word;
@@ -262,15 +262,13 @@ pub(super) fn direct_start(m: usize, score: usize) -> Option<impl Fn(usize) -> u
     (score == 0 || score == m).then_some(move |end: usize| end.saturating_sub(m))
 }
 
-/// Earliest start for a known optimal infix end. `prefix` ends at that
-/// exclusive offset. Share the reverse profile and band across ambiguous ties.
+/// Earliest start for one known optimal infix end.
 #[inline]
 pub(super) fn start(
     query: &[u8],
     prefix: &[u8],
     pairs: &[EqualityPair],
     score: usize,
-    reverse: &mut Option<Profile>,
     blocks: &mut Vec<Block>,
 ) -> Result<usize, AlignError> {
     let (m, end) = (query.len(), prefix.len());
@@ -280,18 +278,146 @@ pub(super) fn start(
     if let Some(start) = direct_start(m, score) {
         return Ok(start(end));
     }
+    let profile = Profile::new(Sequence::reversed(query), pairs)?;
+    Ok(reverse_start(&profile, prefix, score, blocks))
+}
 
-    let profile = match reverse {
-        Some(profile) => profile,
-        None => reverse.insert(Profile::new(Sequence::reversed(query), pairs)?),
-    };
-    let extent = anchored_extent(m, end, score);
+fn reverse_start(profile: &Profile, prefix: &[u8], score: usize, blocks: &mut Vec<Block>) -> usize {
+    let extent = anchored_extent(profile.len, prefix.len(), score);
     let window = prefix.iter().rev().take(extent).copied();
     count!(reverse_searches: 1);
     let (reverse_score, len) = kernel::anchored_last(profile, window, score, blocks)
         .expect("the selected optimal end has an optimal start");
     debug_assert_eq!(reverse_score, score);
-    Ok(end - len)
+    prefix.len() - len
+}
+
+/// Multiple ends, 0 < score < m. At most the first can have length m - score,
+/// so the ordinary recovery would always build the reverse profile here.
+pub(super) fn tied_starts(
+    query: &[u8],
+    target: &[u8],
+    pairs: &[EqualityPair],
+    score: usize,
+    ends: &[isize],
+    starts: &mut Vec<usize>,
+    blocks: &mut Vec<Block>,
+) -> Result<(), AlignError> {
+    let m = query.len();
+    count!(start_bytes: m - 1);
+    if query[1..] == query[..m - 1] {
+        uniform_starts(query, target, pairs, score, ends, starts);
+        return Ok(());
+    }
+    let profile = Profile::new(Sequence::reversed(query), pairs)?;
+
+    // Every eligible suffix fits in m + score. Equal full windows imply
+    // equal costs at *every* eligible length, including the longest optimum.
+    // A truncated source could hide a longer answer: never copy from one.
+    let width = m + score;
+    let mut source = 0;
+    let mut trials = 1;
+    let mut shift = 0;
+    let mut mask_cursor = 0;
+    for (i, &inclusive) in ends.iter().enumerate() {
+        let end = end_offset(inclusive);
+        let old = end_offset(ends[source]);
+        if i != 0 && old >= width {
+            let delta = end - old;
+            // At the same shift, the overlapping part was just proved equal.
+            let len = if shift == delta {
+                width.min(end - end_offset(ends[i - 1]))
+            } else {
+                width
+            };
+            let a = &target[old - len..old];
+            let b = &target[end - len..end];
+            count!(start_probes: 1, start_bytes: len);
+            // Even a failed alias probe can read a full profile row per
+            // byte. Never scan the same position of the newer window twice
+            // this way. A continuing shift only needs the unscanned suffix.
+            let same = if a == b {
+                true
+            } else if !pairs.is_empty() && end - len >= mask_cursor {
+                mask_cursor = end - len;
+                equal_masks(&profile, a, b, &mut mask_cursor)
+            } else {
+                false
+            };
+            if same {
+                count!(start_reuses: 1);
+                starts.push(starts[source] + delta);
+                shift = delta;
+                source += 1;
+                continue;
+            }
+            // A period can contain several distinct optimal ends. Give
+            // successive anchors 1, 2, 4, ... chances to find their phase,
+            // so a single interruption doesn't poison a whole window.
+            // Only the hit rate depends on which shifts we try.
+            if shift != 0 || delta >= width {
+                source = i;
+                trials = 1;
+            } else if i - source == trials {
+                source = i;
+                trials *= 2;
+            }
+            shift = 0;
+        } else {
+            source = i;
+        }
+        starts.push(if end == m - score {
+            0
+        } else {
+            reverse_start(&profile, &target[..end], score, blocks)
+        });
+    }
+    Ok(())
+}
+
+// Equalities need not be transitive. Compare the actual query masks rather
+// than asking whether the two target symbols match each other.
+fn equal_masks(profile: &Profile, a: &[u8], b: &[u8], cursor: &mut usize) -> bool {
+    a.iter().zip(b).all(|(&x, &y)| {
+        *cursor += 1;
+        count!(start_bytes: 1);
+        x == y || {
+            count!(start_mask_words: profile.blocks);
+            profile.row(x) == profile.row(y)
+        }
+    })
+}
+
+// For a uniform query, a length L containing c matching bytes costs
+// max(m,L) - min(m,c): align as many matches as possible, then substitute
+// and pay the length gap. Thus min(m,end) is optimal. Extending it left
+// stays optimal for at most score more bytes, up to the first nonmatch.
+fn uniform_starts(
+    query: &[u8],
+    target: &[u8],
+    pairs: &[EqualityPair],
+    score: usize,
+    ends: &[isize],
+    starts: &mut Vec<usize>,
+) {
+    // With just one query symbol, nonzero rows are precisely that symbol
+    // and its direct partners. No reverse mask allocation is needed.
+    count!(profiles: 1);
+    let layout = kernel::ProfileLayout::new([Sequence::new(&query[..1])], pairs);
+    let (mut start, mut scanned) = (0, 0);
+    for &inclusive in ends {
+        let split = end_offset(inclusive).saturating_sub(query.len());
+        start = start.max(split.saturating_sub(score));
+        scanned = scanned.max(start);
+        count!(start_bytes: split - scanned, start_uniform: 1);
+        while scanned < split {
+            if layout.indices[target[scanned] as usize] == 0 {
+                start = scanned + 1;
+            }
+            scanned += 1;
+        }
+        starts.push(start);
+    }
 }
 
 /// Literal infix search after the empty-input and length-gap checks.

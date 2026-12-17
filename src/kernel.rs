@@ -405,7 +405,7 @@ impl Profile {
     }
 
     #[inline]
-    fn row(&self, symbol: u8) -> &[u64] {
+    pub(super) fn row(&self, symbol: u8) -> &[u64] {
         let offset = self.indices[symbol as usize] as usize * self.blocks;
         &self.words[offset..offset + self.blocks]
     }

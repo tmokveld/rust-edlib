@@ -98,8 +98,12 @@ The panels include shared versus disjoint substitution alphabets, mixed
 indels, loose and vacuous cutoffs, low and high hints, 1:4 and 1:256 length
 ratios in both directions, repeated queries, and separate score, single
 location, all-end, all-location, unit-path and run calls. Compare `exact`
-and `approx` for start recovery. Compare `late` with `plateau` to distinguish
-discarded provisional ends from ties the caller actually needs.
+and `approx` for start recovery, and `alias-clean` with `alias-break` for
+equivalent windows with and without an interruption. The `start_*` columns
+in `--counters` report probes, bytes, mask words, reused starts and starts
+resolved for uniform queries. A dash means the source predates those counters.
+Compare `late` with `plateau` to distinguish discarded provisional ends from
+ties the caller actually needs.
 
 Use `--panel profiles` to compare anchored and general searches across word
 boundaries and alphabet sizes, including irrelevant equality pairs.

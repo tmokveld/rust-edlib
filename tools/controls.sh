@@ -128,6 +128,9 @@ build_driver() {
     if [ "$mode" = counters ] && grep -q 'pub fn take_passes' "$src/src/counters.rs"; then
         set -- "$@" --cfg edlib_schedule
     fi
+    if [ "$mode" = counters ] && grep -q 'pub start_probes:' "$src/src/counters.rs"; then
+        set -- "$@" --cfg edlib_start_counters
+    fi
     build "$@" tools/controls.rs --extern "rust_edlib=$lib" -o "$scratch/run$id"
 }
 

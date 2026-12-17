@@ -915,6 +915,134 @@ fn infix_exact_and_disjoint_ties_cross_whole_words() {
 }
 
 #[test]
+fn exhaustive_infix_starts_across_overlapping_windows() {
+    // Include targets long enough for multiple full m+d windows. Compare
+    // every ordered pair, not just the first placement used for traceback.
+    let targets = binary_strings(8);
+    for query in binary_strings(4) {
+        for target in &targets {
+            let config = AlignConfig {
+                mode: AlignmentMode::Infix,
+                task: AlignmentTask::Locations,
+                ..Default::default()
+            };
+            let expected = quadratic(&query, target, config.mode, &[]);
+            let result = align(&query, target, &config).unwrap();
+            assert_snapshot(
+                &query,
+                target,
+                &config,
+                &expected,
+                &Snapshot::capture(&result),
+            );
+        }
+    }
+    // Adjacent ends can share a start or change span length: 0, 0, 1, 1.
+    check_infix(b"AC", b"AAGC", &[]);
+}
+
+#[test]
+fn infix_ties_enter_and_leave_shifted_windows() {
+    for m in [
+        7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257,
+    ] {
+        let mut query = vec![b'A'; m];
+        query[m / 2] = b'C';
+        // One end, two ends, first full source, first reusable window.
+        for n in m - 1..=m + 2 {
+            check_infix(&query, &vec![b'A'; n], &[]);
+        }
+        let mut t = vec![b'A'; 3 * m];
+        t.extend([0, 255]);
+        t.extend(vec![b'A'; m + 3]);
+        t.extend_from_within(..);
+        check_infix(&query, &t, &[]);
+    }
+
+    // A trailing edit leaves two winning phases per period. Interrupt
+    // a run, change the period, then return to the original phase.
+    let mut query = b"ACG".repeat(43);
+    query.push(b'X');
+    let mut t = b"ACG".repeat(420);
+    t[419] = 0;
+    t.extend(b"ACGT".repeat(51));
+    t.extend(b"ACG".repeat(1300));
+    check_infix(&query, &t, &[]);
+}
+
+#[test]
+fn infix_ties_compare_actual_masks_and_extend_only_over_matches() {
+    let pairs = [EqualityPair::new(0, 255), EqualityPair::new(255, 1)];
+    let mut t: Vec<_> = (0..1536).map(|i| if i % 7 < 3 { 0 } else { 255 }).collect();
+    for i in [157, 285, 639, 1016] {
+        t[i] = 1;
+    }
+    let mut query = [0; 129];
+    // 0 and 255 have identical masks here, but 1 does not. Changing
+    // the last query byte distinguishes 0 and 255 in the first reverse word.
+    query[128] = 2;
+    check_infix(&query, &t, &pairs);
+    query[128] = 1;
+    query[63] = 2;
+    check_infix(&query, &t, &pairs);
+
+    // Only bit zero of the partial final reverse word distinguishes 0
+    // from 255. Ends 130 and 131 need starts 1 and 3, not a shift to 2.
+    query[128] = 0;
+    query[0] = 1;
+    let mut t = [0; 131];
+    t[1] = 255;
+    t[3] = 255;
+    check_infix(&query, &t, &pairs);
+
+    // Repeatedly slide a uniform query over runs separated by unknown
+    // symbols. Different lengths (including m+d) win at adjacent ends.
+    let mut target = Vec::new();
+    for n in [62, 60, 62, 59, 5, 61, 62, 60, 62] {
+        target.extend(vec![255; n]);
+        target.extend([1, 9, 1]);
+    }
+    check_infix(&[0; 65], &target, &pairs);
+}
+
+#[test]
+fn infix_interrupted_aliases_bound_mask_work() {
+    let pairs = [
+        EqualityPair::new(b'A', b'a'),
+        EqualityPair::new(b'A', b'N'),
+        EqualityPair::new(b'C', b'N'),
+    ];
+    let mut query = [b'A'; 256];
+    query[255] = b'C';
+    let mut target = b"Aa".repeat(192);
+    // N matches C too early for an exact hit. It moves through every
+    // candidate window, defeating reuse after a long equivalent prefix.
+    target[254] = b'N';
+    let config = AlignConfig {
+        mode: AlignmentMode::Infix,
+        task: AlignmentTask::Locations,
+        max_distance: Some(1),
+        additional_equalities: &pairs,
+    };
+    let expected = quadratic(&query, &target, config.mode, &pairs);
+    #[cfg(edlib_counters)]
+    rust_edlib::counters::reset();
+    let result = align(&query, &target, &config).unwrap();
+    #[cfg(edlib_counters)]
+    assert!(
+        rust_edlib::counters::snapshot().start_mask_words
+            <= (target.len() * query.len().div_ceil(64)) as u64
+    );
+    assert_snapshot(
+        &query,
+        &target,
+        &config,
+        &expected,
+        &Snapshot::capture(&result),
+    );
+}
+
+#[test]
 fn infix_minimum_length_and_longest_reverse_ties_share_one_result() {
     let pairs = [EqualityPair::new(b'a', b'A'), EqualityPair::new(b'a', b'x')];
     let mut target = vec![b'a'; 64];
