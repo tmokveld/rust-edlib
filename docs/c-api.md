@@ -17,7 +17,7 @@ Download `SHA256SUMS` and one `rust-edlib-c-<version>-<target>.tar.gz` from the 
 On macOS or Linux, substitute your archive name. Keep the symlinks when extracting. For a local build, skip extraction and set `sdk` to your installation prefix.
 
 ```sh
-archive=rust-edlib-c-0.9.0-aarch64-apple-darwin.tar.gz
+archive=rust-edlib-c-0.10.0-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS | shasum -a 256 -c - && tar -xzf "$archive"
 sdk="$PWD/${archive%.tar.gz}"
 cc -std=c99 -I"$sdk/include" "$sdk/share/rust_edlib/examples/alignment.c" \
@@ -28,7 +28,7 @@ cc -std=c99 -I"$sdk/include" "$sdk/share/rust_edlib/examples/alignment.c" \
 On Windows, open a Visual Studio x64 Developer PowerShell. Compare the hash to the `SHA256SUMS` entry before extracting:
 
 ```powershell
-$archive = 'rust-edlib-c-0.9.0-x86_64-pc-windows-msvc.tar.gz'
+$archive = 'rust-edlib-c-0.10.0-x86_64-pc-windows-msvc.tar.gz'
 Get-FileHash $archive -Algorithm SHA256
 Select-String -SimpleMatch $archive SHA256SUMS
 tar -xzf $archive

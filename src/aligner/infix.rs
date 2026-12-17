@@ -1,6 +1,7 @@
 use super::{AlignError, EqualityPair, check_lengths, global};
 use crate::kernel::{self, Block, Profile, Sequence};
 use crate::search::{Budget, anchored_extent};
+use crate::word;
 use std::ops::ControlFlow;
 
 /// Reusable query for scoring substrings of many targets.
@@ -203,6 +204,10 @@ pub(super) fn score(
         if budget.gap_only() {
             return global::distance_at_most(query, target, k);
         }
+        if prepared.is_none() && m <= word::WIDTH {
+            let hit = attempt!(budget.ceiling(), word::infix(query, target, k));
+            return Ok(hit.map(|(score, end)| finish_literal(query, target, score, end)));
+        }
     }
     let owned;
     let profile = match prepared.and_then(|p| p.profile.as_ref()) {
@@ -233,14 +238,21 @@ pub(super) fn score_profile(
             return kernel::semiglobal(profile, bytes, k, true, &mut blocks);
         };
         let (score, end) = kernel::semiglobal_first(profile, bytes, k, true, 1, &mut blocks)?;
-        // Only an exact match can improve on one edit. The first unexamined
-        // end is end + 1, so retain the preceding m - 1 bytes for overlaps.
-        if score == 1 && end < target.len() && find_exact(query, &target[end + 1 - m..]).is_some() {
-            return Some(0);
-        }
-        Some(score)
+        Some(finish_literal(query, target, score, end))
     });
     Ok(hit.or(empty))
+}
+
+// Only an exact match can improve on one edit. The first unexamined
+// end is end + 1, so retain the preceding m - 1 bytes for overlaps.
+#[inline]
+fn finish_literal(query: &[u8], target: &[u8], score: usize, end: usize) -> usize {
+    let m = query.len();
+    if score == 1 && end < target.len() && find_exact(query, &target[end + 1 - m..]).is_some() {
+        0
+    } else {
+        score
+    }
 }
 
 /// Select once for all tied ends. Exact hits span m bytes. At score m

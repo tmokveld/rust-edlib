@@ -1,6 +1,6 @@
-//! Score-only global Myers passes with a single word of state per column.
+//! Score-only Myers passes with a single word of state per column.
 
-use crate::kernel::horizontal;
+use crate::kernel::{advance_single, horizontal};
 
 pub(super) const WIDTH: usize = u64::BITS as usize;
 pub(super) const BAND: usize = WIDTH - 8; // Advance at least eight rows per full tile.
@@ -60,6 +60,25 @@ fn masks(query: &[u8]) -> [u64; 256] {
         masks[byte as usize] |= 1 << (base + i);
     }
     masks
+}
+
+/// Return the best score so far and the number of columns examined.
+/// At one edit the caller switches to exact substring search.
+pub(super) fn infix(query: &[u8], target: &[u8], k: usize) -> Option<(usize, usize)> {
+    debug_assert!((2..=WIDTH).contains(&query.len()) && k > 0);
+    let masks = masks(query);
+    let high = 1 << (query.len() - 1);
+    let (mut pv, mut mv, mut score) = (u64::MAX, 0, query.len() as isize);
+    let mut best = score;
+    for (c, &byte) in target.iter().enumerate() {
+        count!(columns: 1, words: 1);
+        advance_single::<true>(masks[byte as usize], high, &mut pv, &mut mv, &mut score);
+        if score <= 1 {
+            return Some((score as usize, c + 1));
+        }
+        best = best.min(score);
+    }
+    (best as usize <= k).then_some((best as usize, target.len()))
 }
 
 /// Every global path crosses the middle target column at some query row i.

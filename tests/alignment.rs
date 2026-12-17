@@ -89,7 +89,7 @@ fn exhaustive_binary_inputs_all_modes_tasks_and_distance_bounds() {
 
 #[test]
 fn one_edit_infix_can_be_improved_by_an_overlapping_exact_match() {
-    for m in [2, 64, 65, 128, 129] {
+    for m in [2, 63, 64, 65, 128, 129] {
         let mut query = vec![b'A'; m];
         query[m - 1] = b'C';
         let prepared = rust_edlib::InfixQuery::new(&query).unwrap();
