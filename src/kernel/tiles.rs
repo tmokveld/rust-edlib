@@ -1,5 +1,5 @@
 use super::{
-    Band, Block, Deltas, Profile, Sequence, advance_words, global_recording, trace_capacity,
+    Band, Block, Deltas, Profile, Sequence, advance_words, checkpoint_width, global_recording,
 };
 use crate::aligner::{AlignError, EditOperation as Op};
 use crate::path::Output;
@@ -34,7 +34,7 @@ impl Left<'_> {
 
 impl History {
     pub(crate) fn plan(profile: &Profile, n: usize, k: usize, bytes: usize) -> Option<Self> {
-        let words = trace_capacity(profile, n, k).words;
+        let words = checkpoint_width(profile, n, k);
         for step in [128, 256, 512, 1024] {
             let count = (n - 1) / step;
             let records = count.checked_mul(size_of::<Site>())?;

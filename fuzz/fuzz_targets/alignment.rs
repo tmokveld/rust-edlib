@@ -104,6 +104,10 @@ fn wide(shape: u8, flags: u8, motif: &[u8]) {
         let edit = i == m - 1
             || match m {
                 255..=257 => i % 8 != 1,
+                // Keep 53 real matches but force > 24*64 edits, so even
+                // the band-aware trace needs all 26 words on both sides
+                // of the 1618/1619-column boundary.
+                1619 | 1620 => i % 31 != 1,
                 8193 => i % 8 == 0,
                 _ => i % 2 == 0,
             };

@@ -8,7 +8,11 @@ permissions:
 
 jobs:
   controls:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -19,16 +23,36 @@ jobs:
         run: |
           mkdir results original
           git archive 1aaaf51107e18c5b705f8656bcdccfe889082de7 src | tar -x -C original
-          lscpu > results/cpu
           rustc -vV > results/rustc
           echo "$GITHUB_SHA" > results/revision
-          bash tools/differential.sh current native-avx2 --audit-only | tee results/avx2
-          if grep -qw avx512f /proc/cpuinfo; then
-            bash tools/differential.sh current native --audit-only | tee results/avx512
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            { sw_vers; sysctl machdep.cpu.brand_string; } > results/cpu
+            mkdir first-neon
+            git archive 4f876e1fd5e76cb49a01d3ef4faae0981913d760 src | tar -x -C first-neon
+            bash tools/differential.sh current neon-native 2>&1 | tee results/neon
+            set -- original . neon:. auto:. . neon:first-neon
+          else
+            lscpu > results/cpu
+            bash tools/differential.sh current both 2>&1 | tee results/combined
+            bash tools/differential.sh current native-avx2 2>&1 | tee results/avx2
+            sh tools/controls.sh --panel width --native-avx2 --smoke --counters . \
+              > results/avx2-width.tsv 2> results/avx2-width.log
+            if grep -qw avx512f /proc/cpuinfo; then
+              bash tools/differential.sh current native 2>&1 | tee results/avx512
+              sh tools/controls.sh --panel width --native --smoke --counters . \
+                > results/avx512-width.tsv 2> results/avx512-width.log
+            fi
+            set -- original . avx2:. avx512:. auto:. . avx512:original
           fi
-          set -- original . avx2:. avx512:. auto:. . avx512:original
-          for panel in width simd; do
-            sh tools/controls.sh --panel "$panel" --repeat 7 "$@" \
+          for panel in width simd search; do
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              {
+                uptime
+                pmset -g
+                pmset -g therm
+              } > "results/$panel-conditions" 2>&1
+            fi
+            sh tools/controls.sh --panel "$panel" --repeat "$#" "$@" \
               > "results/$panel-time.tsv" 2> "results/$panel-time.log"
             python3 tools/simd-summary.py "results/$panel-time.tsv" \
               > "results/$panel-summary.tsv"
@@ -41,6 +65,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: native-simd
+          name: native-simd-${{ matrix.runner }}
           path: results/
           if-no-files-found: error

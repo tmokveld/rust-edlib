@@ -104,6 +104,19 @@ jobs:
             -DCMAKE_PREFIX_PATH:PATH="$GITHUB_WORKSPACE/installed SDK" "${args[@]}"
           cmake --build consumers --config Release
           ctest --test-dir consumers -C Release --output-on-failure
+      - name: Test both installed release libraries with masked x86 features
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          # ASan's shadow mapping is incompatible with user-mode emulation.
+          # Rebuild only the consumers, against the same relocated archive.
+          cmake -S rust-edlib-c/tests -B masked -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH:PATH="$GITHUB_WORKSPACE/installed SDK"
+          cmake --build masked --target c_shared c_static
+          for consumer in c_shared c_static; do
+            bash rust-edlib-c/tests/masked-x86.sh "masked/$consumer"
+          done
       - name: Compile the shipped C examples via pkg-config
         if: runner.os != 'Windows'
         run: |

@@ -35,12 +35,11 @@ jobs:
           cargo build --locked --features avx2
           cargo build --locked --features avx512
           cargo build --locked --features neon
-          if grep -qw avx2 /proc/cpuinfo; then
-            bash tools/differential.sh current native-avx2 --audit-only
-          fi
-          if grep -qw avx512f /proc/cpuinfo; then
-            bash tools/differential.sh current native --audit-only
-          fi
+      - name: Compare combined dispatch and require native AVX2 on the release runner
+        run: |
+          bash tools/differential.sh current both
+          bash tools/differential.sh current native-avx2
+          bash tools/differential.sh current avx512
       - name: Build API documentation
         env:
           RUSTDOCFLAGS: -D warnings
@@ -79,16 +78,19 @@ jobs:
         run: cargo test --locked --release --features "avx2,avx512,neon"
       - name: Require native NEON updates on ARM64
         if: runner.arch == 'ARM64'
-        run: bash tools/differential.sh current neon-native --audit-only
+        run: bash tools/differential.sh current neon-native
 
   sdk:
-    if: github.event_name != 'release'
     needs: check
     uses: ./.github/workflows/c.yml
 
+  native-avx512:
+    needs: check
+    uses: ./.github/workflows/native-avx512.yml
+
   draft:
     if: github.event_name == 'push'
-    needs: [test, sdk]
+    needs: [test, sdk, native-avx512]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -120,7 +122,7 @@ jobs:
   publish:
     # Publishing the reviewed GitHub release is the only crates.io trigger.
     if: github.event_name == 'release' && !github.event.release.prerelease
-    needs: test
+    needs: [test, sdk, native-avx512]
     runs-on: ubuntu-24.04
     environment: crates-io
     permissions:

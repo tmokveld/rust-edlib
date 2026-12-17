@@ -2,7 +2,7 @@
 # Build the same standalone consumer against each supplied source tree.
 set -eu
 usage() {
-    echo 'usage: sh tools/controls.sh [--smoke] [--panel profiles|shortcuts|budgets|trace|history|width|simd|reuse|regressions] [--filter SUBSTRING] [--native|--native-avx2] [--repeat N] [--heap|--counters] [[portable:|avx2:|avx512:|auto:]source-root ...]' >&2
+    echo 'usage: sh tools/controls.sh [--smoke] [--panel profiles|shortcuts|budgets|trace|history|width|simd|search|reuse|regressions] [--filter SUBSTRING] [--native|--native-avx2] [--repeat N] [--heap|--counters] [[portable:|avx2:|avx512:|neon:|auto:]source-root ...]' >&2
     echo '       sh tools/controls.sh --panel neon [--smoke] [--repeat N] [--heap|--counters] [portable-baseline ...]  # appends current portable and current neon' >&2
     exit 2
 }
@@ -37,7 +37,7 @@ while [ "$#" -gt 0 ]; do
             [ -z "$strict" ] || usage
             if [ "$1" = --native ]; then strict=avx512; isa=avx512f; else strict=avx2; isa=avx2; fi
             ;;
-        --panel) shift; panel=${1:-}; case $panel in profiles|shortcuts|budgets|trace|history|width|simd|reuse|regressions|neon) ;; *) usage ;; esac ;;
+        --panel) shift; panel=${1:-}; case $panel in profiles|shortcuts|budgets|trace|history|width|simd|search|reuse|regressions|neon) ;; *) usage ;; esac ;;
         --filter) shift; filter=${1:-}; [ -n "$filter" ] || usage ;;
         --repeat) shift; repeat=${1:-} ;;
         --heap|--counters) [ "$mode" = time ] || usage; mode=${1#--} ;;
@@ -49,7 +49,7 @@ while [ "$#" -gt 0 ]; do
 done
 case $repeat in ''|*[!0-9]*|0*) usage ;; esac
 if [ -n "$filter" ]; then
-    case $panel in width|simd) ;; *) usage ;; esac
+    case $panel in width|simd|search) ;; *) usage ;; esac
 fi
 if [ "$panel" = neon ]; then
     [ -z "$strict" ] || usage
@@ -94,15 +94,35 @@ lib="$scratch/librust_edlib.rlib"
 build_library() {
     case $backend in
         avx2|avx512|neon) set -- --cfg "feature=\"$backend\"" "$@" ;;
-        auto) set -- --cfg 'feature="avx2"' --cfg 'feature="avx512"' "$@" ;;
+        auto) set -- --cfg 'feature="avx2"' --cfg 'feature="avx512"' --cfg 'feature="neon"' "$@" ;;
     esac
     build "$@" --crate-name rust_edlib --crate-type rlib "$src/src/lib.rs" -o "$lib"
+}
+
+# Historical tiles counted refill words and recomputation, but not the
+# corresponding columns. Correct only that hook, in a private counters-only
+# copy. Other kinds of recomputation already contribute to column counts.
+build_counters() {
+    tiles=$src/src/kernel/tiles.rs
+    if [ -f "$tiles" ] && grep -Fq 'count!(recomputed_columns:text.len(),words:width*text.len(),' "$tiles"; then
+        snapshot=$scratch/counters$id
+        if [ ! -d "$snapshot" ]; then
+            echo '  normalizing historical checkpoint refill columns (counters only)' >&2
+            mkdir "$snapshot"
+            cp -RL "$src/src" "$snapshot/"
+            sed 's/count!(recomputed_columns:text\.len(),/count!(columns:text.len(),recomputed_columns:text.len(),/' \
+                "$tiles" > "$snapshot/src/kernel/tiles.rs"
+        fi
+        (src=$snapshot; build_library --cfg edlib_counters "$@")
+    else
+        build_library --cfg edlib_counters "$@"
+    fi
 }
 
 build_driver() {
     case $panel in
         reuse|simd) set -- --cfg "edlib_$panel" ;;
-        neon) set -- --cfg edlib_neon_panel ;;
+        neon|search) set -- --cfg edlib_neon_panel ;;
     esac
     if [ "$mode" != time ]; then set -- "$@" --cfg "edlib_$mode"; fi
     if [ "$mode" = counters ] && grep -q 'pub fn take_passes' "$src/src/counters.rs"; then
@@ -116,7 +136,7 @@ for src do
     id=$((id + 1))
     backend=${strict:-portable}
     case $src in
-        portable:*|avx2:*|avx512:*|auto:*)
+        portable:*|avx2:*|avx512:*|neon:*|auto:*)
             backend=${src%%:*}
             src=${src#*:}
             [ -n "$src" ] || usage
@@ -148,7 +168,7 @@ for src do
     if [ -n "$strict" ]; then
         # Audit the whole width sweep even for a filtered timing run. The
         # measured executable is always built separately without logging.
-        build_library --cfg "feature=\"$backend-audit\"" --cfg edlib_counters
+        build_counters --cfg "feature=\"$backend-audit\""
         build --cfg edlib_counters tools/controls.rs --extern "rust_edlib=$lib" -o "$scratch/check"
         "$scratch/check" width > "$scratch/audit-rows" 2> "$scratch/audit" || { cat "$scratch/audit" >&2; exit 1; }
         cat "$scratch/audit" >&2
@@ -156,9 +176,24 @@ for src do
             echo "runtime CPU/OS support for $isa is required" >&2
             exit 1
         fi
-        if [ "$strict" = avx2 ] && ! grep -Fqx 'rust-edlib: propagated avx2 carry' "$scratch/audit"; then
-            echo 'no observed AVX2 carry propagation' >&2
-            exit 1
+        if [ "$strict" = avx2 ]; then
+            if ! grep -Fqx 'rust-edlib: propagated avx2 carry' "$scratch/audit"; then
+                echo 'no observed AVX2 carry propagation' >&2
+                exit 1
+            fi
+            if grep -q '^rust-edlib: executed avx2 trace m=1024 n=95 ' "$scratch/audit"; then
+                echo 'unexpected AVX2 trace below 96 columns' >&2
+                exit 1
+            fi
+            for n in 96 97; do
+                for local in true false; do
+                    pass="m=1024 n=$n stop=$n k=$((1024 - n + 2)) local=$local"
+                    if ! grep -Fqx "rust-edlib: executed avx2 trace $pass" "$scratch/audit"; then
+                        echo "no observed AVX2 strip trace ($pass)" >&2
+                        exit 1
+                    fi
+                done
+            done
         fi
         # Require the configured distance, full leaf and checkpoint passes
         # themselves, not incidental calls used to establish fixture scores.
@@ -177,21 +212,28 @@ for src do
         awk -F '\t' '/^[^[:space:]]+\/bound\t/ { print $1 ": mean_words=" $NF }' "$scratch/audit-rows" >&2
     fi
     # Only the diagnostic counter build instruments the library.
-    if [ "$mode" = counters ]; then build_library --cfg edlib_counters; else build_library; fi
+    if [ "$mode" = counters ]; then build_counters; else build_library; fi
     build_driver
     fingerprint "$scratch/run$id"
 done
 
-# Rotate the first source in each independent process replicate. Scores,
-# hit/miss status and cardinality must match; tied paths may differ.
-fields=1-7
+# Compare all workload and result columns, including the cutoff and callback
+# checksum. Only successful paths and runs may replay different optimal edits.
+semantic_rows() {
+    case $panel in
+        neon|search) cut -f1-8 "$1" ;;
+        *) awk -F '\t' '
+            BEGIN { OFS = FS }
+            $6 == "hit" && $1 ~ /\/path(\/|$)|\/runs$/ { $8 = "-" }
+            { print $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 }
+        ' "$1" ;;
+    esac
+}
+
+# Rotate the first source in each independent process replicate.
 variant=
 heading=
-if [ "$panel" = neon ]; then
-    # Include the order-independent checksum of all callback arguments.
-    fields=1-8
-    heading='backend\t'
-fi
+if [ "$panel" = neon ]; then heading='backend\t'; fi
 round=1
 while [ "$round" -le "$repeat" ]; do
     i=0
@@ -208,7 +250,7 @@ while [ "$round" -le "$repeat" ]; do
             variant='portable\t'
             if [ "$id" -eq "$#" ]; then variant='neon\t'; fi
         fi
-        cut -f"$fields" "$scratch/rows" > "$scratch/observed"
+        semantic_rows "$scratch/rows" > "$scratch/observed"
         if [ -f "$scratch/reference" ]; then
             diff -u "$scratch/reference" "$scratch/observed" >&2
         else

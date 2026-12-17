@@ -141,6 +141,39 @@ static void alignments(void) {
     rejected(STR("A"), STR("C"), &o, RUST_EDLIB_MISS); /* A ~ N ~ C does not chain. */
 }
 
+/* ACGT...A against CNTN...: every A/G costs an edit. Deleting the
+ * leading A and substituting the others achieves that bound. */
+static void multiword(void) {
+    uint8_t q[4097], t[4096];
+    rust_edlib_bytes query = bytes(q, sizeof q), target = bytes(t, sizeof t);
+    rust_edlib_options o;
+    rust_edlib_results *r;
+    rust_edlib_infix *prepared;
+    rust_edlib_hit hit;
+    rust_edlib_stats stats;
+    size_t i, score;
+    for (i = 0; i < sizeof q; ++i) q[i] = (uint8_t)"ACGT"[i % 4];
+    for (i = 0; i < sizeof t; ++i) t[i] = (uint8_t)"CNTN"[i % 4];
+
+    CHECK(rust_edlib_options_init(&o, sizeof o) == RUST_EDLIB_OK);
+    o.has_cutoff = 1;
+    o.cutoff = 2048;
+    CHECK(rust_edlib_score(query, target, &o, &score) == RUST_EDLIB_MISS);
+    o.cutoff = 2049;
+    CHECK(rust_edlib_score(query, target, &o, &score) == RUST_EDLIB_OK && score == 2049);
+    CHECK(rust_edlib_align_all(query, target, &o, RUST_EDLIB_PATH, &r) == RUST_EDLIB_OK);
+    CHECK(rust_edlib_results_get(r, 0, &hit) == RUST_EDLIB_OK && hit.has_path && hit.has_start);
+    location(hit.location, 2049, sizeof q, 0, sizeof t);
+    CHECK(rust_edlib_results_stats(r, 0, &stats) == RUST_EDLIB_OK);
+    CHECK(stats.matches == 2048 && stats.mismatches == 2048 && stats.insertions == 1 && !stats.deletions);
+    rust_edlib_results_free(r);
+
+    CHECK(rust_edlib_infix_new(query, NULL, 0, &prepared) == RUST_EDLIB_OK);
+    CHECK(rust_edlib_infix_score(prepared, target, SIZE_MAX, &score) == RUST_EDLIB_OK && score == 2049);
+    CHECK(rust_edlib_infix_score(prepared, target, 2048, &score) == RUST_EDLIB_MISS);
+    rust_edlib_infix_free(prepared);
+}
+
 static void reports(void) {
     rust_edlib_options o;
     rust_edlib_results *r;
@@ -355,6 +388,7 @@ int main(void) {
     options();
     validation();
     alignments();
+    multiword();
     reports();
     batches();
     searches();

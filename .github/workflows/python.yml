@@ -6,6 +6,7 @@ on:
       - .github/workflows/python.yml
       - .github/workflows/release.yml
       - rust-edlib-py/**
+      - rust-edlib-c/tests/masked-x86.sh
       - tools/check-notices.py
       - tools/check-version.sh
       - src/**
@@ -117,6 +118,13 @@ jobs:
           python -m unittest discover -s rust-edlib-py/tests
           python -m mypy --strict rust-edlib-py/tests/check_types.py
           python -m mypy.stubtest rust_edlib
+      - name: Test the installed abi3 wheel with masked x86 features
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          bash rust-edlib-c/tests/masked-x86.sh "$(command -v python)" -I -m unittest discover \
+            -s rust-edlib-py/tests -p test_search.py -v
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
         with:
@@ -124,9 +132,14 @@ jobs:
           path: dist/rust_edlib-${{ needs.sdist.outputs.version }}-cp311-abi3-*.whl
           if-no-files-found: error
 
+  native-avx512:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: sdist
+    uses: ./.github/workflows/native-avx512.yml
+
   publish:
     if: github.event_name == 'release' && !github.event.release.prerelease
-    needs: [sdist, wheels]
+    needs: [sdist, wheels, native-avx512]
     runs-on: ubuntu-24.04
     environment:
       name: pypi

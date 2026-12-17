@@ -1,31 +1,12 @@
 //! Independent Myers columns. Each 64-byte mask row feeds one, two or four
 //! vectors; carries never cross lanes. Only the hit path spills the scores.
 
-use super::{Masks, ShortInfixBatch};
+use super::{Ends, Masks, Scan, ShortInfixBatch};
 use std::{arch::aarch64::*, ops::ControlFlow};
 
-#[derive(Clone, Copy)]
-pub(super) enum Ends {
-    Infix,
-    Prefix {
-        positive: u64,
-        score: usize,
-    },
-    Suffix {
-        positive: u64,
-        n: usize,
-        limit: usize,
-        ceiling: usize,
-    },
-}
-
-struct Scan<'a> {
-    batch: &'a ShortInfixBatch,
-    text: &'a [u8],
-    k: usize,
-    ends: Ends,
-}
-
+// Specialize both dispatch layers so a short visitor keeps its accumulators
+// across hits and the unused endpoint modes disappear from the scan.
+#[inline(always)]
 pub(super) fn scan(
     batch: &ShortInfixBatch,
     text: &[u8],
@@ -47,6 +28,7 @@ pub(super) fn scan(
 }
 
 impl Scan<'_> {
+    #[inline(always)]
     fn run<const SUFFIX: bool>(
         &self,
         mut visit: impl FnMut(usize, usize, usize) -> ControlFlow<()>,
@@ -94,6 +76,33 @@ fn min_wide<const V: usize>(s: [uint64x2_t; V]) -> usize {
     vminvq_u32(min) as usize
 }
 
+// Staggered hits in a wide group are common: avoid a scalar branch for
+// every nonmatching query. Weight each lane with its own bit, combine the
+// vectors, then reduce just once. This doesn't depend on host byte order.
+#[inline]
+#[target_feature(enable = "neon")]
+fn hits32<const V: usize>(scores: [uint32x4_t; V], bound: usize) -> u64 {
+    let mut mask = vdupq_n_u32(0);
+    let cutoff = vdupq_n_u32(bound as u32);
+    for (j, score) in scores.into_iter().enumerate() {
+        let bits = [1u32, 2, 4, 8].map(|bit| bit << (4 * j));
+        // SAFETY: exactly four initialized words. V is at most four.
+        let weights = unsafe { vld1q_u32(bits.as_ptr()) };
+        mask = vorrq_u32(mask, vandq_u32(weights, vcleq_u32(score, cutoff)));
+    }
+    u64::from(vaddvq_u32(mask))
+}
+
+macro_rules! hit_mask {
+    (narrow, $scores:expr, $bound:expr) => {{
+        // SAFETY: this module is compiled only with NEON.
+        Some(unsafe { hits32($scores, $bound) })
+    }};
+    ($other:ident, $scores:expr, $bound:expr) => {
+        None::<u64>
+    };
+}
+
 macro_rules! group {
     ($name:ident, $word:ty, $vector:ty, $lanes:literal,
      $load:ident, $store:ident, $dup:ident, $add:ident, $sub:ident,
@@ -111,14 +120,7 @@ macro_rules! group {
                 visit: &mut impl FnMut(usize, usize, usize) -> ControlFlow<()>,
             ) -> ControlFlow<()> {
                 let width = self.batch.width;
-                let (initial, score) = match self.ends {
-                    Ends::Infix => (u64::MAX, width),
-                    Ends::Prefix { positive, score } => (positive, score),
-                    // A suffix restarted inside the target has no left discount.
-                    Ends::Suffix { positive, n, .. } => {
-                        (if self.text.len() < n { u64::MAX } else { positive }, 0)
-                    }
-                };
+                let (initial, score) = self.initial();
                 // SAFETY: the module requires NEON. Width is in 1..=word bits.
                 let (mut pv, mut mv, mut scores, high, min) = unsafe {
                     ([$dup(initial as $word); V], [$dup(0); V], [$dup(score as $word); V],
@@ -131,6 +133,13 @@ macro_rules! group {
                         unsafe { $store(a.as_mut_ptr(), v) };
                         a
                     });
+                    if V > 1 && let Some(mask) = hit_mask!($name, scores, self.k - penalty) {
+                        let active = u64::MAX >> (64 - used);
+                        return super::visit_hits(
+                            mask & active, active, values.as_flattened(),
+                            base, end, penalty, visit,
+                        );
+                    }
                     for (j, &d) in values.as_flattened()[..used].iter().enumerate() {
                         let cost = d as usize + penalty;
                         if cost <= self.k {
@@ -169,11 +178,7 @@ macro_rules! group {
                     }
                     #[cfg(feature = "neon-audit")]
                     if at == 0 && base == 0 {
-                        let role = match self.ends {
-                            Ends::Infix => "batch",
-                            Ends::Prefix { .. } => "prefix",
-                            Ends::Suffix { .. } => "suffix",
-                        };
+                        let role = self.role();
                         eprintln!("rust-edlib: executed neon {role}-{} m={width} vectors={V}", stringify!($word));
                     }
                     if !SUFFIX && min(scores) <= self.k {
@@ -181,9 +186,6 @@ macro_rules! group {
                     }
                 }
                 if SUFFIX {
-                    let Ends::Suffix { positive, n, limit, ceiling } = self.ends else {
-                        unreachable!()
-                    };
                     // D(0,n)=0. Reconstruct D(width,n) only once, then walk
                     // upward one row per virtual end. The penalty bits were
                     // rounded in f32 independently of the initial column.
@@ -196,22 +198,20 @@ macro_rules! group {
                         }
                     }
                     let mut best = min(scores);
-                    let mut penalty = 0;
-                    for r in 1..=limit {
-                        if best > ceiling - (r - 1) {
+                    for step in self.suffix_steps() {
+                        if best > step.ceiling {
                             break;
                         }
-                        penalty += ((positive >> (r - 1)) & 1) as usize;
-                        // SAFETY: NEON is guaranteed and 1 <= r <= width.
+                        // SAFETY: NEON is guaranteed and step.shift < width.
                         unsafe {
-                            let bit = $dup(1 << (width - r));
+                            let bit = $dup(1 << step.shift);
                             for j in 0..V {
                                 scores[j] = $add($sub(scores[j], $test(mv[j], bit)), $test(pv[j], bit));
                             }
                         }
                         best = min(scores);
-                        if best + penalty <= self.k {
-                            report(scores, n + r, penalty)?;
+                        if best + step.penalty <= self.k {
+                            report(scores, step.end, step.penalty)?;
                         }
                     }
                 }

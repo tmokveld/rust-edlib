@@ -45,40 +45,40 @@ pub fn check_batch<'a>(
 
     let (m, n) = (batch.query_len(), target.len());
     let check = |suffix: bool| {
-        let mut expected: Vec<_> = rows
-            .clone()
-            .map(|row| {
+        let mut expected = Vec::new();
+        // Break immediately and again after a full 64-hit mask (or several
+        // narrower masks). Check every prefix, then the complete restart.
+        for stop in [Some(1), Some(64), None] {
+            expected.clear();
+            expected.extend(rows.clone().map(|row| {
                 let ends = match edge {
                     None => 0..=n,
                     Some(_) if suffix => n + 1..=row.len() - 1,
                     Some(_) => 1..=n.min(m.saturating_add(k)),
                 };
                 ends.filter_map(move |end| (row[end] <= k).then_some((end, row[end])))
-            })
-            .collect();
-        for interrupt in [true, false] {
-            let mut stopped = false;
+            }));
+            let mut seen = 0usize;
             let visit = |i: usize, end, score| {
-                assert!(!stopped, "visited lane {i} after Break");
-                let next = if interrupt {
-                    expected[i].clone().next()
-                } else {
-                    expected[i].next()
-                };
+                assert_ne!(stop, Some(seen), "visited lane {i} after Break");
                 assert_eq!(
-                    next,
+                    expected[i].next(),
                     Some((end, score)),
                     "lane={i}, m={m}, n={n}, k={k}, edge={edge:?}, suffix={suffix}"
                 );
-                stopped = interrupt;
-                if interrupt { Break(()) } else { Continue(()) }
+                seen += 1;
+                if stop == Some(seen) {
+                    Break(())
+                } else {
+                    Continue(())
+                }
             };
             let flow = match edge {
                 None => batch.endpoints_at_most(target, k, visit),
                 Some(e) if suffix => batch.overhang_suffix_at_most(target, k, e, visit),
                 Some(e) => batch.overhang_prefix_at_most(target, k, e, visit),
             };
-            if !stopped {
+            if stop != Some(seen) {
                 assert_eq!(flow, Ok(Continue(())));
                 break;
             }

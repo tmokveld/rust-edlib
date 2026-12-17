@@ -97,6 +97,19 @@ fn full_byte_alphabet_keeps_sparse_hits_after_long_gaps() {
 }
 
 #[test]
+fn unknown_bytes_keep_the_origin_and_first_column_in_word_order() {
+    // The first NEON load must not exchange the two bottom scores in a pair.
+    let mut prepared = InfixQuery::new(&[b'A'; 1024]).unwrap();
+    let mut expected = (0..=64).map(|end| (end, 1024));
+    let flow = prepared.endpoints_at_most(&[b'B'; 64], 1024, |end, score| {
+        assert_eq!(expected.next(), Some((end, score)));
+        Continue(())
+    });
+    assert_eq!(flow, Ok(Continue(())));
+    assert_eq!(expected.next(), None);
+}
+
+#[test]
 fn prepared_dense_free_starts_match_scalar_after_a_break() {
     let pairs = [EqualityPair::new(0, 255), EqualityPair::new(255, 128)];
     let q: Vec<_> = (0..1025).map(|i| (i % 4) as u8).collect();
@@ -127,7 +140,7 @@ fn prepared_dense_free_starts_match_scalar_after_a_break() {
 fn prepared_sparse_carries_and_partial_words_match_every_scalar_end() {
     let pairs = [EqualityPair::new(0, 255), EqualityPair::new(255, 128)];
     for m in [
-        65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025,
+        65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2049,
     ] {
         // The first symbol matches only bit zero. Adding its mask to the
         // initial all-one state propagates across every remaining active word.

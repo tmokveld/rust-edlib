@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [alignment, search]
-        backend: [portable, avx2, neon]
+        backend: [portable, avx2, avx512, both, neon]
         include:
           - backend: portable
             runner: ubuntu-24.04
@@ -23,15 +23,22 @@ jobs:
           - backend: avx2
             runner: ubuntu-24.04
             features: --features=avx2
+          - backend: avx512
+            runner: ubuntu-24.04
+            features: --features=avx512
+          - backend: both
+            runner: ubuntu-24.04
+            features: --features=avx2,avx512
           - backend: neon
             runner: ubuntu-24.04-arm
             features: --features=neon
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
-      # Keep x86 generic: only runtime dispatch may enable AVX2.
+      # Keep x86 generic: only runtime dispatch may enable AVX2 or AVX-512.
       RUSTFLAGS: ${{ matrix.backend != 'neon' && '-Ctarget-cpu=x86-64' || '' }}
       FEATURES: ${{ matrix.features }}
+      TARGET: ${{ matrix.target }}
       LIMIT: ${{ github.event_name == 'pull_request' && '-runs=5000' || github.event_name == 'workflow_dispatch' && '-runs=1000000' || '-max_total_time=300' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -39,8 +46,20 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      - name: Require kernel execution on the checked-in seeds when supported
+        if: matrix.backend != 'portable'
+        shell: bash
+        run: |
+          # Replay with audits separately so logging never fills the campaign logs.
+          audit=$FEATURES
+          for isa in avx2 avx512 neon; do
+            if [[ "$FEATURES" == *"$isa"* ]]; then audit+=,rust-edlib/$isa-audit; fi
+          done
+          cargo +nightly fuzz run "$audit" "$TARGET" fuzz/corpus/"$TARGET"/seed-* \
+            -- -runs=1 -timeout=10 2>dispatch || { tail -100 dispatch >&2; exit 1; }
+          bash tools/check-fuzz-dispatch.sh "$TARGET" "${{ matrix.backend }}" dispatch
       - name: Check against independent oracles
-        run: cargo +nightly fuzz run "$FEATURES" "${{ matrix.target }}" -- "$LIMIT" -timeout=10
+        run: cargo +nightly fuzz run "$FEATURES" "$TARGET" -- "$LIMIT" -timeout=10
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:

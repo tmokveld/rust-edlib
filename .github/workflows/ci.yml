@@ -41,16 +41,20 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked --features "${{ matrix.features }}"
-      - name: Require native updates on capable x86 runners
+      - name: Compare single-ISA builds with portable and require native execution when supported
         if: matrix.features == 'avx2' || matrix.features == 'avx512'
         run: |
           if [[ "${{ matrix.features }}" == avx2 ]] && grep -qw avx2 /proc/cpuinfo; then
-            bash tools/differential.sh current native-avx2 --audit-only
+            bash tools/differential.sh current native-avx2
           elif [[ "${{ matrix.features }}" == avx512 ]] && grep -qw avx512f /proc/cpuinfo; then
-            bash tools/differential.sh current native --audit-only
+            bash tools/differential.sh current native
           else
-            echo 'No native support; exercised portable fallback.'
+            echo '::notice::No native support; comparing the portable fallback.'
+            bash tools/differential.sh current "${{ matrix.features }}"
           fi
+      - name: Compare combined x86 dispatch with portable
+        if: matrix.features == 'avx2,avx512,neon'
+        run: bash tools/differential.sh current both
       - name: Test NEON fallback and build all audit features on x86
         if: matrix.features == 'avx2,avx512,neon'
         run: |
@@ -65,8 +69,9 @@ jobs:
           rustc --edition=2024 -O --cfg edlib_simd --cfg edlib_heap tools/controls.rs \
             --extern rust_edlib=target/debug/librust_edlib.rlib -o target/fallback
           qemu-x86_64 -cpu Nehalem target/fallback width --smoke local-leaf 2>target/cpu
-          grep -Fx 'runtime x86_64 avx2=false avx512f=false' target/cpu
+          grep -Fx 'runtime x86_64 avx2=false avx512f=false avx512bw=false' target/cpu
           qemu-x86_64 -cpu Nehalem target/fallback simd --smoke batch-
+          qemu-x86_64 -cpu Nehalem target/fallback search --smoke
 
   neon:
     strategy:

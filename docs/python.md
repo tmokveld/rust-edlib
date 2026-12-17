@@ -175,4 +175,4 @@ python -m unittest discover -s rust-edlib-py/tests
 
 To produce a wheel and source archive locally, install `maturin` (1.12 or later, below 2), change into `rust-edlib-py` and run `maturin build --release --locked` and `maturin sdist`.
 
-Wheels include NEON on standard ARM64 targets. On x86-64 the extension checks CPU and OS support for AVX2 and AVX-512F at runtime. Multiword global scores, paths and `ShortInfixBatch.endpoints` can use these backends. Unsupported CPUs use portable Rust. Build without native CPU flags when distributing wheels.
+Wheels can accelerate multiword global scores and paths, `InfixQuery` scores and endpoints, and `ShortInfixBatch` scans including both overhang methods. Wheels include NEON on standard little-endian ARM64 targets. On x86-64 the extension checks CPU and OS support for AVX2 and AVX-512F at runtime. The 8- and 16-bit AVX-512 batch kernels also require AVX-512BW. Without BW, short queries can still use wider AVX-512F lanes or AVX2. Other inputs and unsupported CPUs use portable Rust. Build without native CPU flags when distributing wheels.

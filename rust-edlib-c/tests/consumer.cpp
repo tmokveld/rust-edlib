@@ -102,26 +102,32 @@ static rust_edlib_bytes bytes(const std::string &s) {
 
 struct Scan {
     std::thread::id caller;
-    size_t end;
-    unsigned calls;
+    size_t first, count;
+    size_t hits[17]{};
 };
 
 extern "C" int32_t visit(void *context, size_t index, size_t end, size_t score) {
     auto &scan = *static_cast<Scan *>(context);
     CHECK(scan.caller == std::this_thread::get_id());
-    CHECK(index == 0 && end == scan.end && score == 0);
-    ++scan.calls;
+    CHECK(index < scan.count && end == scan.first + scan.hits[index] && score == 0);
+    ++scan.hits[index];
     return 0;
 }
 
 int main() {
     rust_edlib_infix *query;
-    rust_edlib_short_batch *batch;
+    struct Batch {
+        size_t count, width;
+        rust_edlib_short_batch *handle = nullptr;
+    } batches[] = {{1, 64}, {17, 32}, {9, 64}};
     rust_edlib_results *result;
     {
         const std::string word(64, 'q');
-        const rust_edlib_bytes pattern = bytes(word);
-        CHECK(rust_edlib_short_batch_new(&pattern, 1, nullptr, 0, &batch) == RUST_EDLIB_OK);
+        for (auto &batch : batches) {
+            rust_edlib_bytes patterns[17];
+            for (size_t j = 0; j < batch.count; ++j) patterns[j] = {bytes(word).data, batch.width};
+            CHECK(rust_edlib_short_batch_new(patterns, batch.count, nullptr, 0, &batch.handle) == RUST_EDLIB_OK);
+        }
         CHECK(rust_edlib_infix_new(bytes(word + '\0'), nullptr, 0, &query) == RUST_EDLIB_OK);
         CHECK(rust_edlib_align(bytes(word + '\0'), bytes(word + '!'), nullptr, &result) == RUST_EDLIB_OK);
     } // Destroy the inputs before any reads or callbacks.
@@ -148,15 +154,17 @@ int main() {
 
                 size_t score;
                 CHECK(rust_edlib_infix_score(query, target, SIZE_MAX, &score) == RUST_EDLIB_OK && score == i % 2);
-                Scan scan{std::this_thread::get_id(), i + 64, 0};
-                CHECK(rust_edlib_short_endpoints(batch, target, 0, visit, &scan) == RUST_EDLIB_OK);
-                CHECK(scan.calls == 1);
+                for (const auto &batch : batches) {
+                    Scan scan{std::this_thread::get_id(), i + batch.width, batch.count};
+                    CHECK(rust_edlib_short_endpoints(batch.handle, target, 0, visit, &scan) == RUST_EDLIB_OK);
+                    for (size_t j = 0; j < batch.count; ++j) CHECK(scan.hits[j] == 65 - batch.width);
+                }
                 CHECK(cigar.data && !std::strcmp(cigar.data, standard ? "65M" : "64=1X"));
             }
         });
     }
     for (auto &thread : threads) thread.join();
     rust_edlib_results_free(result);
-    rust_edlib_short_batch_free(batch);
+    for (const auto &batch : batches) rust_edlib_short_batch_free(batch.handle);
     rust_edlib_infix_free(query);
 }

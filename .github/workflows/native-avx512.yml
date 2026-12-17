@@ -1,0 +1,40 @@
+name: Native AVX-512 release audit
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    # A generic hosted runner is acceptable only if it proves both ISAs.
+    runs-on: ${{ vars.AVX512_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    env:
+      CC: "false"
+      CXX: "false"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require AVX-512F and BW execution at the release revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          {
+            git rev-parse HEAD
+            lscpu
+            rustc -vV
+            bash tools/differential.sh current native
+          } | tee "$RUNNER_TEMP/native-avx512.log"
+          # `native` checks every BW batch role and lane width if BW is
+          # available. Its F-only fallback is not release evidence for BW.
+          grep -Fx 'runtime avx512bw available: true (x86_64)' "$RUNNER_TEMP/native-avx512.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: native-avx512-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-avx512.log
+          if-no-files-found: error

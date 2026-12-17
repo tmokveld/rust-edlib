@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rust_edlib::{InfixQuery, ShortInfixBatch, ShortOverhang};
+use rust_edlib::{EqualityPair, InfixQuery, ShortInfixBatch, ShortOverhang};
 use rust_edlib_fuzz::{Input, common::endpoint_scores};
 #[path = "../../tests/common/batch.rs"]
 mod oracle;
@@ -63,11 +63,7 @@ fn batch(input: &Input<'_>, k: usize, scores: &[usize]) {
     check_batch(&batch, t, k, lanes, Some(&edge));
 }
 
-fn search(input: &Input<'_>) {
-    let (q, t, pairs) = (input.query, input.target, input.pairs());
-    let scores = endpoint_scores(q, t, pairs, 0.0, Some(0));
-    let d = *scores.iter().min().unwrap();
-    let k = input.cutoff(d).unwrap_or(usize::MAX);
+fn prepared(q: &[u8], t: &[u8], pairs: &[EqualityPair], scores: &[usize], d: usize, k: usize) {
     let mut prepared = InfixQuery::with_equalities(q, pairs).unwrap();
     assert_eq!(prepared.distance(t), Ok(d));
     assert_eq!(prepared.distance_at_most(t, k), Ok((d <= k).then_some(d)));
@@ -87,9 +83,53 @@ fn search(input: &Input<'_>) {
     });
     assert_eq!(flow, Ok(Continue(())));
     assert_eq!(expected.next(), None);
+}
+
+fn search(input: &Input<'_>) {
+    let (q, t, pairs) = (input.query, input.target, input.pairs());
+    let scores = endpoint_scores(q, t, pairs, 0.0, Some(0));
+    let d = *scores.iter().min().unwrap();
+    let k = input.cutoff(d).unwrap_or(usize::MAX);
+    prepared(q, t, pairs, &scores, d, k);
     if (1..=64).contains(&q.len()) {
         batch(input, k, &scores);
     }
+}
+
+// W, shape, cutoff, repeating motif. A unique first-bit match propagates
+// through every active word. Keep a wide band even on the optimum pass.
+fn wide(shape: u8, cutoff: u8, motif: &[u8]) {
+    let m = [4096, 4097, 4159, 4161][usize::from(shape & 3)];
+    let pairs = [EqualityPair::new(0, 255), EqualityPair::new(255, 128)];
+    let mut query = vec![0; m];
+    query[0] = 1;
+    let mut text = Vec::with_capacity(m);
+    let mut scores = Vec::with_capacity(m + 1);
+    scores.push(m);
+    text.push(1);
+    let mut d = m - 1;
+    scores.push(d);
+    // Each prefix is no longer than the query. All possible matches fit
+    // on the diagonal; every other query byte needs an edit. This gives
+    // every suffix optimum in linear time without a large DP rectangle.
+    for (i, &byte) in motif.iter().cycle().take(m - 1).enumerate() {
+        let symbol = match (i % 2, byte & 3) {
+            (1, 0) => 0,
+            (1, 1) => 255,
+            (_, 2) => 3,
+            _ => 128, // no transitive match through 255
+        };
+        text.push(symbol);
+        d -= usize::from(matches!(symbol, 0 | 255));
+        scores.push(d);
+    }
+    let k = match cutoff & 3 {
+        0 => d - 1,
+        1 => d,
+        2 => d + 1,
+        _ => usize::MAX,
+    };
+    prepared(&query, &text, &pairs, &scores, d, k);
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -97,6 +137,11 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     search(&input);
+    if let [b'W', shape, cutoff, motif @ ..] = data
+        && !motif.is_empty()
+    {
+        wide(*shape, *cutoff, motif);
+    }
 
     // The one-byte split alone cannot reach the 16-word free-start kernel.
     // Occasionally exercise it with both literal and custom equality, at

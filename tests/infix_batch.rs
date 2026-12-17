@@ -81,8 +81,24 @@ fn ambiguous_bytes_match_in_both_directions_without_chaining() {
 }
 
 #[test]
+fn seven_and_eight_partners_match_nul_and_high_bytes_without_chaining() {
+    let pairs = [0, 1, 2, 63, 64, 128, 254, 255].map(|b| EqualityPair::new(42, b));
+    let queries: &[&[u8]] = &[&[42, 0], &[1, 42], &[255, 128], &[254, 42]];
+    for count in [7, 8] {
+        let pairs = &pairs[..count];
+        let batch = ShortInfixBatch::with_equalities(queries, pairs).unwrap();
+        compare(
+            &batch,
+            queries,
+            &[0, 1, 42, 255, 254, 128, 2, 63, 64],
+            pairs,
+        );
+    }
+}
+
+#[test]
 fn last_lane_and_partial_row_preserve_duplicate_hits_and_early_stop() {
-    for (width, lanes) in [(32, 16), (64, 8)] {
+    for (width, lanes) in [(8, 64), (16, 32), (32, 16), (64, 8)] {
         let miss = vec![b'C'; width];
         let hit = vec![b'A'; width];
         let text = vec![b'N'; width + 1];
@@ -113,7 +129,7 @@ fn last_lane_and_partial_row_preserve_duplicate_hits_and_early_stop() {
 #[test]
 fn an_early_hit_in_the_second_half_can_stop_the_whole_group() {
     let target = vec![b'A'; 1_000_000];
-    for (width, half) in [(1, 8), (32, 8), (33, 4), (64, 4)] {
+    let check = |width: usize, half: usize| {
         let miss = vec![b'B'; width];
         let hit = &target[..width];
         let mut queries = vec![miss.as_slice(); half];
@@ -132,6 +148,18 @@ fn an_early_hit_in_the_second_half_can_stop_the_whole_group() {
         // No half-row may scan the entire target before checking its neighbor.
         #[cfg(edlib_counters)]
         assert!(rust_edlib::counters::snapshot().columns <= 2 * width as u64);
+    };
+    for (width, half) in [(1, 8), (8, 8), (16, 8), (32, 8), (33, 4), (64, 4)] {
+        check(width, half);
+    }
+    // Nine short queries still fit in a single YMM. Put the hit in the
+    // first lane of the second byte or halfword vector. Also cover the
+    // first query beyond an unpacked AVX-512F row when BW is absent.
+    #[cfg(all(feature = "avx2", target_arch = "x86_64", target_pointer_width = "64"))]
+    if is_x86_feature_detected!("avx2") {
+        for (width, half) in [(1, 32), (8, 32), (16, 16), (8, 16)] {
+            check(width, half);
+        }
     }
 }
 

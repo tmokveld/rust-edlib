@@ -1,9 +1,6 @@
-// Built by controls.sh for the native panel only. Both portable and NEON
-// libraries get this same consumer, without instrumentation in timing runs.
-#[path = "../batch_op.rs"]
-mod batch_op;
-use super::{DNA, dna_reference, mixed_query, next_random, replay};
-use batch_op::BatchOp;
+// The native ARM panel and the cross-architecture search panel share the
+// same prepared scans, visitors, setup measurements and validation.
+use super::{DNA, batch_op::BatchOp, dna_reference, mixed_query, next_random, replay, staggered};
 use rust_edlib::{
     AlignConfig, AlignmentTask, EqualityPair, InfixQuery, ShortInfixBatch, ShortOverhang, align,
     distance, infix_distance,
@@ -18,13 +15,18 @@ struct Row {
     m: usize,
     n: usize,
     queries: usize,
-    k: Option<usize>,
 }
 
 impl Row {
     // Retain the first result for validation or subsequent prepared scans.
     // Only repeated calls and their destructors are inside the timed region.
-    fn measure<R>(&self, api: &str, call: impl Fn() -> R, report: impl FnOnce(&R)) -> R {
+    fn measure<R>(
+        &self,
+        api: &str,
+        limit: Option<usize>,
+        mut call: impl FnMut() -> R,
+        report: impl FnOnce(&R),
+    ) -> R {
         #[cfg(edlib_heap)]
         let base = super::heap::begin();
         #[cfg(edlib_counters)]
@@ -34,14 +36,9 @@ impl Row {
         let (allocs, peak, retained) = super::heap::end(base);
         #[cfg(edlib_counters)]
         let work = super::work();
-        print!(
-            "{}/{api}\t{}\t{}\t{}\t{}\t",
-            self.name, self.seed, self.m, self.n, self.queries
-        );
-        match self.k {
-            Some(k) => print!("{k}\t"),
-            None => print!("-\t"),
-        }
+        print!("{}/{api}\t{}\t{}\t{}", self.name, self.seed, self.m, self.n);
+        super::print_queries_and_limit(self.queries, limit);
+        print!("\t");
         report(&first);
         #[cfg(edlib_heap)]
         println!("\t{allocs}\t{peak}\t{retained}");
@@ -75,11 +72,11 @@ impl Row {
     }
 
     fn setup<R>(&self, call: impl Fn() -> R) -> R {
-        self.measure("setup", call, |_| print!("-\t-"))
+        self.measure("setup", None, call, |_| print!("-\t-"))
     }
 
     fn score(&self, api: &str, call: impl Fn() -> usize) -> usize {
-        self.measure(api, call, |d| print!("{d}\t-"))
+        self.measure(api, None, call, |d| print!("{d}\t-"))
     }
 }
 
@@ -90,7 +87,6 @@ fn global(seed: u32, name: &'static str, q: &[u8], t: &[u8], trace: bool) {
         m: q.len(),
         n: t.len(),
         queries: 1,
-        k: None,
     };
     let d = row.score("score", || distance(black_box(q), black_box(t)).unwrap());
     if trace {
@@ -100,6 +96,7 @@ fn global(seed: u32, name: &'static str, q: &[u8], t: &[u8], trace: bool) {
         };
         row.measure(
             "trace",
+            None,
             || align(black_box(q), black_box(t), &config).unwrap(),
             |a| {
                 assert_eq!(a.edit_distance(), Some(d));
@@ -118,9 +115,8 @@ fn global(seed: u32, name: &'static str, q: &[u8], t: &[u8], trace: bool) {
     }
 }
 
-fn singles(seed: u32, smoke: bool) {
+fn singles(seed: u32, smoke: bool, dna: &[u8]) {
     let mut state = seed.wrapping_mul(0x84c9_62b5);
-    let dna = dna_reference(if smoke { 4096 } else { 1_000_000 }, state);
     let mut q = dna[..32].to_vec();
     global(seed, "exact", &q, &dna[..32], false);
     q.extend_from_slice(&dna[32..64]);
@@ -180,30 +176,36 @@ fn singles(seed: u32, smoke: bool) {
             .collect();
         global(seed, "random-bytes", &bytes[..1024], &bytes[1024..], true);
     }
+}
 
-    let prepared = InfixQuery::new(&dna[..2049]).unwrap();
-    let reversed: Vec<_> = dna[..4096].iter().rev().copied().collect();
-    let row = Row {
-        name: "infix/divergent",
-        seed,
-        m: 2049,
-        n: 4096,
-        queries: 1,
-        k: Some(1024),
-    };
-    row.measure(
-        "bounded",
-        || {
-            black_box(&prepared)
-                .distance_at_most(black_box(&reversed), 1024)
-                .unwrap()
-        },
-        |d| print!("{d:?}\t-"),
-    );
+fn infix(seed: u32, smoke: bool, t: &[u8], filter: &str) {
+    if "infix/divergent".contains(filter) {
+        let prepared = InfixQuery::new(&t[..2049]).unwrap();
+        let reversed: Vec<_> = t.iter().rev().copied().collect();
+        let row = Row {
+            name: "infix/divergent",
+            seed,
+            m: 2049,
+            n: t.len(),
+            queries: 1,
+        };
+        let k = 1024;
+        row.measure(
+            "bounded",
+            Some(k),
+            || {
+                black_box(&prepared)
+                    .distance_at_most(black_box(&reversed), k)
+                    .unwrap()
+            },
+            |d| print!("{d:?}\t-"),
+        );
+    }
     for m in [32, 512] {
-        let t = &dna[..4096];
-        q.clear();
-        q.extend_from_slice(&t[1024..1024 + m]);
+        if !"infix".contains(filter) {
+            break;
+        }
+        let mut q = t[1024..1024 + m].to_vec();
         for b in q.iter_mut().step_by(32) {
             *b = b'N';
         }
@@ -213,7 +215,6 @@ fn singles(seed: u32, smoke: bool) {
             m,
             n: t.len(),
             queries: 1,
-            k: None,
         };
         let d = row.score("one-shot", || {
             infix_distance(black_box(&q), black_box(t)).unwrap()
@@ -222,6 +223,83 @@ fn singles(seed: u32, smoke: bool) {
         let prepared = row.score("prepared", || black_box(&p).distance(black_box(t)).unwrap());
         assert_eq!(prepared, d);
     }
+
+    // The exact match at the last end exercises changing active widths in
+    // the bounded score. Endpoint searches retain their original cutoff and
+    // reuse the prepared scratch. Unknown symbols cannot match any query bit.
+    let sparse = std::cell::OnceCell::new();
+    for (name, m, k) in [
+        ("infix/dense", 2048, 192),
+        ("infix/dense", 2048, 448),
+        ("infix/dense", 2048, 768),
+        ("infix/dense", 2048, 1024),
+        ("infix/partial", 2113, 1024),
+        ("infix/sparse", 2113, 1024),
+        ("infix/unknown", 2113, 1024),
+        ("infix/partial", 3073, 2048),
+        ("infix/sparse", 3073, 2048),
+    ] {
+        if !name.contains(filter) || (smoke && k != 1024) {
+            continue;
+        }
+        let input = if name == "infix/sparse" {
+            sparse
+                .get_or_init(|| {
+                    let mut state = seed;
+                    (0..t.len())
+                        .map(|_| ((next_random(&mut state) >> 16) % 97) as u8)
+                        .collect::<Vec<_>>()
+                })
+                .as_slice()
+        } else {
+            t
+        };
+        let mut prepared = InfixQuery::new(&input[input.len() - m..]).unwrap();
+        let unknown = name == "infix/unknown";
+        let target = if unknown { &[255; 4096][..] } else { input };
+        let row = Row {
+            name,
+            seed,
+            m,
+            n: target.len(),
+            queries: 1,
+        };
+        row.measure(
+            "bounded",
+            Some(k),
+            || {
+                black_box(&prepared)
+                    .distance_at_most(black_box(target), k)
+                    .unwrap()
+            },
+            |d| {
+                assert_eq!(*d, (!unknown).then_some(0));
+                print!("{d:?}\t-");
+            },
+        );
+        row.measure(
+            "endpoints",
+            Some(k),
+            || {
+                let (mut hits, mut checksum, mut last) = (0usize, 0u64, None);
+                let completed = black_box(&mut prepared)
+                    .endpoints_at_most(black_box(target), k, |end, d| {
+                        hits += 1;
+                        checksum = checksum.rotate_left(7) ^ ((end as u64) << 32 | d as u64);
+                        last = Some((end, d));
+                        Continue(())
+                    })
+                    .unwrap()
+                    .is_continue();
+                (hits, checksum, last, completed)
+            },
+            |&(hits, checksum, last, completed)| {
+                assert!(completed);
+                assert_eq!(last, (!unknown).then_some((target.len(), 0)));
+                print!("{hits}\t{checksum:016x}");
+            },
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -229,22 +307,40 @@ enum Pattern {
     Miss,
     Sparse,
     Dense,
+    Staggered,
     Custom,
     Edge,
     Stop,
 }
 
-fn batch(seed: u32, m: usize, count: usize, n: usize, pattern: Pattern) {
+fn batch(seed: u32, m: usize, count: usize, n: usize, pattern: Pattern, filter: &str) {
     use Pattern::*;
-    let mut data = dna_reference(m * count, seed.wrapping_mul(0x84c9_62b5));
-    let mut t = dna_reference(n, seed.wrapping_mul(0xcf2b_513d));
     let (name, k) = match pattern {
+        Miss => ("batch/miss", 0),
+        Sparse => ("batch/sparse", 1),
+        Dense => ("batch/dense-duplicates", 1),
+        Staggered => ("batch/staggered", 2),
+        Custom => ("batch/custom", 1),
+        Edge => ("batch/edge", m / 4 + 1),
+        Stop => ("batch/early", 0),
+    };
+    if !name.contains(filter) {
+        return;
+    }
+    let (mut data, mut t) = if matches!(pattern, Staggered) {
+        (Vec::new(), dna_reference(n, seed))
+    } else {
+        (
+            dna_reference(m * count, seed.wrapping_mul(0x84c9_62b5)),
+            dna_reference(n, seed.wrapping_mul(0xcf2b_513d)),
+        )
+    };
+    match pattern {
         Miss => {
             // Every query contains an absent byte; the target remains DNA.
             for q in data.chunks_exact_mut(m) {
                 q[m / 2] = b'X';
             }
-            ("batch/miss", 0)
         }
         Sparse | Custom => {
             let span = &mut t[n / 2..n / 2 + m];
@@ -252,37 +348,38 @@ fn batch(seed: u32, m: usize, count: usize, n: usize, pattern: Pattern) {
             if matches!(pattern, Custom) {
                 data[..2].copy_from_slice(b"AC");
                 span[..2].fill(b'N');
-                ("batch/custom", 1)
-            } else {
-                ("batch/sparse", 1)
             }
         }
         Dense => {
             let b = t[0];
             data.fill(b);
             t.fill(b);
-            ("batch/dense-duplicates", 1)
         }
+        Staggered => {}
         Edge => {
             // Put a suffix of query zero and a prefix of the last query at
             // the two edges. n <= m so both searches see the whole target.
             t.copy_from_slice(&data[m - n..m]);
             data[(count - 1) * m..][..n].copy_from_slice(&t);
-            ("batch/edge", m / 4 + 1)
         }
         Stop => {
+            // A single possible report, including in the full validation scan.
             t[..m].copy_from_slice(&data[..m]);
-            ("batch/early", 0)
+            t[m..].fill(255);
+            data[m..].fill(b'X');
         }
+    }
+    let queries = if matches!(pattern, Staggered) {
+        staggered(&t, m, count)
+    } else {
+        data.chunks_exact(m).collect()
     };
-    let queries: Vec<_> = data.chunks_exact(m).collect();
     let row = Row {
         name,
         seed,
         m,
         n,
         queries: count,
-        k: Some(k),
     };
     let pairs = [EqualityPair::new(b'A', b'N'), EqualityPair::new(b'N', b'C')];
     let prepared = if matches!(pattern, Custom) {
@@ -303,8 +400,10 @@ fn batch(seed: u32, m: usize, count: usize, n: usize, pattern: Pattern) {
         "scan"
     };
     for &op in ops {
+        let expected = op.validate(&prepared, &queries, &t, k);
         row.measure(
             op.label(infix),
+            Some(k),
             || {
                 let batch = black_box(&prepared);
                 let t = black_box(t.as_slice());
@@ -327,6 +426,7 @@ fn batch(seed: u32, m: usize, count: usize, n: usize, pattern: Pattern) {
             },
             |&(hits, checksum, stopped)| {
                 assert_eq!(stopped, matches!(pattern, Stop));
+                assert_eq!(hits, expected);
                 match pattern {
                     Miss => assert_eq!(hits, 0),
                     Stop => assert_eq!(hits, 1),
@@ -339,7 +439,7 @@ fn batch(seed: u32, m: usize, count: usize, n: usize, pattern: Pattern) {
     }
 }
 
-pub(super) fn run(columns: &str, smoke: bool) {
+pub(super) fn run(columns: &str, smoke: bool, globals: bool, filter: &str) {
     use Pattern::*;
     print!("case\tseed\tm\tn\tqueries\tk\td_or_hits\thit_checksum\t{columns}");
     #[cfg(not(any(edlib_heap, edlib_counters)))]
@@ -347,21 +447,29 @@ pub(super) fn run(columns: &str, smoke: bool) {
         "\tns_per_alignment\talignments_per_s\ttarget_B_per_s\tlane_target_B_per_s\tlogical_byte_pairs_per_s"
     );
     println!();
-    for seed in [2, 6] {
-        singles(seed, smoke);
-        for m in [32, 64] {
-            let lanes = if m == 32 { 16 } else { 8 };
-            batch(seed, m, lanes, 4096, Sparse);
-            batch(seed, m, lanes, 256, Dense);
-            batch(seed, m, lanes, 4096, Stop);
-            batch(seed, m, lanes, m, Edge);
-            batch(seed, m, 3, m / 2, Edge);
-            batch(seed, m, lanes, 100_000, Miss);
-            batch(seed, m, lanes + 1, 4096, Custom);
+    for seed in [2u32, 6] {
+        let len = if globals && !smoke { 1_000_000 } else { 4096 };
+        let dna = dna_reference(len, seed.wrapping_mul(0x84c9_62b5));
+        if globals {
+            singles(seed, smoke, &dna);
+        }
+        infix(seed, smoke, &dna[..4096], filter);
+        let scan = |m, count, n, kind| batch(seed, m, count, n, kind, filter);
+        scan(32, 16, 128, Staggered);
+        scan(16, 128, 4096, Custom);
+        for m in [8, 16, 32, 64] {
+            let lanes = 512 / m;
+            scan(m, lanes, 4096, Sparse);
+            scan(m, lanes, 256, Dense);
+            scan(m, lanes, 4096, Stop);
+            scan(m, lanes, m, Edge);
+            scan(m, 3, m / 2, Edge);
+            scan(m, lanes, if m < 32 { 4096 } else { 100_000 }, Miss);
+            scan(m, lanes + 1, 4096, Custom);
             if !smoke {
                 for count in [1, 2, 3, 4, 8, lanes + 1] {
                     if count != lanes {
-                        batch(seed, m, count, 4096, Sparse);
+                        scan(m, count, 4096, Sparse);
                     }
                 }
             }
@@ -370,12 +478,9 @@ pub(super) fn run(columns: &str, smoke: bool) {
             for (m, count, n, kind) in [
                 (4, 16, 16, Miss),
                 (8, 32, 256, Miss),
-                (8, 64, 4096, Miss),
                 (8, 65, 8, Edge),
                 (16, 33, 16, Edge),
-                (16, 32, 256, Dense),
                 (12, 64, 4096, Sparse),
-                (16, 128, 4096, Custom),
                 (20, 256, 1024, Sparse),
                 (24, 1024, 256, Miss),
                 (31, 16, 1024, Sparse),
@@ -383,7 +488,7 @@ pub(super) fn run(columns: &str, smoke: bool) {
                 (48, 32, 4096, Custom),
                 (63, 64, 4096, Miss),
             ] {
-                batch(seed, m, count, n, kind);
+                scan(m, count, n, kind);
             }
         }
     }

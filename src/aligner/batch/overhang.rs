@@ -141,33 +141,45 @@ impl ShortInfixBatch {
             let end = n.min(self.width.saturating_add(k));
             (&target[..end], 0, 0)
         };
-        #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+        let bounds = super::Suffix { n, limit, ceiling };
+        #[cfg(any(
+            all(feature = "neon", target_arch = "aarch64", target_feature = "neon"),
+            all(
+                any(feature = "avx2", feature = "avx512"),
+                target_arch = "x86_64",
+                target_pointer_width = "64"
+            )
+        ))]
         if self.count > 1 {
-            use super::neon::{Ends, scan};
+            use super::Ends;
             let positive = edge.positive;
+            let score = edge.score;
             let ends = if SUFFIX {
                 Ends::Suffix {
                     positive,
-                    n,
-                    limit,
-                    ceiling,
+                    score,
+                    bounds,
                 }
             } else {
-                Ends::Prefix {
-                    positive,
-                    score: edge.score,
-                }
+                Ends::Prefix { positive, score }
             };
-            return Ok(scan(self, text, bound, ends, visit));
+            #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
+            return Ok(super::neon::scan(self, text, bound, ends, visit));
+            #[cfg(all(
+                any(feature = "avx2", feature = "avx512"),
+                target_arch = "x86_64",
+                target_pointer_width = "64"
+            ))]
+            if let Some(kernel) = &self.x86 {
+                return Ok(kernel.scan::<SUFFIX>(self, text, bound, ends, visit));
+            }
         }
         let scan = Scan::<SUFFIX> {
             batch: self,
             edge,
             text,
-            n,
             k: bound,
-            limit,
-            ceiling,
+            bounds,
         };
         // Keep the table stride, but use fewer registers in a partial group.
         // A single query (including a one-lane remainder) is a scalar word loop.
@@ -190,8 +202,15 @@ impl ShortInfixBatch {
         match &self.masks {
             Masks::Narrow(masks) => groups!(masks, narrow, NARROW, 4, 8),
             Masks::Wide(masks) => groups!(masks, wide, WIDE, 2, 4),
-            #[cfg(all(feature = "neon", target_arch = "aarch64", target_feature = "neon"))]
-            _ => unreachable!("singletons always use a 32- or 64-bit mask"),
+            #[cfg(any(
+                all(feature = "neon", target_arch = "aarch64", target_feature = "neon"),
+                all(
+                    any(feature = "avx2", feature = "avx512"),
+                    target_arch = "x86_64",
+                    target_pointer_width = "64"
+                )
+            ))]
+            _ => unreachable!("compact masks always use a vector kernel"),
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -201,10 +220,8 @@ struct Scan<'a, const SUFFIX: bool> {
     batch: &'a ShortInfixBatch,
     edge: &'a ShortOverhang,
     text: &'a [u8],
-    n: usize,
     k: usize,
-    limit: usize,
-    ceiling: usize,
+    bounds: super::Suffix,
 }
 
 macro_rules! scan {
@@ -221,7 +238,7 @@ macro_rules! scan {
                 let k = self.k as $word;
                 let width = self.edge.width as u32;
                 let shift = width - 1;
-                let initial = if SUFFIX && self.text.len() < self.n {
+                let initial = if SUFFIX && self.text.len() < self.bounds.n {
                     <$word>::MAX // An interior restart must not discount the left edge.
                 } else {
                     self.edge.positive as $word
@@ -257,15 +274,12 @@ macro_rules! scan {
                         scores[j] = ((pv[j] & mask).count_ones() - (mv[j] & mask).count_ones()) as $word;
                         min = min.min(scores[j]);
                     }
-                    let mut increments = self.edge.positive as $word;
-                    let mut penalty = 0;
-                    for r in 1..=self.limit {
-                        if min as usize > self.ceiling - (r - 1) {
+                    for step in self.bounds.steps(self.edge.width, self.edge.positive) {
+                        if min as usize > step.ceiling {
                             break;
                         }
-                        penalty += increments & 1;
-                        increments >>= 1;
-                        let shift = width - r as u32;
+                        let penalty = step.penalty as $word;
+                        let shift = step.shift;
                         min = <$word>::MAX;
                         for j in 0..L {
                             scores[j] = scores[j] + ((mv[j] >> shift) & 1) - ((pv[j] >> shift) & 1);
@@ -274,7 +288,7 @@ macro_rules! scan {
                         if min + penalty <= k {
                             for (j, &score) in scores[..used].iter().enumerate() {
                                 if score + penalty <= k {
-                                    visit(base + j, self.n + r, (score + penalty) as usize)?;
+                                    visit(base + j, step.end, (score + penalty) as usize)?;
                                 }
                             }
                         }

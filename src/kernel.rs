@@ -22,10 +22,13 @@ mod avx2;
 #[allow(unsafe_code)]
 mod avx512;
 
+// The interleaved LD3/ST3 kernel uses little-endian lane order. On
+// big-endian AArch64 the portable recurrence preserves word order.
 #[cfg(all(
     feature = "neon",
     target_arch = "aarch64",
     target_feature = "neon",
+    target_endian = "little",
     target_pointer_width = "64"
 ))]
 #[allow(unsafe_code)]
@@ -149,6 +152,29 @@ pub(crate) fn extra_matches<'a>(
     pairs: &[EqualityPair],
     mut set: impl FnMut(usize, usize, usize),
 ) {
+    // In a small equality list every byte has at most seven partners.
+    // Pack them after a sentinel byte so zero is an ordinary partner.
+    // This avoids scanning four bitmap words per position for e.g. DNA.
+    if pairs.len() < 8 {
+        let mut partners = [1u64; 256];
+        for pair in pairs {
+            let (a, b) = (pair.first as usize, pair.second as usize);
+            if a != b {
+                partners[a] = (partners[a] << 8) | b as u64;
+                partners[b] = (partners[b] << 8) | a as u64;
+            }
+        }
+        for (index, query) in queries.into_iter().enumerate() {
+            for i in 0..query.len() {
+                let mut list = partners[query.at(i) as usize];
+                while list != 1 {
+                    set(index, i, list as u8 as usize);
+                    list >>= 8;
+                }
+            }
+        }
+        return;
+    }
     let mut neighbors = [[0u64; 4]; 256];
     for pair in pairs {
         let (a, b) = (pair.first as usize, pair.second as usize);
@@ -177,13 +203,21 @@ pub(crate) struct Profile {
     // target column, outside the block loop.
     indices: [u16; 256],
     words: Vec<u64>,
+    // Immutable after construction. Cache the native kernel's carry test
+    // across planning, retries and repeated searches, without a heap object.
     #[cfg(all(
-        feature = "neon",
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        any(
+            all(target_arch = "x86_64", any(feature = "avx2", feature = "avx512")),
+            all(
+                feature = "neon",
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        )
     ))]
-    neon_dense: std::sync::OnceLock<bool>,
+    dense: std::sync::OnceLock<bool>,
 }
 
 impl Profile {
@@ -306,12 +340,18 @@ impl Profile {
             indices,
             words,
             #[cfg(all(
-                feature = "neon",
-                target_arch = "aarch64",
-                target_feature = "neon",
-                target_pointer_width = "64"
+                target_pointer_width = "64",
+                any(
+                    all(target_arch = "x86_64", any(feature = "avx2", feature = "avx512")),
+                    all(
+                        feature = "neon",
+                        target_arch = "aarch64",
+                        target_feature = "neon",
+                        target_endian = "little"
+                    )
+                )
             ))]
-            neon_dense: std::sync::OnceLock::new(),
+            dense: std::sync::OnceLock::new(),
         })
     }
 
@@ -384,8 +424,13 @@ impl Profile {
     all(
         target_pointer_width = "64",
         any(
-            all(feature = "avx512", target_arch = "x86_64"),
-            all(feature = "neon", target_arch = "aarch64", target_feature = "neon")
+            all(target_arch = "x86_64", any(feature = "avx2", feature = "avx512")),
+            all(
+                feature = "neon",
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
         )
     ),
     repr(C)
@@ -762,12 +807,20 @@ pub(crate) struct TraceCapacity {
 }
 
 pub(crate) fn trace_capacity(profile: &Profile, n: usize, k: usize) -> TraceCapacity {
+    recording_capacity(profile, n, k, <&mut Trace>::FULL_TRACE)
+}
+
+pub(crate) fn checkpoint_width(profile: &Profile, n: usize, k: usize) -> usize {
+    recording_capacity(profile, n, k, false).words
+}
+
+fn recording_capacity(profile: &Profile, n: usize, k: usize, _trace: bool) -> TraceCapacity {
     #[cfg(all(
         any(feature = "avx2", feature = "avx512"),
         target_arch = "x86_64",
         target_pointer_width = "64"
     ))]
-    if let Some(kernel) = strips::Kernel::select(profile, n, k) {
+    if let Some(kernel) = strips::Kernel::select(profile, n, k, _trace) {
         return kernel.trace_capacity(profile, k);
     }
     let _ = n;
@@ -892,6 +945,7 @@ pub(crate) fn global_recording<'a>(
 // or stop at the next requested column and offer just that final band.
 trait Recording {
     const ROLE: &'static str;
+    const FULL_TRACE: bool = false;
 
     // Slice the active band only when the consumer needs it. In particular,
     // don't pay for a second range check per column in a score-only pass.
@@ -923,6 +977,7 @@ impl Recording for Split {
 
 impl Recording for &mut Trace {
     const ROLE: &'static str = "trace";
+    const FULL_TRACE: bool = true;
 
     #[inline]
     fn column<'a>(&mut self, _: usize, band: impl FnOnce() -> Band<'a>) {
@@ -983,7 +1038,8 @@ fn global_band<'a, R: Recording>(
         target_arch = "x86_64",
         target_pointer_width = "64"
     ))]
-    if let Some(kernel) = strips::Kernel::select(pass.profile, pass.stop, pass.bound) {
+    if let Some(kernel) = strips::Kernel::select(pass.profile, pass.stop, pass.bound, R::FULL_TRACE)
+    {
         let active = kernel.run(
             pass.profile,
             pass.target,
@@ -1002,6 +1058,7 @@ fn global_band<'a, R: Recording>(
         feature = "neon",
         target_arch = "aarch64",
         target_feature = "neon",
+        target_endian = "little",
         target_pointer_width = "64"
     ))]
     if let Some(advance) = neon::select(pass.profile, pass.bound, pass.stop, _purpose) {
@@ -1465,11 +1522,20 @@ fn semi_blocks(
         feature = "neon",
         target_arch = "aarch64",
         target_feature = "neon",
+        target_endian = "little",
         target_pointer_width = "64"
     ))]
     if free
         && let Some(advance) = neon::select(profile, best.k as usize, target.size_hint().0, "infix")
     {
+        return semi_columns(profile, target, free, best, blocks, advance);
+    }
+    #[cfg(all(
+        any(feature = "avx2", feature = "avx512"),
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    if free && let Some(advance) = strips::Kernel::infix(profile, target.size_hint().0) {
         return semi_columns(profile, target, free, best, blocks, advance);
     }
     semi_columns(profile, target, free, best, blocks, advance_words);
@@ -1585,10 +1651,10 @@ mod tests {
             let q = vec![b'A'; m];
             let profile = Profile::new(Sequence::new(&q), &[]).unwrap();
             let mut scratch = profile.scratch().unwrap();
-            for n in [15, 16, 17, 31, 32, 33, m - 1, m, m + 1, m + 63] {
+            for n in [15, 16, 17, 31, 32, 33, 95, 96, 97, m - 1, m, m + 1, m + 63] {
                 let mut t = vec![b'A'; n];
                 let gap = m.abs_diff(n);
-                for slack in [0, 1, 63, 64, 65, 127, 128] {
+                for slack in [0, 1, 63, 64, 65, 127, 128, 191, 192, 193, 194] {
                     let k = (gap + slack).min(m.max(n));
                     let width = super::trace_capacity(&profile, n, k).words;
                     let mut trace = Trace::new(width, n).unwrap();

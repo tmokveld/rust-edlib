@@ -130,7 +130,7 @@ Visitors run on the calling thread. Return zero to continue or nonzero to stop t
 
 Build natively from the repository root with Rust 1.91.1, CMake 3.22+ and a C/C++ toolchain matching the Rust host. The adapter has its own Cargo workspace and lockfile. The root Rust crate requires neither a C compiler nor binding dependencies.
 
-Both shared and static libraries include NEON on standard ARM64 targets and check for AVX2 and AVX-512F at runtime on x86-64. Multiword global scores, paths and `rust_edlib_short_endpoints` can use these backends. No ISA-specific compiler flags or ABI changes are required. Unsupported CPUs use portable Rust.
+Both libraries can accelerate multiword global scores and paths, prepared infix scores and endpoints, and short batches including prefix and suffix overhangs. They include NEON on standard little-endian ARM64 targets. On x86-64 they check CPU and OS support for AVX2 and AVX-512F at runtime. The 8- and 16-bit AVX-512 batch kernels also require AVX-512BW. Without BW, short queries can still use wider AVX-512F lanes or AVX2. Other inputs and unsupported CPUs use portable Rust. No ISA-specific compiler flags or ABI changes are required.
 
 ```sh
 sdk="$PWD/rust-edlib-c/target/sdk"

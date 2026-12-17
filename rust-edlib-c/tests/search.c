@@ -121,6 +121,61 @@ static void short_queries(void) {
     rust_edlib_short_batch_free(batch);
 }
 
+typedef struct {
+    size_t count, first, last, full, stop_after, calls, seen[65];
+} group_scan;
+
+static int32_t visit_group(void *context, size_t index, size_t end, size_t score) {
+    group_scan *s = context;
+    CHECK(index < s->count);
+    CHECK(end == s->first + s->seen[index] && end <= s->last);
+    /* One missing byte can delete the mismatch. Once the query fits,
+     * only lanes with an interior B still cost one edit. */
+    CHECK(score == (size_t)(end < s->full || index % 7 == 3));
+    ++s->seen[index];
+    return ++s->calls == s->stop_after;
+}
+
+static void packed_queries(size_t count, size_t width) {
+    uint8_t match[64], changed[64], text[65];
+    rust_edlib_bytes queries[65], target = bytes(text, width + 1);
+    const rust_edlib_equality pairs[] = { { 'A', 255 }, { 255, 'B' } };
+    rust_edlib_short_batch *batch;
+    rust_edlib_overhang *edge;
+    enum { ORDINARY, PREFIX, SUFFIX };
+    const size_t first[] = { width - 1, width - 2, width + 2 };
+    size_t i, role, trial;
+    memset(text, 'A', sizeof text);
+    memset(match, 255, sizeof match);
+    memcpy(changed, match, width);
+    changed[width / 2] = 'B';
+    /* Adjacent groups differ, and the lone tail duplicates lane zero. */
+    for (i = 0; i < count; ++i) queries[i] = bytes(i % 7 == 3 ? changed : match, width);
+    CHECK(rust_edlib_short_batch_new(queries, count, pairs, 2, &batch) == RUST_EDLIB_OK);
+    CHECK(rust_edlib_overhang_new(width, 0.5f, 1, &edge) == RUST_EDLIB_OK);
+
+    for (role = ORDINARY; role <= SUFFIX; ++role) {
+        size_t last = target.len + (role == SUFFIX);
+        size_t total = count * (last - first[role] + 1);
+        /* Cancel one callback short of completion, then restart the same handle. */
+        for (trial = 0; trial < 2; ++trial) {
+            group_scan s = { count, first[role], last, width - (role == PREFIX),
+                             trial ? 0 : total - 1, 0, { 0 } };
+            rust_edlib_status status;
+            if (role == ORDINARY)
+                status = rust_edlib_short_endpoints(batch, target, 1, visit_group, &s);
+            else if (role == PREFIX)
+                status = rust_edlib_overhang_prefix(batch, target, 1, edge, visit_group, &s);
+            else
+                status = rust_edlib_overhang_suffix(batch, target, 1, edge, visit_group, &s);
+            CHECK(status == (trial ? RUST_EDLIB_OK : RUST_EDLIB_STOPPED));
+            CHECK(s.calls == (trial ? total : s.stop_after));
+        }
+    }
+    rust_edlib_overhang_free(edge);
+    rust_edlib_short_batch_free(batch);
+}
+
 static void overhangs(void) {
     const endpoint third[] = { { 3, 0 } }, rounded[] = { { 1, 7 } };
     scan prefix = { { LANE(third), LANE(third) } }, suffix = { { LANE(third), LANE(third) } };
@@ -203,6 +258,10 @@ static void validation(void) {
 void searches(void) {
     infix();
     short_queries();
+    packed_queries(65, 8);
+    packed_queries(33, 16);
+    packed_queries(17, 32);
+    packed_queries(9, 64);
     overhangs();
     validation();
 }

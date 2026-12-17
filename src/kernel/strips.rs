@@ -1,12 +1,23 @@
-//! Global band planning, pruning and recording for register-resident strips.
-//! The selected backend owns only the recurrence over a dense rectangle.
+//! x86 kernel selection and global strip management. Infix uses the
+//! portable column driver with a vectorized update, not strip pruning.
 
-use super::{Band, Block, Profile, Recording, Sequence, Trace, TraceCapacity};
+use super::{
+    Band, Block, Deltas, Profile, Recording, Sequence, Trace, TraceCapacity, advance_words,
+};
 use std::ops::Range;
 
 // The driver and both backends must agree on the number of row pointers
 // and the number of horizontal carries that can be live at once.
 pub(super) const STRIP: usize = 32;
+
+// Full-group column transposes and AVX-512 gather/scatter strides both
+// address Block as three consecutive 64-bit fields.
+const _: () = {
+    assert!(size_of::<Block>() == 24);
+    assert!(std::mem::offset_of!(Block, p) == 0);
+    assert!(std::mem::offset_of!(Block, m) == 8);
+    assert!(std::mem::offset_of!(Block, score) == 16);
+};
 
 pub(super) enum Output<'a> {
     ScoreUntil(usize),
@@ -17,7 +28,7 @@ pub(super) enum Kernel {
     #[cfg(feature = "avx512")]
     Avx512(super::avx512::Kernel),
     #[cfg(feature = "avx2")]
-    Avx2(super::avx2::Kernel, bool),
+    Avx2(super::avx2::Kernel),
 }
 
 // Only the driver can construct this view. The pointers borrow the profile
@@ -59,21 +70,24 @@ impl Trace {
 // final padded word, which has no successor. Other rows qualify if every
 // word has a match below bit 63.
 fn local_carries(profile: &Profile) -> bool {
-    profile.words[profile.blocks..]
-        .iter()
-        .all(|&eq| eq << 1 != 0)
+    *profile.dense.get_or_init(|| {
+        profile.words[profile.blocks..]
+            .iter()
+            .all(|&eq| eq << 1 != 0)
+    })
 }
 
 impl Kernel {
     // Planning and execution must agree, including when an unbounded first
     // trace spends its rounding slack. A split processes only `stop` columns.
-    pub(super) fn select(profile: &Profile, stop: usize, _k: usize) -> Option<Self> {
+    pub(super) fn select(profile: &Profile, stop: usize, _k: usize, _trace: bool) -> Option<Self> {
         if profile.blocks < 2 || stop < 16 {
             return None;
         }
-        // One YMM covers the entire rounded band through k=192. Above
-        // that boundary a second group is costlier than one ZMM. Put the
-        // crossover on a word edge so spending trace slack cannot cross it.
+        // With equal lengths k=193 still has the same two diagonal limits
+        // as 192. At 194 a second YMM group is common. For full traces keep
+        // the crossover on a word edge (the planner can spend rounding
+        // slack), and avoid ZMM scatters for small recorded leaves.
         #[cfg(feature = "avx512")]
         let wide = super::avx512::Kernel::detect();
         #[cfg(feature = "avx2")]
@@ -81,16 +95,20 @@ impl Kernel {
             && let Some(kernel) = super::avx2::Kernel::detect()
         {
             #[cfg(feature = "avx512")]
-            if _k > 3 * 64
-                && profile.blocks > 4
-                && let Some(wide) = wide
             {
-                return Some(Self::Avx512(wide));
+                let prefer_zmm = if _trace {
+                    _k > 3 * 64 && profile.blocks > 24
+                } else {
+                    _k > 3 * 64 + 1 && profile.blocks > 4
+                };
+                if prefer_zmm && let Some(wide) = wide {
+                    return Some(Self::Avx512(wide));
+                }
             }
-            // Very wide sparse profiles lost to paired u128 on Zen 3.
-            let local = local_carries(profile);
-            if _k <= 32 * 64 || profile.blocks <= 33 || local {
-                return Some(Self::Avx2(kernel, local));
+            // Moderately wide sparse bands still amortize propagation on
+            // EPYC. Reserve paired u128 for genuinely wide sparse passes.
+            if _k <= 64 * 64 || profile.blocks <= 65 || local_carries(profile) {
+                return Some(Self::Avx2(kernel));
             }
         }
         #[cfg(feature = "avx512")]
@@ -99,13 +117,65 @@ impl Kernel {
         None
     }
 
+    // Free starts require a decision after every column, not a rectangle.
+    // Detect both kernels once: a single search can shrink below two ZMM
+    // groups, use YMMs, then grow back. Only full words enter the transpose.
+    pub(super) fn infix(
+        profile: &Profile,
+        stop: usize,
+    ) -> Option<impl FnMut(&mut [Block], &[u64], &mut Deltas) -> isize> {
+        if stop < 64 || profile.len < 8 * 64 {
+            return None;
+        }
+        #[cfg(feature = "avx512")]
+        let wide = (profile.len >= 16 * 64)
+            .then(super::avx512::Kernel::detect)
+            .flatten();
+        #[cfg(not(feature = "avx512"))]
+        let wide = None::<()>;
+        #[cfg(feature = "avx2")]
+        let narrow = super::avx2::Kernel::detect();
+        #[cfg(not(feature = "avx2"))]
+        let narrow = None::<()>;
+        if wide.is_none() && narrow.is_none() {
+            return None;
+        }
+        let local = local_carries(profile);
+        #[cfg(any(feature = "avx2-audit", feature = "avx512-audit"))]
+        let mut logged = [false; 2];
+        Some(
+            move |blocks: &mut [Block], row: &[u64], carry: &mut Deltas| {
+                let (score, _zmm) = match (&wide, &narrow) {
+                    #[cfg(feature = "avx512")]
+                    (Some(cpu), _) if blocks.len() >= 16 => {
+                        (cpu.column(blocks, row, carry, local), true)
+                    }
+                    #[cfg(feature = "avx2")]
+                    (_, Some(cpu)) if blocks.len() >= 8 => {
+                        (cpu.column(blocks, row, carry, local), false)
+                    }
+                    _ => return advance_words(blocks, row, carry),
+                };
+                #[cfg(any(feature = "avx2-audit", feature = "avx512-audit"))]
+                if !std::mem::replace(&mut logged[usize::from(_zmm)], true) {
+                    let backend = if _zmm { "avx512f" } else { "avx2" };
+                    eprintln!(
+                        "rust-edlib: executed {backend} infix words={} local={local}",
+                        blocks.len()
+                    );
+                }
+                score
+            },
+        )
+    }
+
     #[inline]
     fn advance<const RECORD: bool>(&self, strip: Strip<'_, RECORD>, local: bool) {
         match self {
             #[cfg(feature = "avx512")]
             Self::Avx512(kernel) => kernel.advance(strip, local),
             #[cfg(feature = "avx2")]
-            Self::Avx2(kernel, _) => kernel.advance(strip, local),
+            Self::Avx2(kernel) => kernel.advance(strip, local),
         }
     }
 
@@ -153,12 +223,7 @@ impl Kernel {
         let mut active = 0..0;
         #[cfg(feature = "avx2")]
         let max_words = self.trace_capacity(profile, k).words;
-        let local_carries = match self {
-            #[cfg(feature = "avx512")]
-            Self::Avx512(_) => local_carries(profile),
-            #[cfg(feature = "avx2")]
-            Self::Avx2(_, local) => *local,
-        };
+        let local_carries = local_carries(profile);
         let mut start = 0;
         while start < stop {
             let output = recording.strip(stop);
@@ -294,12 +359,23 @@ impl Kernel {
         assert!(masks.len() <= STRIP);
         let mut scalar = initial.to_vec();
         let mut expected = Vec::with_capacity(initial.len() * masks.len());
+        let mut column = initial.to_vec();
         for row in masks {
             assert_eq!(row.len(), initial.len());
             let mut carry = super::Deltas::ANCHORED;
             for (block, &eq) in scalar.iter_mut().zip(row) {
                 carry = block.advance(eq, carry, 63);
             }
+            let mut incoming = Deltas::ANCHORED;
+            let bottom = match self {
+                #[cfg(feature = "avx2")]
+                Self::Avx2(cpu) => cpu.column(&mut column, row, &mut incoming, local),
+                #[cfg(feature = "avx512")]
+                Self::Avx512(cpu) => cpu.column(&mut column, row, &mut incoming, local),
+            };
+            assert_states(&column, &scalar);
+            assert_eq!((incoming.p, incoming.m), (carry.p, carry.m));
+            assert_eq!(bottom, scalar.last().unwrap().score);
             expected.extend_from_slice(&scalar);
         }
 

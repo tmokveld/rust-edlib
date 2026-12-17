@@ -11,7 +11,9 @@ use rust_edlib::{
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 // Older controls can still target revisions without the batch API.
-#[cfg(edlib_neon_panel)]
+#[cfg(any(edlib_neon_panel, edlib_simd))]
+mod batch_op;
+#[cfg(any(edlib_neon_panel, edlib_simd))]
 #[path = "controls/neon.rs"]
 mod neon;
 
@@ -75,8 +77,8 @@ mod heap {
 }
 
 #[cfg(not(any(edlib_heap, edlib_counters)))]
-fn sample(calls_per_repeat: usize, run: impl Fn()) -> (usize, f64) {
-    let batch = |repeats| {
+fn sample(calls_per_repeat: usize, mut run: impl FnMut()) -> (usize, f64) {
+    let mut batch = |repeats| {
         let start = std::time::Instant::now();
         for _ in 0..repeats {
             run();
@@ -134,6 +136,13 @@ fn print_work(totals: [u64; 10], #[cfg(edlib_schedule)] passes: Vec<(usize, bool
     }
 }
 
+fn print_queries_and_limit(queries: usize, limit: Option<usize>) {
+    match limit {
+        Some(k) => print!("\t{queries}\t{k}"),
+        None => print!("\t{queries}\t-"),
+    }
+}
+
 struct Case<'a> {
     name: &'a str,
     q: &'a [u8],
@@ -149,13 +158,14 @@ impl Case<'_> {
         run: impl Fn(&[u8], &[u8]) -> R,
         check: impl Fn(R, &[u8], &mut DefaultHasher) -> (Option<usize>, usize),
     ) {
-        self.batch(api, limit, |_| (), |_, q, t| run(q, t), check)
+        self.batch(api, limit, 1, |_| (), |_, q, t| run(q, t), check)
     }
 
     fn batch<'a, P, R>(
         &'a self,
         api: &str,
         limit: Option<usize>,
+        queries: usize,
         prepare: impl Fn(&'a [u8]) -> P,
         run: impl Fn(&P, &[u8], &[u8]) -> R,
         check: impl Fn(R, &[u8], &mut DefaultHasher) -> (Option<usize>, usize),
@@ -217,6 +227,7 @@ impl Case<'_> {
             self.d,
             hash.finish()
         );
+        print_queries_and_limit(queries, limit);
         #[cfg(edlib_heap)]
         println!(
             "\t{:.2}\t{peak}\t{:.2}",
@@ -1059,6 +1070,7 @@ fn prepared_infix() {
                 c.batch(
                     "prepared",
                     None,
+                    1,
                     |q| rust_edlib::InfixQuery::new(q).unwrap(),
                     |p, _, t| p.distance(t).unwrap(),
                     |s, _, _| (Some(s), 0),
@@ -1073,6 +1085,7 @@ fn prepared_infix() {
                     c.batch(
                         "prepared-bounded",
                         Some(d),
+                        1,
                         |q| rust_edlib::InfixQuery::new(q).unwrap(),
                         |p, _, t| p.distance_at_most(t, d).unwrap(),
                         |s, _, _| (s, 0),
@@ -1239,11 +1252,14 @@ fn width(smoke: bool, filter: &str) {
         t[q.len() - 1] = 255;
         t[1984..2016].fill(255);
         let d = std::cell::OnceCell::new();
-        for words in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32, 33, 48, 64] {
-            if smoke && !matches!(words, 1 | 3 | 7 | 12 | 24 | 48) {
-                continue;
-            }
-            let name = format!("{label}-{words}");
+        let widths = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32, 33, 48, 64];
+        // Include both sides of the score crossover and the old sparse cliff.
+        let bounds = widths
+            .into_iter()
+            .filter(|&w| !smoke || matches!(w, 1 | 3 | 7 | 12 | 24 | 32 | 48))
+            .map(|w| (format!("{label}-{w}"), 64 * w))
+            .chain([191, 193, 194, 2047, 2049].map(|k| (format!("{label}-k{k}"), k)));
+        for (name, k) in bounds {
             if name.contains(filter) {
                 Case {
                     name: &name,
@@ -1251,7 +1267,7 @@ fn width(smoke: bool, filter: &str) {
                     targets: &[&t],
                     d: *d.get_or_init(|| distance(q, &t).unwrap()),
                 }
-                .bounded("bound", 64 * words);
+                .bounded("bound", k);
             }
         }
 
@@ -1278,6 +1294,9 @@ fn width(smoke: bool, filter: &str) {
             ("leaf-128", 128, 64),
             ("leaf", 1024, 512),
             ("leaf-1536", 1536, 1024),
+            ("leaf-1537", 1537, 1024),
+            ("leaf-1600-k192", 1600, 192),
+            ("leaf-1600-k193", 1600, 193),
         ] {
             let name = format!("{label}-{suffix}");
             if name.contains(filter) {
@@ -1296,9 +1315,9 @@ fn width(smoke: bool, filter: &str) {
 
         // A unit path preserves orientation. A score-only API could swap
         // inputs and turn these short target strips into a one-word query.
-        for n in [15, 16, 17, 31, 32, 33, 63, 64, 65] {
+        for n in [15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97] {
             let name = format!("{label}-strip-{n}");
-            if !name.contains(filter) || (smoke && !matches!(n, 31 | 32 | 33)) {
+            if !name.contains(filter) || (smoke && !matches!(n, 31 | 32 | 33 | 95 | 96 | 97)) {
                 continue;
             }
             let mut short = q[..n].to_vec();
@@ -1317,8 +1336,18 @@ fn width(smoke: bool, filter: &str) {
         // The full band doesn't fit a single saved trace. Use the same
         // known score for a configured distance with a real extra equality.
         let checkpoint = format!("{label}-checkpoint");
-        let custom = format!("{label}-custom");
-        if checkpoint.contains(filter) || custom.contains(filter) {
+        // At 4,097 bytes a cutoff of 4,097 would be vacuous. Use the same
+        // 128-word profile on both sides of the wide sparse fallback.
+        let configured = [
+            (format!("{label}-custom"), 2048),
+            (format!("{label}-wide-k4096"), 4096),
+            (format!("{label}-wide-k4097"), 4097),
+        ];
+        let mut selected = configured
+            .into_iter()
+            .filter(|(name, _)| name.contains(filter))
+            .peekable();
+        if checkpoint.contains(filter) || selected.peek().is_some() {
             let mut target = source.clone();
             for byte in target.iter_mut().step_by(4) {
                 *byte = 255;
@@ -1333,7 +1362,7 @@ fn width(smoke: bool, filter: &str) {
                 }
                 .alignment(Global, Path, target.len(), Some(d));
             }
-            if custom.contains(filter) {
+            if selected.peek().is_some() {
                 // In carry-custom only the first query bit matches 254.
                 // It generates a minus carry into a run of empty words.
                 if alphabet == 97 {
@@ -1341,29 +1370,42 @@ fn width(smoke: bool, filter: &str) {
                 }
                 target[0] = 254;
                 target[1] = 255; // Keep exactly d forced substitutions.
-                let config = AlignConfig {
-                    max_distance: Some(d),
-                    additional_equalities: &[EqualityPair::new(source[0], 254)],
-                    ..Default::default()
-                };
-                Case {
-                    name: &custom,
-                    q: &source,
-                    targets: &[&target],
-                    d,
+                for (name, k) in selected {
+                    let config = AlignConfig {
+                        max_distance: Some(k),
+                        additional_equalities: &[EqualityPair::new(source[0], 254)],
+                        ..Default::default()
+                    };
+                    Case {
+                        name: &name,
+                        q: &source,
+                        targets: &[&target],
+                        d,
+                    }
+                    .measure(
+                        "distance",
+                        Some(k),
+                        |q, t| align(q, t, &config).unwrap().edit_distance(),
+                        |score, _, _| (score, 0),
+                    );
                 }
-                .measure(
-                    "distance",
-                    Some(d),
-                    |q, t| align(q, t, &config).unwrap().edit_distance(),
-                    |score, _, _| (score, 0),
-                );
             }
         }
     }
 }
 
-// Only this panel requires the short batch API from the source under test.
+// Offset the planted hits one query at a time rather than reporting every
+// lane at once. Both visitor shapes use the same input windows.
+#[cfg(any(edlib_neon_panel, edlib_simd))]
+fn staggered(t: &[u8], m: usize, count: usize) -> Vec<&[u8]> {
+    (0..count)
+        .map(|i| {
+            let start = i * (t.len() - m) / count;
+            &t[start..start + m]
+        })
+        .collect()
+}
+
 #[cfg(edlib_simd)]
 mod simd {
     use super::*;
@@ -1514,13 +1556,18 @@ mod simd {
 
     fn batches(seed: u32, smoke: bool, filter: &str) {
         for n in [128, 4096] {
-            if smoke && n == 128 {
-                continue;
-            }
             let dna = std::cell::OnceCell::new();
-            for (m, lanes) in [(32, 8), (64, 4)] {
-                for count in [1, lanes - 1, lanes, lanes + 1, 2 * lanes, 2 * lanes + 1, 64] {
-                    if smoke && count != lanes && count != lanes + 1 {
+            for (m, lanes) in [(8, 32), (16, 16), (32, 8), (64, 4)] {
+                let counts = [1, lanes - 1, lanes, lanes + 1, 2 * lanes, 2 * lanes + 1]
+                    .into_iter()
+                    .chain((2 * lanes < 64).then_some(64));
+                for count in counts {
+                    let in_smoke = if n == 128 {
+                        count == 2 * lanes
+                    } else {
+                        count == lanes || count == lanes + 1
+                    };
+                    if smoke && !in_smoke {
                         continue;
                     }
                     let name = format!("batch-{m}x{count}-n{n}-s{seed}");
@@ -1528,18 +1575,15 @@ mod simd {
                         continue;
                     }
                     let t = dna.get_or_init(|| dna_reference(n, seed));
-                    let mut queries: Vec<_> = (0..count)
-                        .map(|i| {
-                            let start = i * (n - m) / count;
-                            &t[start..start + m]
-                        })
-                        .collect();
+                    let mut queries = staggered(t, m, count);
                     if count % lanes == 1 && count > 1 {
                         queries[count - 1] = queries[0];
                     }
                     let batch = ShortInfixBatch::new(&queries).unwrap();
-                    // Different group sizes can interleave callbacks differently.
-                    // Check a commutative digest against the single-query scans.
+                    let k = 2;
+                    let expected = batch_op::BatchOp::Infix.validate(&batch, &queries, t, k);
+                    // Keep this cheap, order-independent visitor in the timed
+                    // scan. Exact per-query verification above is not timed.
                     let empty = (usize::MAX, 0usize, 0u64);
                     let record =
                         |hits: &mut (usize, usize, u64), index: usize, end: usize, score: usize| {
@@ -1550,32 +1594,26 @@ mod simd {
                             hits.2 = hits.2.wrapping_add(mix);
                             ControlFlow::<()>::Continue(())
                         };
-                    let mut expected = empty;
-                    for i in 0..count {
-                        let _ = batch
-                            .query_endpoints_at_most(i, t, 2, |end, d| {
-                                record(&mut expected, i, end, d)
-                            })
-                            .unwrap();
-                    }
                     Case {
                         name: &name,
                         q: queries[0],
                         targets: &[t],
                         d: 0,
                     }
-                    .measure(
+                    .batch(
                         "scan",
-                        None,
-                        |_, t| {
+                        Some(k),
+                        count,
+                        |_| (),
+                        |_, _, t| {
                             let mut hits = empty;
                             let _ = batch
-                                .endpoints_at_most(t, 2, |i, end, d| record(&mut hits, i, end, d))
+                                .endpoints_at_most(t, k, |i, end, d| record(&mut hits, i, end, d))
                                 .unwrap();
                             hits
                         },
                         |hits, _, hash| {
-                            assert_eq!(hits, expected);
+                            assert_eq!(hits.1, expected);
                             hits.2.hash(hash);
                             (Some(hits.0), hits.1)
                         },
@@ -1585,32 +1623,70 @@ mod simd {
         }
     }
 
-    // Only the first query in the second half-row matches. Time the break,
-    // not preparation or a full scan with a nearly empty hit stream.
+    // Only one query matches. A late half-row should stop immediately;
+    // a later group has to wait for the preceding group to finish.
     fn early_stops(filter: &str) {
-        for (m, half) in [(1, 8), (32, 8), (64, 4)] {
-            let name = format!("stop-{m}x{}-n1000000", half + 1);
+        for (m, index, n) in [
+            (1, 8, 1_000_000),
+            (32, 8, 1_000_000),
+            (64, 4, 1_000_000),
+            (8, 32, 4096),
+            (16, 16, 4096),
+            (8, 64, 4096),
+            (16, 32, 4096),
+            (32, 16, 4096),
+            (64, 8, 4096),
+        ] {
+            let name = format!("stop-{m}x{}-n{n}", index + 1);
             if !name.contains(filter) {
                 continue;
             }
-            let target = vec![b'A'; 1_000_000];
+            let target = vec![b'A'; n];
             let miss = vec![b'B'; m];
-            let mut queries = vec![miss.as_slice(); half];
+            let mut queries = vec![miss.as_slice(); index];
             queries.push(&target[..m]);
             let batch = ShortInfixBatch::new(&queries).unwrap();
+            let k = 0;
+
+            // Only the last lane can report, at every end from m through n.
+            // Compare both complete streams to that exact sequence without
+            // retaining a million hits. The measured visitor still breaks.
+            for singles in [false, true] {
+                let mut ends = m..=n;
+                let mut check = |i, end, score| {
+                    assert_eq!((i, score), (index, 0));
+                    assert_eq!(ends.next(), Some(end));
+                    ControlFlow::Continue(())
+                };
+                if singles {
+                    for i in 0..queries.len() {
+                        let flow = batch
+                            .query_endpoints_at_most(i, &target, k, |end, d| check(i, end, d))
+                            .unwrap();
+                        assert!(flow.is_continue());
+                    }
+                } else {
+                    let flow = batch.endpoints_at_most(&target, k, check).unwrap();
+                    assert!(flow.is_continue());
+                }
+                assert!(ends.next().is_none());
+            }
+
             Case {
                 name: &name,
                 q: queries[0],
                 targets: &[&target],
                 d: 0,
             }
-            .measure(
+            .batch(
                 "break",
-                Some(0),
-                |_, t| {
+                Some(k),
+                queries.len(),
+                |_| (),
+                |_, _, t| {
                     let mut hit = None;
                     let flow = batch
-                        .endpoints_at_most(t, 0, |i, end, score| {
+                        .endpoints_at_most(t, k, |i, end, score| {
                             hit = Some((i, end, score));
                             ControlFlow::Break(())
                         })
@@ -1618,7 +1694,7 @@ mod simd {
                     (flow, hit)
                 },
                 |result, _, hash| {
-                    assert_eq!(result, (ControlFlow::Break(()), Some((half, m, 0))));
+                    assert_eq!(result, (ControlFlow::Break(()), Some((index, m, 0))));
                     result.1.hash(hash);
                     (Some(0), 1)
                 },
@@ -1642,9 +1718,10 @@ mod simd {
 fn main() {
     #[cfg(target_arch = "x86_64")]
     eprintln!(
-        "runtime x86_64 avx2={} avx512f={}",
+        "runtime x86_64 avx2={} avx512f={} avx512bw={}",
         is_x86_feature_detected!("avx2"),
-        is_x86_feature_detected!("avx512f")
+        is_x86_feature_detected!("avx512f"),
+        is_x86_feature_detected!("avx512bw")
     );
     #[cfg(target_arch = "aarch64")]
     eprintln!(
@@ -1663,11 +1740,11 @@ fn main() {
     let panel = args.next().unwrap();
     let smoke = args.next().as_deref() == Some("--smoke");
     let filter = args.next().unwrap_or_default();
-    #[cfg(edlib_neon_panel)]
-    if panel == "neon" {
-        return neon::run(columns, smoke);
+    #[cfg(any(edlib_neon_panel, edlib_simd))]
+    if panel == "neon" || panel == "search" {
+        return neon::run(columns, smoke, panel == "neon", &filter);
     }
-    println!("case\tm\tn\ttargets\td\tstatus\tspans\tchecksum\t{columns}");
+    println!("case\tm\tn\ttargets\td\tstatus\tspans\tchecksum\tqueries\tk\t{columns}");
     match panel.as_str() {
         "profiles" => return profiles(),
         "trace" => return traceback(),

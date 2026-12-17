@@ -85,6 +85,51 @@ fn mixed_bytes_duplicates_and_partial_groups_match_across_word_boundaries() {
 }
 
 #[test]
+fn narrow_high_lane_matches_at_both_discounted_edges() {
+    let pairs = [EqualityPair::new(0, 255), EqualityPair::new(255, 128)];
+    let (miss, hit, text) = ([0; 16], [255; 16], [128; 16]);
+    for (m, lanes) in [(8, 64), (16, 32)] {
+        let mut queries = vec![&miss[..m]; lanes - 1];
+        queries.extend([&hit[..m], &hit[..m]]);
+        // At k=0 only the top lane and its duplicate in the next group
+        // match. One overhanging byte at either edge rounds down to zero.
+        compare_batch(
+            &queries,
+            &[&text[..m]],
+            &pairs,
+            0.7,
+            None,
+            &[0, 1, m, usize::MAX],
+            true,
+        );
+    }
+}
+
+#[test]
+fn packed_rows_mask_inactive_lanes_and_restart_after_late_breaks() {
+    let pairs = [EqualityPair::new(0, 255), EqualityPair::new(255, 128)];
+    for (m, lanes) in [(8, 64), (16, 32), (32, 16), (64, 8)] {
+        // Distinct windows make lane swaps visible. The last query is
+        // duplicated across the row boundary, including at bit 63.
+        let text: Vec<_> = (0..2 * m + lanes + 1).map(|i| (i * 137) as u8).collect();
+        let mut queries: Vec<_> = text.windows(m).take(lanes).collect();
+        queries.push(queries[lanes - 1]);
+        let cutoffs = [0, 1, m / 2, m - 1, m, usize::MAX / 2 + 1, usize::MAX];
+        for count in [lanes - 1, lanes, lanes + 1] {
+            compare_batch(
+                &queries[..count],
+                &[&text, &text[..m / 2], &[255, 128, 0]],
+                &pairs,
+                0.7,
+                None,
+                &cutoffs,
+                true,
+            );
+        }
+    }
+}
+
+#[test]
 fn short_targets_round_both_edges_independently_in_f32() {
     let queries: &[&[u8]] = &[b"ACGT", b"TCGA", b"ACGT"];
     for target in [b"".as_slice(), b"C", b"CG", b"XCG", b"ACGT"] {

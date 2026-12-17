@@ -4,11 +4,17 @@
 // Compile this same public-API consumer against each independent rlib.
 // check [--paths FILE] runs the corpus; --audit* flags isolate native dispatch.
 // check score|path|runs QUERY TARGET none|CUTOFF reads two raw byte files.
+#[cfg(any(edlib_batch, edlib_neon))]
+#[path = "differential/batch.rs"]
+mod batch;
 #[path = "../tests/common/mod.rs"]
 mod common;
 #[cfg(edlib_neon)]
 #[path = "differential/neon.rs"]
 mod neon;
+#[cfg(not(edlib_legacy))]
+#[path = "differential/search.rs"]
+mod search;
 
 use common::{
     Expected, MODES, Rng, Snapshot, TASKS, assert_snapshot, check_literal, limits, quadratic,
@@ -29,20 +35,20 @@ fn global_expected(n: usize, distance: usize) -> Expected {
     }
 }
 
-// Only configured distances and inclusive unit paths. Every 128 costs one:
-// equality is symmetric but not transitive. All other columns match directly.
-fn configured_trace<const N: usize>(stride: usize) {
+// Every 128 costs one: equality is symmetric but not transitive. All other
+// columns match directly; any excess query bytes also cost one apiece.
+fn configured_trace<const M: usize>(n: usize, stride: usize, task: AlignmentTask) {
     let pairs = [
         EqualityPair::new(0, 255),
         EqualityPair::new(255, 128),
         EqualityPair::new(1, 254),
     ];
-    let mut q = [0; N];
-    let mut t = [255; N];
-    for byte in t[stride - 1..].iter_mut().step_by(stride) {
+    let mut q = [0; M];
+    let mut t = [255; M];
+    for byte in t[stride - 1..n].iter_mut().step_by(stride) {
         *byte = 128;
     }
-    let expected = global_expected(N, N / stride);
+    let expected = global_expected(n, M - n + n / stride);
     for sparse in [false, true] {
         if sparse {
             // The first column generates a minus carry in word zero. No
@@ -50,24 +56,39 @@ fn configured_trace<const N: usize>(stride: usize) {
             q[0] = 1;
             t[0] = 254;
         }
-        for task in [AlignmentTask::Distance, AlignmentTask::Path] {
-            let config = AlignConfig {
-                task,
-                max_distance: Some(expected.distance),
-                additional_equalities: &pairs,
-                ..Default::default()
-            };
-            let result = align(&q, &t, &config).unwrap();
-            assert_snapshot(&q, &t, &config, &expected, &Snapshot::capture(&result));
-        }
+        let config = AlignConfig {
+            task,
+            max_distance: Some(expected.distance),
+            additional_equalities: &pairs,
+            ..Default::default()
+        };
+        let result = align(&q, &t[..n], &config).unwrap();
+        assert_snapshot(&q, &t[..n], &config, &expected, &Snapshot::capture(&result));
+    }
+}
+
+// The strict audit runs these separately: even a path-only call can issue
+// a distance prepass before recording a trace.
+fn audit_distance() {
+    configured_trace::<8192>(8192, 4, AlignmentTask::Distance);
+}
+
+fn audit_paths() {
+    // Force checkpoints even with band-aware storage, then a wide trace
+    // leaf independent of the distances chosen at the checkpoint cuts.
+    configured_trace::<8192>(8192, 4, AlignmentTask::Path);
+    configured_trace::<1280>(1280, 2, AlignmentTask::Path);
+    for n in [95, 96, 97] {
+        configured_trace::<513>(n, 4, AlignmentTask::Path);
     }
 }
 
 fn audit_cases() {
-    // Force checkpoints even with band-aware storage, then a wide trace
-    // leaf independent of the distances chosen at the checkpoint cuts.
-    configured_trace::<8192>(4);
-    configured_trace::<1280>(2);
+    audit_distance();
+    configured_trace::<1280>(1280, 2, AlignmentTask::Distance);
+    audit_paths();
+    #[cfg(not(edlib_legacy))]
+    search::exercise();
 }
 
 struct Corpus {
@@ -310,7 +331,7 @@ impl Corpus {
             for x in &mut q {
                 *x &= 3;
             }
-            for n in [15, 16, 17, 31, 32, 33] {
+            for n in [15, 16, 17, 31, 32, 33, 95, 96, 97] {
                 let mut t = rng.bytes(n);
                 for x in &mut t {
                     *x &= 3;
@@ -400,29 +421,42 @@ fn inspect(args: &[std::ffi::OsString]) {
 
 fn main() {
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-    let (avx2, avx512f) = (
+    let (avx2, avx512f, avx512bw) = (
         is_x86_feature_detected!("avx2"),
         is_x86_feature_detected!("avx512f"),
+        is_x86_feature_detected!("avx512bw"),
     );
     #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "64")))]
-    let (avx2, avx512f) = (false, false);
+    let (avx2, avx512f, avx512bw) = (false, false, false);
     let arch = std::env::consts::ARCH;
     eprintln!("runtime avx512f available: {avx512f} ({arch})");
+    eprintln!("runtime avx512bw available: {avx512bw} ({arch})");
     eprintln!("runtime avx2 available: {avx2} ({arch})");
     #[cfg(edlib_neon)]
     eprintln!(
         "runtime neon target: {}",
-        cfg!(all(target_arch = "aarch64", target_feature = "neon"))
+        cfg!(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little",
+            target_pointer_width = "64"
+        ))
     );
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let paths = match args.as_slice() {
         [] => None,
         [flag, path] if flag == "--paths" => Some(BufWriter::new(File::create(path).unwrap())),
         #[cfg(edlib_neon)]
-        [flag] if flag == "--audit-neon" => return neon::exercise(),
+        [flag] if flag == "--audit-neon" => {
+            search::exercise();
+            batch::exercise();
+            return neon::exercise();
+        }
         #[cfg(edlib_neon)]
         [flag] if flag == "--fallback-neon" => return neon::fallback(),
-        [flag] if flag == "--audit" || flag == "--audit-avx2" => {
+        #[cfg(not(edlib_legacy))]
+        [flag] if flag == "--audit-bands" => return search::moving_band(),
+        [flag, role @ ..] if flag == "--audit" || flag == "--audit-avx2" => {
             let (isa, available) = if flag == "--audit-avx2" {
                 ("AVX2", avx2)
             } else {
@@ -432,11 +466,20 @@ fn main() {
                 eprintln!("native audit requires x86-64 with runtime {isa} support");
                 std::process::exit(1);
             }
-            return audit_cases();
+            return match role {
+                [] => audit_cases(),
+                [task] if task == "distance" => audit_distance(),
+                [task] if task == "path" => audit_paths(),
+                #[cfg(not(edlib_legacy))]
+                [task] if task == "infix" => search::exercise(),
+                _ => panic!("expected distance, path or infix"),
+            };
         }
         _ => return inspect(&args),
     };
     audit_cases();
+    #[cfg(any(edlib_batch, edlib_neon))]
+    batch::exercise();
     #[cfg(edlib_neon)]
     {
         neon::exercise();

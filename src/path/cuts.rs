@@ -88,7 +88,7 @@ impl Cuts {
         // other site starting at zero removes exactly the deepest level.
         // Reserve room for later, shallower cuts before the forward sweep
         // reaches the first descendant. Still try the actual band at the root.
-        let width = crate::kernel::trace_capacity(profile, target.len(), k).words;
+        let width = crate::kernel::checkpoint_width(profile, target.len(), k);
         let keep = (limit / width).max(1);
         while self.sites.len() > keep {
             let mut skip = false;

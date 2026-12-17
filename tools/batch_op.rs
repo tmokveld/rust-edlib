@@ -18,6 +18,49 @@ impl BatchOp<'_> {
         }
     }
 
+    // Different group widths may interleave queries differently, but each
+    // query must produce exactly its own ordered sequence, including ties.
+    // This allocation and the single scans never run inside a measurement.
+    #[cfg(any(edlib_neon_panel, edlib_simd))]
+    pub fn validate(
+        self,
+        batch: &ShortInfixBatch,
+        queries: &[&[u8]],
+        target: &[u8],
+        k: usize,
+    ) -> usize {
+        let mut reports = vec![Vec::new(); queries.len()];
+        let flow = self
+            .run(batch, target, k, |i, end, score| {
+                reports[i].push((end, score));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(flow.is_continue());
+        let mut total = 0;
+        for (i, (&query, hits)) in queries.iter().zip(reports).enumerate() {
+            total += hits.len();
+            let mut actual = hits.into_iter();
+            let mut check = |end, score| {
+                assert_eq!(actual.next(), Some((end, score)), "query {i}");
+                ControlFlow::Continue(())
+            };
+            let flow = match self {
+                Self::Infix => batch.query_endpoints_at_most(i, target, k, check),
+                Self::Prefix(_) | Self::Suffix(_) => {
+                    // Overhangs have no per-index API. A singleton runs the
+                    // scalar word recurrence with the same edge penalties.
+                    let single = ShortInfixBatch::new(&[query]).unwrap();
+                    self.run(&single, target, k, |_, end, score| check(end, score))
+                }
+            }
+            .unwrap();
+            assert!(flow.is_continue());
+            assert_eq!(actual.next(), None, "extra report for query {i}");
+        }
+        total
+    }
+
     pub fn run(
         self,
         batch: &ShortInfixBatch,

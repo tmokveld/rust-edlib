@@ -26,10 +26,12 @@ cargo add rust-edlib --features avx2,avx512
 cargo add rust-edlib --features avx2,avx512,neon
 ```
 
-- On x86-64, `avx2` and `avx512` check CPU and OS support at runtime. Both accelerate multiword global scores, traceback and `ShortInfixBatch::endpoints_at_most`, including custom equalities. A narrow band or small batch can use AVX2 even on an AVX-512F CPU. Short inputs, specialized fast paths and some very wide sparse bands stay portable.
-- On standard ARM64 targets, `neon` accelerates short infix batches and overhangs, and wide, dense Myers bands in global scoring, traceback and prepared infix searches. Single-query short scans, sparse multiword profiles and narrow bands keep the portable algorithms.
+All three backends can accelerate multiword global scores and traceback, prepared infix searches and short batches, including prefix and suffix overhangs. Custom equalities work on every backend.
 
-No native compiler flags are needed. NEON is selected only where the Rust target guarantees it. Unsupported CPUs use portable Rust. The Python wheels and C SDK enable all three features.
+- On x86-64, `avx2` and `avx512` check CPU and OS support at runtime. AVX-512F suffices for the main kernels. Byte and halfword batches also check for AVX-512BW; without it, wider lanes still work. A small batch, narrow band or short trace can use AVX2 even on an AVX-512 CPU.
+- On ARM64, `neon` requires a Rust target that guarantees NEON. The multiword kernels require little-endian 64-bit targets and use separate carry paths for dense and sparse masks.
+
+Short inputs, narrow active bands and unsupported CPUs can use portable Rust. No native compiler flags are needed. The Python wheels and C SDK enable all three features.
 
 ## C and C++
 
@@ -307,9 +309,12 @@ cargo +nightly install cargo-fuzz --version 0.13.2 --locked
 cargo +nightly fuzz run alignment -- -runs=5000
 cargo +nightly fuzz run search -- -runs=5000
 
-# On x86-64, exercise AVX2 dispatch with the same oracles and corpus.
-RUSTFLAGS=-Ctarget-cpu=x86-64 cargo +nightly fuzz run --features=avx2 alignment -- -runs=5000
-RUSTFLAGS=-Ctarget-cpu=x86-64 cargo +nightly fuzz run --features=avx2 search -- -runs=5000
+# On x86-64, exercise each backend and automatic dispatch with the same oracles.
+for features in avx2 avx512 avx2,avx512; do
+  for target in alignment search; do
+    RUSTFLAGS=-Ctarget-cpu=x86-64 cargo +nightly fuzz run --features="$features" "$target" -- -runs=5000
+  done
+done
 
 # Extended campaigns on native ARM64; omit --features neon for portable runs.
 cargo +nightly fuzz run --features neon alignment -- -runs=1000000 -timeout=10

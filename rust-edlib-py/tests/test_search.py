@@ -73,6 +73,22 @@ class InfixQueryTests(unittest.TestCase):
                     self.assertEqual(query.endpoints(target, max_distance=k), expected)
                     self.assertEqual(query.distance(target, max_distance=k), best if best <= k else None)
 
+    def test_multiword_scores_and_path(self):
+        # Every A/G needs an edit, even in infix mode. Delete the first A
+        # and substitute the others to attain the lower bound.
+        q, t = b"ACGT" * 1024 + b"A", b"CNTN" * 1024
+        self.assertIsNone(ed.distance(q, t, max_distance=2048))
+        self.assertEqual(ed.distance(q, t, max_distance=2049), 2049)
+        hit = ed.align_all(q, t, task="path", max_distance=2049).path
+        self.assertEqual((hit.score, hit.query, hit.target), (2049, (0, 4097), (0, 4096)))
+        s = hit.stats
+        self.assertEqual((s.matches, s.mismatches, s.insertions, s.deletions), (2048, 2048, 1, 0))
+
+        query = ed.InfixQuery(q)
+        self.assertEqual(query.distance(t), 2049)
+        self.assertIsNone(query.distance(t, max_distance=2048))
+        self.assertEqual(query.endpoints(t, max_distance=2049), [(4095, 2049), (4096, 2049)])
+
     def test_shared_searches_across_python_threads(self):
         query = ed.InfixQuery("A" * 129)
         batch = ed.ShortInfixBatch(["B" * 64, "A" * 64])
@@ -100,9 +116,10 @@ class ShortInfixBatchTests(unittest.TestCase):
 
     def test_batch_and_selected_queries_match_scalar_suffixes(self):
         pairs = [(65, 78), (78, 67), (0, 255)]
-        for m in (1, 31, 32, 33, 63, 64):
-            target = (b"AN\0C\xff\x80ACG" * 9)[:m + 16]
-            queries = [target[i:i + m] for i in range(17)]
+        for m in (1, 8, 16, 31, 32, 33, 63, 64):
+            count = {8: 64, 16: 32}.get(m, 17)
+            target = (b"AN\0C\xff\x80ACG" * 9)[:m + count - 1]
+            queries = [target[i:i + m] for i in range(count)]
             queries.append(queries[1])
             batch = ed.ShortInfixBatch(queries, additional_equalities=iter(pairs))
             rows = [endpoint_scores(q, target, pairs) for q in queries]
@@ -119,7 +136,7 @@ class ShortInfixBatchTests(unittest.TestCase):
 
     def test_real_and_virtual_ends_against_full_target_scores(self):
         queries = [b"ACGT", b"TCGA", b"ACGT"]
-        for patterns, target, cost, cap in [
+        cases = [
             (queries, b"", 0.0, None),
             (queries, b"CG", 0.5, None),
             (queries, b"XCG", 0.25, 1),
@@ -129,7 +146,13 @@ class ShortInfixBatchTests(unittest.TestCase):
             ([b"AC" * 32, b"CA" * 32], b"AC" * 80, 0.7, 13),
             # The cost rounds to 0.7f32, then 10 * cost rounds to 7 before flooring.
             ([b"A..........", b"..........A"], b"A", 0.699999999, None),
-        ]:
+        ]
+        for width, count in ((8, 65), (16, 33), (32, 17), (64, 9)):
+            word = b"ACGT" * (width // 4)
+            reverse = word[::-1]
+            patterns = [word if i % 3 else reverse for i in range(count)]
+            cases.append((patterns, word[1:-1], 0.5, 2))
+        for patterns, target, cost, cap in cases:
             m, n = len(patterns[0]), len(target)
             batch = ed.ShortInfixBatch(patterns)
             edge = ed.ShortOverhang(m, cost=cost, max_overhang=cap)
