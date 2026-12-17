@@ -1,7 +1,8 @@
 use std::mem::size_of;
 
 use crate::aligner::{AlignError, EditOperation, EqualityPair, Run};
-use crate::kernel::{Band, Profile, Sequence, Trace, distance_global, global, trace_single};
+use crate::kernel::tiles::History;
+use crate::kernel::{Band, Block, Profile, Sequence, Trace, distance_global, global, trace_single};
 use crate::search::Budget;
 
 mod cuts;
@@ -271,7 +272,6 @@ pub(crate) fn find_global<O: Output>(
     prefix: usize,
 ) -> Result<Option<(usize, O)>, AlignError> {
     let (m, n) = (query.len(), target.len());
-    let limit = budget.cutoff;
     let buffer = |d| {
         let mut output = O::buffer(prefix + m, prefix + n, d)?;
         if prefix != 0 {
@@ -283,7 +283,7 @@ pub(crate) fn find_global<O: Output>(
         let split = O::LEGACY_SPLIT_TIES && m == 1 && !trace_fits(1, n);
         let single = OneByte::find(query, target, pairs, split);
         let score = single.score();
-        if limit.is_some_and(|k| score > k) {
+        if budget.cutoff.is_some_and(|k| score > k) {
             return Ok(None);
         }
         if score == 0 {
@@ -300,151 +300,165 @@ pub(crate) fn find_global<O: Output>(
     if query == target {
         return Ok(Some((0, O::single(EditOperation::Match, prefix + m)?)));
     }
+
     let profile = Profile::new(Sequence::new(query), pairs)?;
-    let seq = Sequence::new(target);
-    let mut blocks = profile.scratch()?;
-    let recover = |d, profile| {
-        if d == 1 {
-            // Resolve the edit while custom masks are available, but don't
-            // keep the scoring profile live alongside a full unit path.
-            let edit = one_edit(query, target, (!pairs.is_empty()).then_some(&profile));
+    // Only literal runs permit a different optimal crossing at a tile edge.
+    let allow_tiles = !O::LEGACY_SPLIT_TIES && pairs.is_empty();
+    let Some((d, recorded)) = score_for_traceback(query, target, &profile, budget, allow_tiles)?
+    else {
+        return Ok(None);
+    };
+    match recorded {
+        // The bounded prepass uses ordinary reconstruction, even for a
+        // custom-equality zero. Recorded zeros need only a single match.
+        Recorded::ScoreOnly => {}
+        _ if d == 0 => {
+            drop(recorded);
+            drop(profile);
+            return Ok(Some((0, O::single(EditOperation::Match, prefix + m)?)));
+        }
+        Recorded::Trace(trace) => {
+            // Even at distance one, a saved trace fixes the gap placement.
             drop(profile);
             let mut output = buffer(d)?;
-            edit.append(&mut output)?;
+            append_traceback(m, n, d, &trace, &mut output)?;
             return Ok(Some((d, output)));
         }
-        let mut output = buffer(d)?;
-        append_alignment(
-            query,
-            target,
-            &mut Recovery::new(pairs),
-            d,
-            Some(profile),
-            &mut output,
-        )?;
-        Ok(Some((d, output)))
-    };
-    if trace_fits(profile.blocks, n) {
-        if let Some(k) = limit {
-            // A concrete diagonal path (plus the length gap) certifies a hit.
-            // A failed certificate says nothing about an alignment with indels
-            // or extra equalities: score first, then reconstruct *every* hit.
-            if k == 0 || !diagonal_fits(query, target, k - budget.lower) {
-                let Some(d) = distance_global(&profile, seq, k, &mut blocks) else {
-                    return Ok(None);
-                };
-                drop(blocks);
-                return recover(d, profile);
+        Recorded::Tiles(history) => {
+            let mut output = buffer(d)?;
+            if history.recover(&profile, query, target, d, &mut output)? {
+                return Ok(Some((d, output)));
             }
+            // History was consumed. Discard the whole partial result, including
+            // any merged prefix, before rebuilding at the already proven score.
+        }
+        Recorded::Checkpoints {
+            mut cuts,
+            mut blocks,
+        } => {
+            // A single edit reproduces split ties without a reverse sweep.
+            // Otherwise an exhausted plan also falls back to the known score.
+            if d > 1 && !cuts.is_empty() {
+                drop(profile);
+                cuts.resolve(query, target, pairs, d, &mut blocks)?;
+                drop(blocks);
+                let mut output = buffer(d)?;
+                cuts.append(
+                    query,
+                    target,
+                    &mut Recovery::new(pairs),
+                    d,
+                    (0, 0, 0),
+                    &mut output,
+                )?;
+                return Ok(Some((d, output)));
+            }
+        }
+    }
+
+    // No usable recording. Resolve a single edit with the original masks,
+    // then free them before reserving a potentially large unit path.
+    if d == 1 {
+        let edit = one_edit(query, target, (!pairs.is_empty()).then_some(&profile));
+        drop(profile);
+        let mut output = buffer(d)?;
+        edit.append(&mut output)?;
+        return Ok(Some((d, output)));
+    }
+    let mut output = buffer(d)?;
+    append_alignment(
+        query,
+        target,
+        &mut Recovery::new(pairs),
+        d,
+        Some(profile),
+        &mut output,
+    )?;
+    Ok(Some((d, output)))
+}
+
+// Only a successful pass can hand off a recording. The forward profile stays
+// with the caller; only the reverse checkpoint sweep reuses scoring scratch.
+enum Recorded {
+    ScoreOnly,
+    Trace(Trace),
+    Tiles(History),
+    Checkpoints {
+        cuts: cuts::Cuts,
+        blocks: Vec<Block>,
+    },
+}
+
+fn score_for_traceback(
+    query: &[u8],
+    target: &[u8],
+    profile: &Profile,
+    budget: Budget,
+    allow_tiles: bool,
+) -> Result<Option<(usize, Recorded)>, AlignError> {
+    let (m, n) = (query.len(), target.len());
+    let seq = Sequence::new(target);
+    let mut blocks = profile.scratch()?;
+    let limit = budget.cutoff;
+    if trace_fits(profile.blocks, n) {
+        // An inconclusive diagonal certificate is not a miss. Avoid reserving
+        // the full rectangle until we know that the restrictive bound holds.
+        if let Some(k) = limit
+            && (k == 0 || !diagonal_fits(query, target, k - budget.lower))
+        {
+            let distance = distance_global(profile, seq, k, &mut blocks);
+            return Ok(distance.map(|d| (d, Recorded::ScoreOnly)));
         }
         let mut trace = Trace::leaf(profile.blocks, n)?;
         let distance = if profile.blocks == 1 {
             // The complete column recurrence is exact, independently of k.
-            let score = trace_single(&profile, seq, &mut trace) as usize;
+            let score = trace_single(profile, seq, &mut trace) as usize;
             (score <= budget.ceiling()).then_some(score)
         } else {
             budget.trace_leaf(|k| {
                 trace.clear();
-                global(&profile, seq, k, n, &mut blocks, Some(&mut trace))?.distance(m, k)
+                global(profile, seq, k, n, &mut blocks, Some(&mut trace))?.distance(m, k)
             })
         };
-        let Some(d) = distance else { return Ok(None) };
-        drop(blocks);
-        drop(profile);
-        if d == 0 {
-            return Ok(Some((0, O::single(EditOperation::Match, prefix + m)?)));
-        }
-        let mut output = buffer(d)?;
-        append_traceback(m, n, d, &trace, &mut output)?;
-        return Ok(Some((d, output)));
+        return Ok(distance.map(|d| (d, Recorded::Trace(trace))));
     }
 
-    // A long thin band can fit as a single saved trace even when its bounding
-    // rectangle cannot. Account for column metadata and cap the allocation
-    // before starting. On a miss discard it; do not trace speculative retries.
     let first_bound = budget.global_start(None);
-    let capacity = crate::kernel::trace_capacity(&profile, n, first_bound);
+    let capacity = crate::kernel::trace_capacity(profile, n, first_bound);
+    let tiled = allow_tiles && limit.is_none() && m.min(n) >= 2048;
+    // Only the cut plan persists across misses. Once chosen, even an
+    // exhausted plan stays on the distance-only path rather than retrying tiles.
     let mut cuts = None;
-    let mut single_trace = None;
-    let mut saved = None;
-    // Restrictive cutoffs often miss; don't reserve dense checkpoints for them.
-    // Only the literal run API permits choosing a different optimal crossing.
-    let tiled = limit.is_none() && !O::LEGACY_SPLIT_TIES && pairs.is_empty() && m.min(n) >= 2048;
-    let distance = budget.search_global(&profile, seq, None, |k, _| {
-        // Avoid writing a portable trace on tight misses. A failed cheap
-        // script is inconclusive: still score with the checkpoint plan.
-        // Strip recording keeps its existing admission and rounding policy.
+    Ok(budget.search_global(profile, seq, None, |k, _| {
+        // Try a compact trace only on the first pass. Portable recording
+        // avoids doubtful tight hits; strips keep their own rounding policy.
         if k == first_bound
             && trace_fits(capacity.words, n)
             && (capacity.strip_slack.is_some()
                 || limit.is_none_or(|bound| diagonal_fits(query, target, bound - budget.lower)))
             && let Ok(mut trace) = Trace::new(capacity.words, n)
         {
-            // Only an unbounded first trace may spend the rounding slack. It
-            // reserves no additional words; a miss keeps the normal score retry.
+            // Spending strip slack adds no words and never widens a cutoff.
             let k =
                 limit.unwrap_or_else(|| (k + capacity.strip_slack.unwrap_or(0)).min(budget.upper));
-            let d = global(&profile, seq, k, n, &mut blocks, Some(&mut trace))?.distance(m, k)?;
-            single_trace = Some(trace);
-            Some(d)
-        } else {
-            // Required storage grows monotonically with k. Once we need the
-            // original cut plan, keep it on subsequent widening attempts.
-            if tiled
-                && cuts.is_none()
-                && let Some(mut history) =
-                    crate::kernel::tiles::History::plan(&profile, n, k, TRACE_BYTES)
-            {
-                let d = history.score(&profile, seq, k, &mut blocks)?;
-                saved = Some(history);
-                return Some(d);
-            }
-            cuts.get_or_insert_with(|| cuts::Cuts::new(m, n))
-                .score(&profile, seq, k, &mut blocks)
+            let d = global(profile, seq, k, n, &mut blocks, Some(&mut trace))?.distance(m, k)?;
+            return Some((d, Recorded::Trace(trace)));
         }
-    });
-    let Some(d) = distance else { return Ok(None) };
-    if d == 0 {
-        return Ok(Some((0, O::single(EditOperation::Match, prefix + m)?)));
-    }
-    if let Some(trace) = single_trace {
-        drop(blocks);
-        drop(profile);
-        let mut output = buffer(d)?;
-        append_traceback(m, n, d, &trace, &mut output)?;
-        return Ok(Some((d, output)));
-    }
-    if let Some(history) = saved {
-        drop(blocks);
-        let mut output = buffer(d)?;
-        if history.recover(&profile, query, target, d, &mut output)? {
-            return Ok(Some((d, output)));
+        if tiled
+            && cuts.is_none()
+            && let Some(mut history) = History::plan(profile, n, k, TRACE_BYTES)
+        {
+            let d = history.score(profile, seq, k, &mut blocks)?;
+            return Some((d, Recorded::Tiles(history)));
         }
-        // The successful forward pass already proved d. Drop *all* partial
-        // output (including a possibly merged prefix) and the arena first.
-        drop(output);
-        return recover(d, profile);
-    }
-    let mut cuts = cuts.unwrap();
-    // No saved trace: one edit can reproduce the cuts without a reverse sweep.
-    if d == 1 || cuts.is_empty() {
-        drop(cuts);
-        drop(blocks);
-        return recover(d, profile);
-    }
-    drop(profile);
-    cuts.resolve(query, target, pairs, d, &mut blocks)?;
-    drop(blocks);
-    let mut output = buffer(d)?;
-    cuts.append(
-        query,
-        target,
-        &mut Recovery::new(pairs),
-        d,
-        (0, 0, 0),
-        &mut output,
-    )?;
-    Ok(Some((d, output)))
+        let cuts = cuts.get_or_insert_with(|| cuts::Cuts::new(m, n));
+        let d = cuts.score(profile, seq, k, &mut blocks)?;
+        let recorded = Recorded::Checkpoints {
+            cuts: std::mem::take(cuts),
+            blocks: std::mem::take(&mut blocks),
+        };
+        Some((d, recorded))
+    }))
 }
 
 // The mandatory gap has already been charged. Compare complete chunks

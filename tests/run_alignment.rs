@@ -184,6 +184,31 @@ fn one_edit_ties_at_logical_trace_splits() {
 }
 
 #[test]
+fn global_one_edit_keeps_the_successful_pass_gap_placement() {
+    use rust_edlib::CigarFormat::Extended;
+
+    // Every gap position is optimal. An open search saves a compact trace;
+    // a wide restrictive pass needs splits and selects the leftmost leaf.
+    let query = [b'A'; 4095];
+    let target = [b'N'; 4096];
+    let pairs = [EqualityPair::new(b'A', b'N'), EqualityPair::new(b'N', b'C')];
+    for (limit, expected) in [(None, "4095=1D"), (Some(4095), "1023=1D3072=")] {
+        let config = AlignConfig {
+            task: AlignmentTask::Path,
+            max_distance: limit,
+            additional_equalities: &pairs,
+            ..Default::default()
+        };
+        let unit = align(&query, &target, &config).unwrap();
+        assert_eq!(unit.cigar(Extended).unwrap().to_string(), expected);
+        let runs = align_runs(&query, &target, AlignmentMode::Global, limit, &pairs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(runs.cigar(Extended).to_string(), expected);
+    }
+}
+
+#[test]
 fn checkpoint_children_preserve_split_gap_and_coalesce_matches() {
     // Every deletion position is optimal. The root sends the gap left;
     // the ambiguous quarter cut must still pick the end of the first leaf.
@@ -435,6 +460,14 @@ fn long_gap_recovery_preserves_both_trimmed_ends_and_coalesces_runs() {
             assert_eq!(hit.score, gap + 2);
             assert_eq!(hit.target, 0..target.len());
             replay(query, target, &[], &hit);
+            if query.len() > target.len() && gap == 9973 {
+                // Recovery can restart after emitting the right flank backwards.
+                // The replacement must contain the prefix and right flank once.
+                assert_eq!(
+                    hit.cigar(rust_edlib::CigarFormat::Extended).to_string(),
+                    "1=1X8190=9973I8193=1X1="
+                );
+            }
         }
     }
 }
