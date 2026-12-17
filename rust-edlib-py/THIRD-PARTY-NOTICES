@@ -1,6 +1,10 @@
 Third-party notices for the rust-edlib C SDK and Python bindings
 ================================================================
 
+The Myers banding and reconstruction algorithms are translated from Edlib
+(https://github.com/Martinsos/edlib), with additional optimizations.
+See the accompanying MIT license for both copyright notices.
+
 These Rust dependencies are distributed under the licenses indicated below.
 
 Rust Standard Library (MIT)

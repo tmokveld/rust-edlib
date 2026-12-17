@@ -1,12 +1,20 @@
 # rust-edlib
 
-rust-edlib is a Rust library for exact pairwise alignment and [approximate substring search](#finding-a-read-in-a-longer-reference) on byte slices. Its [Rust API](#rust-api) supports global, prefix, suffix and infix alignment with an inclusive edit limit.
+[![crates.io](https://img.shields.io/crates/v/rust-edlib.svg)](https://crates.io/crates/rust-edlib)
+[![PyPI](https://img.shields.io/pypi/v/rust-edlib.svg)](https://pypi.org/project/rust-edlib/)
+[![docs.rs](https://docs.rs/rust-edlib/badge.svg)](https://docs.rs/rust-edlib)
+[![CI](https://github.com/tmokveld/rust-edlib/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tmokveld/rust-edlib/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/tmokveld/rust-edlib/blob/main/LICENSE)
 
-rust-edlib uses Myers' bit-parallel algorithm to update up to 64 query positions at a time. The banding and traceback algorithms are adapted from [Martin Šošić's Edlib](https://github.com/Martinsos/edlib).
+rust-edlib is a native Rust library for pairwise sequence alignment and approximate string matching on byte slices. It computes exact Levenshtein edit distance: each insertion, deletion or substitution costs one edit. You can set an inclusive edit limit in all four modes: global, prefix, suffix and infix.
 
-## Benchmark results
+[Rust API](#rust-api) · [Python](#python) · [C and C++](#c-and-c) · [Benchmarks](#benchmark-results) · [Related projects](#related-projects)
 
-Open a completed [CI run on GitHub Actions](https://github.com/tmokveld/rust-edlib/actions/workflows/ci.yml) and look for **Release benchmark** in the run summary.
+## Common use cases
+
+- **DNA sequence alignment:** [Compare two sequences](#comparing-a-read-with-a-reference) or [get a CIGAR string](#reading-the-edit-path) showing where they differ.
+- **Read mapping:** Given a candidate reference window, [locate a read within it](#finding-a-read-in-a-longer-reference) or [report every end position tied for the best score](#finding-all-optimal-ends).
+- **Fuzzy string matching:** [Set an edit limit](#setting-an-edit-limit) to reject distant matches. For UTF-8 text, edits count bytes, not characters.
 
 ## Add to your project
 
@@ -16,7 +24,7 @@ Install [rust-edlib](https://crates.io/crates/rust-edlib) from crates.io:
 cargo add rust-edlib
 ```
 
-rust-edlib requires Rust 1.89.0 or newer. The default build uses only safe Rust and has no dependencies.
+rust-edlib requires Rust 1.89.0 or newer. The default build uses only safe Rust and has no dependencies. Browse the [API reference on docs.rs](https://docs.rs/rust-edlib).
 
 Enable the CPU features you want to ship together:
 
@@ -47,7 +55,7 @@ cmake --install rust-edlib-c/target/build --config Release --prefix "$PWD/rust-e
 
 ## Python
 
-Install on CPython 3.11+ with `python -m pip install rust-edlib` or `uv add rust-edlib`. To build from a checkout, run `python -m pip install ./rust-edlib-py` with Rust 1.91.1 or newer. The [Python guide](docs/python.md) covers installation, all four modes, path statistics, tied locations and short-query batches.
+On CPython 3.11+, install [rust-edlib from PyPI](https://pypi.org/project/rust-edlib/) with `python -m pip install rust-edlib` or `uv add rust-edlib`. To build from a checkout, run `python -m pip install ./rust-edlib-py` with Rust 1.91.1 or newer. The [Python guide](docs/python.md) covers installation, all four modes, path statistics, tied locations and short-query batches.
 
 ```python
 import rust_edlib as ed
@@ -276,56 +284,40 @@ With the read as the query, `Insert` (`I`) consumes one read byte and `Delete` (
 
 `RunAlignment::stats()` counts operations and gap runs without expanding the path. `Alignment::stats()` returns the same counts for the first path, or `None` when no path was computed. Identity includes gap columns. For target coverage, pass the **full** target length, not just the aligned span. Ratios with a zero denominator return `None`.
 
-## Tests and documentation
-
-Run these commands from the repository root to build the library, run the tests and generate the API docs with the C and C++ compilers disabled:
-
-```sh
-CC=false CXX=false cargo build --locked
-CC=false CXX=false cargo test --locked
-CC=false CXX=false cargo test --locked --release
-CC=false CXX=false cargo doc --locked --no-deps
-```
-
-Open `target/doc/rust_edlib/index.html` to browse the API docs. [GitHub Actions](.github/workflows/ci.yml) tests the portable build with both compilers disabled, individual features and the combined build on x86-64 and ARM64.
-
-```sh
-cargo test --locked --features avx2,avx512,neon
-bash tools/differential.sh current both         # x86 features, allow fallback
-bash tools/differential.sh current native-avx2  # require observed AVX2 execution
-bash tools/differential.sh current native       # require observed AVX-512F execution
-bash tools/differential.sh current neon-native  # require observed NEON execution
-```
-
-See the [x86-64](tools/edlib-bench/README.md#native-simd-comparison) and [ARM64](tools/edlib-bench/README.md#native-arm64-controls) controls for native measurements and diagnostics. For comparisons by CPU and workload, see the [Native SIMD measurements workflow](https://github.com/tmokveld/rust-edlib/actions/workflows/simd.yml).
-
-### Differential fuzzing
-
-The separate `fuzz/` workspace needs nightly Rust and a C++ compiler for libFuzzer. Run either target from the repository root:
-
-```sh
-rustup toolchain install nightly --profile minimal
-cargo +nightly install cargo-fuzz --version 0.13.2 --locked
-cargo +nightly fuzz run alignment -- -runs=5000
-cargo +nightly fuzz run search -- -runs=5000
-
-# On x86-64, exercise each backend and automatic dispatch with the same oracles.
-for features in avx2 avx512 avx2,avx512; do
-  for target in alignment search; do
-    RUSTFLAGS=-Ctarget-cpu=x86-64 cargo +nightly fuzz run --features="$features" "$target" -- -runs=5000
-  done
-done
-
-# Extended campaigns on native ARM64; omit --features neon for portable runs.
-cargo +nightly fuzz run --features neon alignment -- -runs=1000000 -timeout=10
-cargo +nightly fuzz run --features neon search -- -runs=1000000 -timeout=10
-```
-
-`alignment` checks scores, spans, edit paths and CIGARs against scalar dynamic programming in all four modes. `search` checks prepared and batched endpoint streams, including overhangs and early stopping. The [fuzzing workflow](.github/workflows/fuzz.yml) runs both targets on pull requests, nightly and on demand. To replay a failure, pass the saved input after the target name, for example `cargo +nightly fuzz run search fuzz/artifacts/search/crash-…`.
-
 ## Related projects
 
-[Bitfront](https://github.com/tmokveld/bitfront) can switch between wavefront search and rust-edlib’s bit-parallel algorithm during an alignment. Use Bitfront if you need affine gap penalties, local alignment or a command-line tool for searching FASTA and FASTQ files. It also provides Python and C bindings.
+rust-edlib is a Rust alternative to [Martin Šošić's Edlib](https://github.com/Martinsos/edlib). Both use Myers' bit-parallel algorithm to update up to 64 query positions at a time. The Rust implementation translates Edlib's banding and traceback algorithms with additional optimizations.
+
+Edlib's NW, SHW and HW modes correspond to `Global`, `Prefix` and `Infix`. rust-edlib also offers `Suffix` and [prepared searches](#searching-for-several-short-reads). The APIs differ: `locations()` returns half-open ranges, while `end_offsets()` gives Edlib's inclusive end positions. Use upstream Edlib if you need the original `edlibAlign` C API.
+
+Use [Bitfront](https://github.com/tmokveld/bitfront) if you need affine gap penalties, local alignment or a command-line tool for searching FASTA and FASTQ files. Bitfront can switch between wavefront search and rust-edlib during alignment. It also provides Python and C bindings.
+
+## Benchmark results
+
+These are median nanoseconds per call for global alignment without an edit limit. The [v0.10.1 CI run](https://github.com/tmokveld/rust-edlib/actions/runs/50042548128) compared the default Rust build (no optional SIMD features) with C++ Edlib 1.3.9 on Ubuntu 24.04 x86-64, using Rust 1.89.0 and GCC 13.3. Lower is faster.
+
+| Query × target (bases) | Edit distance | rust-edlib score | Edlib score | rust-edlib path | Edlib path |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 × 500 | 1 | 50 | 11,281 | 16,840 | 36,288 |
+| 1,005 × 1,000 | 7 | 12,608 | 22,548 | 32,871 | 73,116 |
+| 10,005 × 10,000 | 104 | 164,095 | 338,863 | 819,059 | 2,096,250 |
+| 100,023 × 100,000 | 964 | 3,788,972 | 7,424,660 | 16,474,750 | 43,832,613 |
+
+The benchmark generates DNA with a fixed seed and a 1% chance of an edit per base. The shortest pair differs by just one edit. **Score** computes the distance alone. **Path** also reconstructs an optimal alignment. The harness checks both libraries' scores and replays the paths before timing.
+
+To reproduce these cases, follow the [benchmark setup](https://github.com/tmokveld/rust-edlib/blob/v0.10.1/tools/edlib-bench/README.md#setup-and-quick-runs) in a `v0.10.1` checkout, then run:
+
+```sh
+sh tools/edlib-bench/run.sh 'alignment/mixed-edits-1%/global/' --sample-size 10
+```
+
+For the full panel, including bounded and infix searches, open a completed [CI run](https://github.com/tmokveld/rust-edlib/actions/workflows/ci.yml) and look for **Release benchmark** in the summary.
+
+## Testing and correctness
+
+rust-edlib is tested on x86-64 and ARM64 with portable, AVX2, AVX-512 and NEON builds. Differential fuzzing checks alignment scores, locations and edit paths against independent reference implementations.
+
+See [Contributing](CONTRIBUTING.md) for build instructions, testing, fuzzing and SIMD diagnostics.
 
 ## License
 

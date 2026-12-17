@@ -5,7 +5,10 @@ edition = "2024"
 rust-version = "1.89.0"
 license = "MIT"
 description = "Native Rust bit-parallel Levenshtein alignment with Edlib semantics"
+keywords = ["levenshtein", "edit-distance", "alignment", "bioinformatics", "edlib"]
+categories = ["algorithms", "text-processing", "science::bioinformatics::sequence-analysis"]
 repository = "https://github.com/tmokveld/rust-edlib"
+documentation = "https://docs.rs/rust-edlib"
 readme = "README.md"
 include = [
     "/src/**",
