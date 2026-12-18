@@ -492,6 +492,9 @@ impl Block {
 }
 
 /// Split +/- horizontal carries avoid decoding/re-encoding between words.
+/// AArch64 can load and store the pair together on every column. Keep it
+/// within one page even when the caller's stack placement varies.
+#[cfg_attr(target_arch = "aarch64", repr(align(16)))]
 #[derive(Clone, Copy)]
 pub(crate) struct Deltas {
     p: u64,

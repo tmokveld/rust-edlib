@@ -154,11 +154,11 @@ dependencies = [
 
 [[package]]
 name = "rust-edlib"
-version = "0.11.0"
+version = "0.11.1"
 
 [[package]]
 name = "rust-edlib-py"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "pyo3",
  "rayon",
