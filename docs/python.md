@@ -40,7 +40,7 @@ assert ed.distance(b"N\0", b"A\xff", additional_equalities=pairs) == 0
 assert ed.distance("A", "C", additional_equalities=pairs) == 1
 ```
 
-Each equality joins two single bytes, expressed as one-byte `bytes`, one-character ASCII strings or integers from 0 through 255. Equality is symmetric and reflexive but does not chain. There is no implicit DNA alphabet or case folding. Extra pairs also work with batches, streams and both prepared search classes.
+Each equality joins two single bytes, expressed as one-byte `bytes`, one-character ASCII strings or integers from 0 through 255. Equality is symmetric and reflexive but does not chain. There is no implicit DNA alphabet or case folding. Extra pairs also work with batches, streams, `InfixQuery` and `ShortInfixBatch`.
 
 ## Read a path
 
@@ -115,6 +115,35 @@ assert [h.target if h is not None else None for h in hits] == [(2, 4), None, (1,
 - For multiprocessing, prefer `spawn` or `forkserver`. If a process forks after the parent has used the Rayon pool, the child inherits the pool but not its worker threads. The child runs batches serially instead of waiting for those workers. This does not make it safe to fork while other threads are active.
 - The byte threshold is not a memory limit. Allow for the source, shared data, per-worker scratch, tracebacks and current batch of results. `list(stream)` keeps every result. Dropping a partial iterator releases its source and buffered results, but cannot put consumed records back.
 - Wrong input types raise `TypeError`; non-ASCII text or invalid modes raise `ValueError`. Negative or oversized unsigned distances and dimensions beyond native limits raise `OverflowError`. Don't pass a single string or byte sequence where records are expected. Invalid records identify their zero-based index. A stream delivers preceding results, raises the error, then stays exhausted. Source and nested iterator exceptions propagate. Errors reading a pair carry the index in an exception note (`__notes__`); `StopIteration` raised while creating a pair iterator becomes an indexed `TypeError` with the original cause.
+
+## Scoring a growing target
+
+Use `IncrementalGlobal` when several fixed queries need a score after each new byte or chunk of one target. It consumes an iterable of `bytes` or ASCII `str` once. Queries can have different lengths, repeat or be empty. An empty collection gives an empty result. Bytes compare literally.
+
+`start()` returns an independent `IncrementalGlobalState` at the empty target. Each call to `distances()` returns a new list in query order. Scores are global distances to the **entire target so far**, so they can rise again after an exact match.
+
+```python
+import rust_edlib as ed
+
+prepared = ed.IncrementalGlobal(["ACG", b"ACT", ""])
+state = prepared.start()
+assert state.distances() == [3, 3, 0]
+state.extend("AC")
+branch = state.clone()
+state.push(b"G")
+branch.push("T")
+assert state.distances() == [0, 1, 3]
+assert branch.distances() == [1, 0, 3]
+
+branch.clone_from(state)
+branch.push(0)
+assert branch.distances() == [1, 2, 4]
+assert state.distances() == [0, 1, 3]
+```
+
+`push` takes an integer from 0 through 255 (as yielded by iterating over `bytes`), a one-byte `bytes` object or one ASCII character. Prefer `extend` with `bytes` or ASCII `str` when you only need a score after a chunk. It releases the GIL during scoring.
+
+`clone()` branches without replaying the target. `clone_from(other)` replaces the destination's queries and current prefix, reusing storage when possible, even if the states started from different preparations. Each state keeps its prepared queries alive and needs no copy of the target. Independent states can run in separate threads. Calls on one state are synchronized; use separate states when the order of concurrent updates matters.
 
 ## Prepare a substring search
 

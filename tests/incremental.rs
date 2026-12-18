@@ -213,6 +213,35 @@ fn forks_in_both_orders_reuse_storage_across_different_preparations() {
 }
 
 #[test]
+fn shared_forks_outlive_the_preparation_and_change_query_sets_on_reuse() {
+    use std::sync::Arc;
+
+    let mut trunk = Arc::new(IncrementalGlobal::new(&[b"AC", b"ACGT"]).unwrap())
+        .start_shared()
+        .unwrap();
+    trunk.extend(b"AC").unwrap();
+    let mut fork = trunk.clone();
+    let worker = std::thread::spawn(move || {
+        fork.extend(b"GT").unwrap();
+        fork
+    });
+    trunk.push(b'C').unwrap();
+    assert_eq!(trunk.distances(), &[1, 2]);
+    let mut fork = worker.join().unwrap();
+    assert_eq!(fork.distances(), &[2, 0]);
+
+    let prepared = IncrementalGlobal::new(&[b"ACC", b"", b"C"]).unwrap();
+    let mut borrowed = prepared.start().unwrap();
+    fork.clone_from(&borrowed);
+    fork.extend(b"ACC").unwrap();
+    assert_eq!(fork.distances(), &[0, 3, 2]);
+    borrowed.clone_from(&trunk);
+    drop(trunk);
+    borrowed.push(b'T').unwrap();
+    assert_eq!(borrowed.distances(), &[2, 1]);
+}
+
+#[test]
 fn randomized_mixed_queries_and_forks_match_every_prefix() {
     let mut rng = Rng::new(SEED);
     for case in 0..64 {

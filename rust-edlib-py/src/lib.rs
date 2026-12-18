@@ -3,18 +3,24 @@
 #![forbid(unsafe_code)]
 
 mod batch;
+mod incremental;
 mod input;
 mod pairwise;
 mod result;
 mod search;
 mod stream;
 
-use pyo3::exceptions::PyOverflowError;
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
 use rust_edlib::AlignError;
+use std::sync::PoisonError;
 
 fn overflow(error: AlignError) -> PyErr {
     PyOverflowError::new_err(error.to_string())
+}
+
+fn poisoned<T>(_: PoisonError<T>) -> PyErr {
+    PyRuntimeError::new_err("prepared query workspace is poisoned")
 }
 
 #[pymodule]
@@ -24,6 +30,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<result::Alignment>()?;
     m.add_class::<result::AlignmentStats>()?;
     m.add_class::<result::OptimalAlignments>()?;
+    m.add_class::<incremental::IncrementalGlobal>()?;
+    m.add_class::<incremental::IncrementalGlobalState>()?;
     m.add_class::<search::InfixQuery>()?;
     m.add_class::<search::ShortInfixBatch>()?;
     m.add_class::<search::ShortOverhang>()?;

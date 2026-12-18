@@ -85,9 +85,4 @@ fn column<const V: usize>(
             *score = score.wrapping_add(d as usize);
         }
     }
-    #[cfg(feature = "neon-audit")]
-    {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| eprintln!("rust-edlib: executed neon incremental"));
-    }
 }

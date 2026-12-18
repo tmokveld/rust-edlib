@@ -125,12 +125,13 @@ jobs:
           for lib in rust_edlib rust_edlib-static; do
             test "$(pkg-config --modversion "$lib")" = "$VERSION"
             pkg-config --cflags --libs "$lib" > flags.rsp
-            for name in alignment search; do
+            for name in alignment search incremental; do
               cc -std=c99 -pedantic -Wall -Wextra -Werror "$sdk/share/rust_edlib/examples/$name.c" \
                 @flags.rsp -Wl,-rpath,"$sdk/lib" -o "$name"
             done
             test "$(./alignment)" = 'score=1 target=[2,9) cigar=3=1D3='
             test "$(./search)" = $'query=0 end=2 score=0\nquery=0 end=3 score=0'
+            test "$(./incremental)" = $'ACG: 1 2 2\nACC: 2 1 3\nACGTA: 1 2 0'
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'

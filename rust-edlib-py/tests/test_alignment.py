@@ -1,6 +1,9 @@
 import re
+import subprocess
 import sys
+import textwrap
 import unittest
+import weakref
 from itertools import product
 
 import rust_edlib as ed
@@ -15,7 +18,7 @@ def equal(a, b, pairs):
     return a == b or (a, b) in pairs or (b, a) in pairs
 
 
-def optimum(query, target, mode, pairs):
+def alignment_row(query, target, mode, pairs):
     # Scalar Wagner-Fischer. Tuple ordering breaks cost ties by earliest start.
     free_start = mode in ("suffix", "infix")
     row = [(0, j) if free_start else (j, 0) for j in range(len(target) + 1)]
@@ -30,6 +33,11 @@ def optimum(query, target, mode, pairs):
                 (left[0] + 1, left[1]),
             )
             diagonal = above
+    return row
+
+
+def optimum(query, target, mode, pairs):
+    row = alignment_row(query, target, mode, pairs)
     if mode in ("global", "suffix"):
         score, start = row[-1]
         return score, ((start, len(target)),)
@@ -39,6 +47,144 @@ def optimum(query, target, mode, pairs):
     omit_zero = query and target and len(query) % 64 == 0
     spans = tuple((start, j) for j, (cost, start) in enumerate(row) if cost == score and (j or not omit_zero))
     return score, spans
+
+
+class IncrementalGlobalTests(unittest.TestCase):
+    def test_every_prefix_against_scalar_global_scores(self):
+        target = b"\xff\0" + bytes(range(256)) + b"\0"
+        queries = [target[2:2 + m] for m in (65, 0, 1, 31, 32, 33, *WORD_EDGES)]
+        queries += [target[:65], target[62:129] + b"\xff" + target[130:192], target[::-1]]
+        rows = [alignment_row(q, target, "global", ()) for q in queries]
+        prepared = ed.IncrementalGlobal(iter(queries))
+        state = prepared.start()
+        chunks = prepared.start()
+        start = 0
+        for end in range(len(target) + 1):
+            if end:
+                state.push(target[end - 1])
+            expected = [row[end][0] for row in rows]
+            self.assertEqual(state.distances(), expected, f"target[:{end}]")
+            if end in (0, *WORD_EDGES, len(target)):
+                chunks.extend(target[start:end])
+                self.assertEqual(chunks.distances(), expected)
+                start = end
+
+    def test_owned_inputs_independent_branches_and_snapshots(self):
+        class Query(str):
+            pass
+
+        query = Query("A" * 64 + "C")
+        ref = weakref.ref(query)
+        prepared = ed.IncrementalGlobal([query, b"A" * 64 + b"\xff", "", query])
+        del query
+        self.assertIsNone(ref())
+        state, fresh = prepared.start(), prepared.start()
+        del prepared
+        state.extend("A" * 64)
+        snapshot = state.distances()
+        branch = state.clone()
+        scratch = ed.IncrementalGlobal(["unrelated"]).start()
+        scratch.extend("old target")
+        scratch.clone_from(state)
+        state.push("C")
+        branch.push(b"\xff")
+        self.assertEqual(snapshot, [1, 1, 64, 1])
+        snapshot.clear()
+        self.assertEqual(state.distances(), [0, 1, 65, 0])
+        self.assertEqual(branch.distances(), [1, 0, 65, 1])
+        self.assertEqual(fresh.distances(), [65, 65, 0, 65])
+        del state, branch, fresh
+        scratch.push(0)
+        self.assertEqual(scratch.distances(), [1, 1, 65, 1])
+
+    def test_empty_queries_and_empty_collection(self):
+        empty = ed.IncrementalGlobal([]).start()
+        empty.extend(b"AC")
+        empty.push("G")
+        self.assertEqual(empty.distances(), [])
+        state = ed.IncrementalGlobal(["", b""]).start()
+        state.extend("")
+        state.extend(b"\0\xff")
+        self.assertEqual(state.distances(), [2, 2])
+        state.clone_from(empty)
+        state.push(255)
+        self.assertEqual(state.distances(), [])
+
+    def test_invalid_queries_and_source_errors(self):
+        for bad in ("AC", b"AC", 42):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                ed.IncrementalGlobal(bad)
+        for bad, exc in [(42, TypeError), (bytearray(b"A"), TypeError), ("é", ValueError)]:
+            source = iter(["A", bad, "B"])
+            with self.assertRaisesRegex(exc, "item 1"):
+                ed.IncrementalGlobal(source)
+            self.assertEqual(next(source), "B")
+        error = LookupError("broken source")
+
+        def broken():
+            yield b"A"
+            raise error
+
+        with self.assertRaises(LookupError) as raised:
+            ed.IncrementalGlobal(broken())
+        self.assertIs(raised.exception, error)
+
+    def test_invalid_updates_leave_the_state_unchanged(self):
+        with self.assertRaises(TypeError):
+            ed.IncrementalGlobalState()
+        prepared = ed.IncrementalGlobal([b"A", ""])
+        state = prepared.start()
+        state.push("A")
+        for bad in (-1, 256, 1 << 100, "", b"", "AB", b"AB", "é"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                state.push(bad)
+        for bad in (None, 1.5, bytearray(b"A")):
+            with self.assertRaises(TypeError):
+                state.push(bad)
+            with self.assertRaises(TypeError):
+                state.extend(bad)
+        with self.assertRaises(TypeError):
+            state.extend(65)
+        with self.assertRaises(ValueError):
+            state.extend("Aé")
+        with self.assertRaises(TypeError):
+            state.clone_from(prepared)
+        self.assertEqual(state.distances(), [0, 1])
+
+    def test_shared_updates_and_reciprocal_clones(self):
+        # Bound the child so a lock-order regression cannot hang discovery.
+        program = textwrap.dedent("""
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Barrier
+            import rust_edlib as ed
+
+            prepared = ed.IncrementalGlobal(["", "A" * 65])
+            state = prepared.start()
+
+            def append(_):
+                state.extend("A" * 63)
+                state.push(65)
+                for snapshot in (state, state.clone()):
+                    length, score = snapshot.distances()
+                    assert score == abs(length - 65)
+
+            barrier = Barrier(2)
+            def copy(pair):
+                dest, source = pair
+                barrier.wait()
+                for _ in range(64):
+                    dest.clone_from(source)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(append, range(64)))
+                state.clone_from(state)
+                assert state.distances() == [4096, 4031]
+                other = ed.IncrementalGlobal(["B"]).start()
+                list(pool.map(copy, [(state, other), (other, state)]))
+                assert state.distances() == other.distances()
+                assert state.distances() in ([4096, 4031], [1])
+        """)
+        subprocess.run([sys.executable, "-I", "-c", program], check=True, timeout=12)
 
 
 class AlignmentTests(unittest.TestCase):

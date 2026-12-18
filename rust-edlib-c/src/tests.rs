@@ -1,5 +1,6 @@
 use crate::common::{limits, quadratic};
 use crate::ffi::{self, Bytes, Equality};
+use crate::incremental::*;
 use crate::pair::*;
 use crate::results::*;
 use crate::{Error, OK};
@@ -41,6 +42,92 @@ fn rejects_wrapping_and_unaddressable_storage_before_reading() {
         let status =
             unsafe { rust_edlib_score(Bytes { data, len }, bytes(b""), ptr::null(), &mut score) };
         assert_eq!(status, Error::Overflow as i32);
+    }
+}
+
+#[test]
+fn incremental_every_prefix_matches_scalar_dp() {
+    let data = [0, 1, 128, 255, 1].repeat(27);
+    let lengths = [65, 0, 128, 1, 64, 127, 63, 129, 64];
+    let queries = lengths.map(|m| bytes(&data[..m]));
+    let mut scores = lengths.map(|_| usize::MAX);
+    let mut target = data.clone();
+    target[63] ^= 1;
+    target[128] = b'X';
+    let mut prepared = ptr::null_mut();
+    let mut state = ptr::null_mut();
+    // SAFETY: all inputs and outputs are disjoint and live through the calls.
+    // The state owns its share of the preparation after the handle is freed.
+    unsafe {
+        assert_eq!(
+            rust_edlib_incremental_new(queries.as_ptr(), queries.len(), &mut prepared),
+            OK
+        );
+        assert_eq!(rust_edlib_incremental_start(prepared, &mut state), OK);
+        rust_edlib_incremental_free(prepared);
+        for end in 0..=target.len() {
+            if end > 0 {
+                assert_eq!(rust_edlib_incremental_push(state, target[end - 1]), OK);
+            }
+            assert_eq!(
+                rust_edlib_incremental_distances(state, scores.as_mut_ptr(), scores.len()),
+                OK
+            );
+            for (&score, m) in scores.iter().zip(lengths) {
+                let expected = quadratic(&data[..m], &target[..end], Global, &[]);
+                assert_eq!(score, expected.distance, "query={m}, prefix={end}");
+            }
+        }
+        rust_edlib_incremental_state_free(state);
+    }
+}
+
+#[test]
+fn incremental_rejects_conflicts_without_changing_either_branch() {
+    let busy = Error::Busy as i32;
+    let mut prepared = ptr::null_mut();
+    let mut source = ptr::null_mut();
+    let mut branch = ptr::null_mut();
+    let mut copy = ptr::dangling_mut();
+    let mut score = 0;
+    // SAFETY: only shared references to the live locks are formed. The
+    // sentinel and misaligned output must be rejected before dereferencing.
+    unsafe {
+        assert_eq!(
+            rust_edlib_incremental_new(&bytes(b"AB"), 1, &mut prepared),
+            OK
+        );
+        assert_eq!(rust_edlib_incremental_start(prepared, &mut source), OK);
+        rust_edlib_incremental_free(prepared);
+        assert_eq!(rust_edlib_incremental_clone(source, &mut branch), OK);
+        assert_eq!(rust_edlib_incremental_push(source, b'A'), OK);
+        let reader = (&*branch).try_read().unwrap();
+        assert_eq!(rust_edlib_incremental_push(branch, b'A'), busy);
+        assert_eq!(rust_edlib_incremental_extend(branch, bytes(b"AB")), busy);
+        assert_eq!(rust_edlib_incremental_clone_from(branch, source), busy);
+        assert_eq!(rust_edlib_incremental_clone_from(branch, branch), OK);
+        drop(reader);
+
+        let writer = (&*source).try_write().unwrap();
+        assert_eq!(
+            rust_edlib_incremental_distances(source, &mut score, 1),
+            busy
+        );
+        assert_eq!(rust_edlib_incremental_clone(source, &mut copy), busy);
+        assert!(copy.is_null());
+        assert_eq!(rust_edlib_incremental_clone_from(branch, source), busy);
+        drop(writer);
+
+        assert_eq!(
+            rust_edlib_incremental_distances(source, ptr::without_provenance_mut(1), 1),
+            Error::Argument as i32
+        );
+        assert_eq!(rust_edlib_incremental_distances(source, &mut score, 1), OK);
+        assert_eq!(score, 1);
+        assert_eq!(rust_edlib_incremental_distances(branch, &mut score, 1), OK);
+        assert_eq!(score, 2);
+        rust_edlib_incremental_state_free(source);
+        rust_edlib_incremental_state_free(branch);
     }
 }
 

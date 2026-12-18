@@ -5,7 +5,7 @@ use rust_edlib::{InfixQuery, ShortInfixBatch, ShortOverhang};
 use self_cell::self_cell;
 use std::ffi::c_void;
 use std::ops::ControlFlow;
-use std::sync::{RwLock, TryLockError};
+use std::sync::RwLock;
 
 // The exact-search shortcut borrows the original bytes. Own them inside
 // the handle, and let self_cell enforce drop order and the borrow lifetime.
@@ -18,13 +18,6 @@ self_cell!(
 );
 
 pub(crate) struct Infix(RwLock<Prepared>);
-
-fn lock_error<T>(error: TryLockError<T>) -> Error {
-    match error {
-        TryLockError::WouldBlock => Error::Busy,
-        TryLockError::Poisoned(_) => Error::Panic,
-    }
-}
 
 type Visitor = Option<unsafe extern "C" fn(*mut c_void, usize, usize, usize) -> i32>;
 
@@ -87,7 +80,7 @@ unsafe extern "C" fn rust_edlib_infix_score(
     // SAFETY: query and target remain live; out is exclusive and disjoint.
     unsafe {
         ffi::output(out, || {
-            let prepared = ffi::borrow(query)?.0.try_read().map_err(lock_error)?;
+            let prepared = ffi::borrow(query)?.0.try_read()?;
             prepared
                 .borrow_dependent()
                 .distance_at_most(target.view()?, cutoff)?
@@ -114,7 +107,7 @@ unsafe extern "C" fn rust_edlib_infix_score_many(
                 ffi::views(targets, count)?,
             )
         };
-        let prepared = query.0.try_read().map_err(lock_error)?;
+        let prepared = query.0.try_read()?;
         let q = prepared.borrow_dependent();
         batch::scores(&targets, out, |t| Ok(q.distance_at_most(t, cutoff)?))
     })
@@ -138,7 +131,7 @@ unsafe extern "C" fn rust_edlib_infix_endpoints(
             )
         };
         // Never wait for the lock: the visitor may reenter on this same handle.
-        let mut prepared = q.0.try_write().map_err(lock_error)?;
+        let mut prepared = q.0.try_write()?;
         finish(prepared.with_dependent_mut(|_, query| {
             query.endpoints_at_most(t, cutoff, |end, score| emit(0, end, score))
         })?)

@@ -391,6 +391,7 @@ int main(void) {
     multiword();
     reports();
     batches();
+    incremental();
     searches();
     return 0;
 }

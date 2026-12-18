@@ -11,6 +11,25 @@ def check_result_construction() -> None:
     ed.Alignment()  # type: ignore[call-arg]
     ed.AlignmentStats()  # type: ignore[call-arg]
     ed.OptimalAlignments()  # type: ignore[call-arg]
+    ed.IncrementalGlobalState()  # type: ignore[call-arg]
+
+
+def check_incremental() -> None:
+    queries: list[str | bytes] = ["AC", b"AG"]
+    prepared = ed.IncrementalGlobal(iter(queries))
+    state = assert_type(prepared.start(), ed.IncrementalGlobalState)
+    state.extend("A")
+    branch = assert_type(state.clone(), ed.IncrementalGlobalState)
+    for byte in b"\0\xff":
+        branch.push(byte)
+    state.push(b"C")
+    branch.clone_from(state)
+    branch.push("G")
+    branch.extend(b"TT")
+    assert_type(branch.distances(), list[int])
+    state.push(1.5)  # type: ignore[arg-type]
+    state.extend(1)  # type: ignore[arg-type]
+    state.clone_from(prepared)  # type: ignore[arg-type]
 
 
 def check_distance_hints(estimate: int | None) -> None:

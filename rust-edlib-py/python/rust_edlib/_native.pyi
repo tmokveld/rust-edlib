@@ -2,9 +2,10 @@ from collections.abc import Iterable, Iterator
 from typing import Literal, Never, Self, TypeAlias, final, overload
 
 __all__ = [
-    "Alignment", "AlignmentStats", "InfixQuery", "Location", "OptimalAlignments",
-    "ShortInfixBatch", "ShortOverhang", "__version__", "align", "align_all",
-    "align_iter", "align_many", "distance", "distance_iter", "distance_many", "locate",
+    "Alignment", "AlignmentStats", "IncrementalGlobal", "IncrementalGlobalState",
+    "InfixQuery", "Location", "OptimalAlignments", "ShortInfixBatch", "ShortOverhang",
+    "__version__", "align", "align_all", "align_iter", "align_many", "distance",
+    "distance_iter", "distance_many", "locate",
 ]
 __version__: str
 _Sequence: TypeAlias = bytes | str
@@ -138,6 +139,20 @@ def align_iter(pairs: _Pairs, *, mode: _Mode = "global", max_distance: int, addi
 def align_iter(pairs: Iterable[_Sequence], *, mode: _Mode = "global", max_distance: None = None, additional_equalities: _Equalities = None, reference: _Sequence, batch_size: int = 1024, batch_bytes: int = 1048576) -> Iterator[Alignment]: ...
 @overload
 def align_iter(pairs: Iterable[_Sequence], *, mode: _Mode = "global", max_distance: int, additional_equalities: _Equalities = None, reference: _Sequence, batch_size: int = 1024, batch_bytes: int = 1048576) -> Iterator[Alignment | None]: ...
+
+@final
+class IncrementalGlobal:
+    def __new__(cls, queries: Iterable[_Sequence]) -> Self: ...
+    def start(self) -> IncrementalGlobalState: ...
+
+@final
+class IncrementalGlobalState:
+    def __new__(cls, _token: Never, /) -> Self: ...
+    def push(self, byte: _Symbol) -> None: ...
+    def extend(self, chunk: _Sequence) -> None: ...
+    def distances(self) -> list[int]: ...
+    def clone(self) -> Self: ...
+    def clone_from(self, other: IncrementalGlobalState) -> None: ...
 
 @final
 class InfixQuery:

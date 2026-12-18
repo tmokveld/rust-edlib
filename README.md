@@ -34,16 +34,16 @@ cargo add rust-edlib --features avx2,avx512
 cargo add rust-edlib --features avx2,avx512,neon
 ```
 
-All three backends can accelerate multiword global scores and traceback, prepared infix searches and short batches, including prefix and suffix overhangs. Custom equalities work on every backend.
+All three backends can accelerate incremental global scoring, multiword global scores and traceback, prepared infix searches and short batches, including prefix and suffix overhangs. Incremental scoring uses literal byte equality; the other operations also support custom equalities.
 
 - On x86-64, `avx2` and `avx512` check CPU and OS support at runtime. AVX-512F suffices for the main kernels. Byte and halfword batches also check for AVX-512BW; without it, wider lanes still work. A small batch, narrow band or short trace can use AVX2 even on an AVX-512 CPU.
-- On ARM64, `neon` requires a Rust target that guarantees NEON. The multiword kernels require little-endian 64-bit targets and use separate carry paths for dense and sparse masks.
+- On ARM64, `neon` requires a Rust target that guarantees NEON. Kernels that pack adjacent words of one alignment require little-endian 64-bit targets and use separate carry paths for dense and sparse masks. Incremental scoring packs independent queries instead, so its 64-bit NEON kernel has no little-endian restriction.
 
 Short inputs, narrow active bands and unsupported CPUs can use portable Rust. No native compiler flags are needed. The Python wheels and C SDK enable all three features.
 
 ## C and C++
 
-The [C SDK](docs/c-api.md) provides a C99 header, shared and static libraries, CMake targets and pkg-config files. Use `rust_edlib_score` for distance, `rust_edlib_locate` for one range, `rust_edlib_align` for a path or `rust_edlib_align_all` for Edlib's reported ties. The [alignment](rust-edlib-c/examples/alignment.c) and [substring search](rust-edlib-c/examples/search.c) examples ship with the SDK.
+The [C SDK](docs/c-api.md) provides a C99 header, shared and static libraries, CMake targets and pkg-config files. Use `rust_edlib_score` for distance, `rust_edlib_locate` for one range, `rust_edlib_align` for a path or `rust_edlib_align_all` for Edlib's reported ties. The SDK ships examples for [alignment](rust-edlib-c/examples/alignment.c), [substring search](rust-edlib-c/examples/search.c) and [scoring a growing target](rust-edlib-c/examples/incremental.c).
 
 Build locally with Rust 1.91.1 and a native C toolchain:
 
@@ -67,6 +67,9 @@ reads = iter(["AC", b"TT"])
 assert list(ed.distance_iter(reads, reference="AC", max_distance=1)) == [0, None]
 query = ed.InfixQuery("AC")
 assert query.endpoints("TACGAC", max_distance=0) == [(3, 0), (6, 0)]
+state = ed.IncrementalGlobal(["ACGT", "ACCT"]).start()
+state.extend("ACG")
+assert state.distances() == [1, 2]
 ```
 
 Use `bytes` or ASCII `str`. [Streams](docs/python.md#batches-and-streams) release the GIL for parallel work, bound input read-ahead by records and bytes, and report invalid records by index.
@@ -145,11 +148,11 @@ fn main() -> Result<(), AlignError> {
 }
 ```
 
-Prepare once, then drop the input slices if you like. States borrow the preparation, so masks are shared and a branch cannot accidentally use another query set. An empty target starts with the query lengths. Empty collections, empty queries, duplicates and all byte values are valid. `distances()` borrows a slice in input order in constant time.
+Prepare once, then drop the input slices if you like. `start()` borrows the preparation. To keep it alive independently, wrap it in `Arc` and call `start_shared()`. Both share the masks across branches. An empty target starts with the query lengths. Empty collections, empty queries, duplicates and all byte values are valid. `distances()` borrows a slice in input order in constant time.
 
 For `Q` queries, let `W` be the sum of their lengths rounded up separately to machine words (64 positions per word on 64-bit platforms). Appending a byte takes O(Q + W) time. Neither appending nor reading scores allocates. A branch stores one score per query and two words per packed position block, with no target history. Starting or cloning costs O(Q + W). The shared masks have one row per distinct query byte plus one for unseen bytes. Nearby lengths can share vector groups with limited padding.
 
-If you need only a final score, start with `distance`: it can trim matching ends and restrict the search to a band. Incremental scoring does the work on **every** extension, including branches you later discard. See the [incremental benchmarks](tools/edlib-bench/README.md#incremental-global-scoring) for the tradeoff. This interface is Rust-only and uses literal equality.
+If you need only a final score, start with `distance`: it can trim matching ends and restrict the search to a band. Incremental scoring does the work on **every** extension, including branches you later discard. See the [incremental benchmarks](tools/edlib-bench/README.md#incremental-global-scoring) for the tradeoff. The [Python](docs/python.md#scoring-a-growing-target) and [C](docs/c-api.md#scoring-a-growing-target) interfaces share the same masks and kernels and return snapshots of the scores.
 
 ## Setting an edit limit
 

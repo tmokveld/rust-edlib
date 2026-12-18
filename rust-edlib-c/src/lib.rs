@@ -13,6 +13,7 @@ mod batch;
 #[path = "../../tests/common/mod.rs"]
 mod common;
 mod ffi;
+mod incremental;
 mod pair;
 mod results;
 mod search;
@@ -20,6 +21,7 @@ mod search;
 mod tests;
 
 use std::ffi::{CStr, c_char};
+use std::sync::TryLockError;
 
 type Status = i32;
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -46,14 +48,23 @@ macro_rules! statuses {
 statuses! {
     Miss = 1 => c"optimum outside cutoff",
     Stopped = 2 => c"stopped by visitor",
-    Argument = -1 => c"null or misaligned argument",
+    Argument = -1 => c"null or misaligned argument, or incorrect output count",
     Options = -2 => c"invalid options, task, format or overhang cost",
     Overflow = -3 => c"dimensions or required storage exceed limits",
     Pattern = -4 => c"empty batch, invalid or mismatched query width",
     Index = -5 => c"index out of range",
     Panic = -6 => c"internal panic",
     NoPath = -7 => c"no path for this result",
-    Busy = -8 => c"prepared query is in use",
+    Busy = -8 => c"handle is in use",
+}
+
+impl<T> From<TryLockError<T>> for Error {
+    fn from(error: TryLockError<T>) -> Self {
+        match error {
+            TryLockError::WouldBlock => Self::Busy,
+            TryLockError::Poisoned(_) => Self::Panic,
+        }
+    }
 }
 
 impl From<rust_edlib::AlignError> for Error {

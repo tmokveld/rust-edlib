@@ -89,6 +89,8 @@ function alignment() {
     }
 }
 function search() {
+    # Nine 65-byte windows: one eight-lane carry chain and a scalar tail.
+    need("incremental-fork", primary " incremental", primary " incremental lanes=8 words=2")
     split("batch prefix suffix", roles)
     if (avx2) {
         batch("three-wide-lanes", "avx2", 4)

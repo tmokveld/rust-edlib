@@ -2,6 +2,7 @@
 
 use super::AlignError;
 use crate::kernel::{ProfileLayout, Sequence, buffer};
+use std::sync::Arc;
 
 mod lanes;
 
@@ -45,6 +46,42 @@ pub struct IncrementalGlobal {
 struct Group {
     lanes: usize,
     words: usize,
+    #[cfg(any(
+        feature = "avx2-audit",
+        feature = "avx512-audit",
+        feature = "neon-audit"
+    ))]
+    logged: std::sync::Once,
+}
+
+impl Group {
+    fn new(lanes: usize, words: usize) -> Self {
+        Self {
+            lanes,
+            words,
+            #[cfg(any(
+                feature = "avx2-audit",
+                feature = "avx512-audit",
+                feature = "neon-audit"
+            ))]
+            logged: std::sync::Once::new(),
+        }
+    }
+
+    // Both the masks and the initial vertical differences must right-align
+    // the same queries at the high bit of the group's last word.
+    fn padded_lanes<'a>(
+        &self,
+        remaining: &mut &'a [Query],
+    ) -> impl Iterator<Item = (usize, &'a Query, usize)> {
+        let (group, rest) = remaining.split_at(self.lanes);
+        *remaining = rest;
+        let height = self.words * BITS;
+        group
+            .iter()
+            .enumerate()
+            .map(move |(lane, q)| (lane, q, height - q.len))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -101,10 +138,7 @@ impl IncrementalGlobal {
         let mut groups = buffer(if short { 1 } else { order.len() })?;
         if short {
             // Even empty lanes can participate: all their rows are padding.
-            groups.push(Group {
-                lanes: order.len(),
-                words: 1,
-            });
+            groups.push(Group::new(order.len(), 1));
         } else {
             if order.iter().any(|q| q.words() != order[0].words()) {
                 order.sort_unstable_by_key(|q| std::cmp::Reverse(q.words()));
@@ -117,7 +151,7 @@ impl IncrementalGlobal {
                 if words != 0 {
                     widest = widest.max(lanes);
                 }
-                groups.push(Group { lanes, words });
+                groups.push(Group::new(lanes, words));
                 rest = &rest[lanes..];
             }
             // Eight staggered queries might only form pairs. Don't pay for
@@ -141,18 +175,13 @@ impl IncrementalGlobal {
         let mut offset = 0;
         let mut remaining = &order[..];
         for g in &groups {
-            let (group, rest) = remaining.split_at(g.lanes);
-            remaining = rest;
-            for (lane, query) in group.iter().enumerate() {
-                // Right-align every query. Leading artificial rows have zero
-                // Eq and zero vertical deltas. An incoming +1 then produces
-                // +1 throughout them and leaves both deltas zero forever.
-                // Thus the high bit always measures the last *real* row.
-                let pad = g.words * BITS - query.len;
+            for (lane, query, pad) in g.padded_lanes(&mut remaining) {
+                // Leading artificial rows have zero Eq and vertical deltas.
+                // An incoming +1 passes through and leaves both deltas zero.
                 for (i, &byte) in queries[query.index].iter().enumerate() {
                     let row = layout.indices[byte as usize] as usize * width;
                     let bit = pad + i;
-                    masks[row + offset + bit / BITS * group.len() + lane] |= 1 << (bit % BITS);
+                    masks[row + offset + bit / BITS * g.lanes + lane] |= 1 << (bit % BITS);
                 }
             }
             offset += g.words * g.lanes;
@@ -173,6 +202,30 @@ impl IncrementalGlobal {
     /// # Errors
     /// Returns [`AlignError::InputTooLong`] if the state cannot be allocated.
     pub fn start(&self) -> Result<IncrementalGlobalState<'_>, AlignError> {
+        Ok(IncrementalGlobalState {
+            profile: Profile::Borrowed(self),
+            data: self.initial_data()?,
+            len: 0,
+        })
+    }
+
+    /// Start a state that keeps the preparation alive through an [`Arc`].
+    ///
+    /// Use this instead of [`Self::start`] when a branch must outlive the
+    /// caller's handle, for example when moving work to another thread.
+    /// Clones share the masks and own independent mutable storage.
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] if the state cannot be allocated.
+    pub fn start_shared(self: &Arc<Self>) -> Result<IncrementalGlobalState<'static>, AlignError> {
+        Ok(IncrementalGlobalState {
+            profile: Profile::Shared(Arc::clone(self)),
+            data: self.initial_data()?,
+            len: 0,
+        })
+    }
+
+    fn initial_data(&self) -> Result<Vec<usize>, AlignError> {
         // A single allocation for the scores and all vertical differences.
         // Each group interleaves one vector of positives and one of negatives.
         let count = self.queries.len();
@@ -182,15 +235,12 @@ impl IncrementalGlobal {
         let (scores, mut vectors) = data.split_at_mut(count);
         let mut remaining = &self.queries[..];
         for g in &self.groups {
-            let (group, rest) = remaining.split_at(g.lanes);
-            remaining = rest;
             let (active, rest) = vectors.split_at_mut(2 * g.lanes * g.words);
             vectors = rest;
-            for (lane, q) in group.iter().enumerate() {
+            for (lane, q, pad) in g.padded_lanes(&mut remaining) {
                 scores[q.index] = q.len;
                 // Only real rows start at +1. All negative planes and any
                 // complete leading padding words already contain zeros.
-                let pad = g.words * BITS - q.len;
                 let mut i = (pad / BITS) * (2 * g.lanes) + lane;
                 if i < active.len() {
                     active[i] = usize::MAX << (pad % BITS);
@@ -202,11 +252,30 @@ impl IncrementalGlobal {
                 }
             }
         }
-        Ok(IncrementalGlobalState {
-            profile: self,
-            data,
-            len: 0,
-        })
+        Ok(data)
+    }
+
+    #[inline]
+    fn advance(&self, data: &mut [usize], byte: u8) {
+        let offset = self.indices[byte as usize] as usize * self.width;
+        let row = &self.masks[offset..offset + self.width];
+        (self.advance)(self, data, row);
+    }
+}
+
+#[derive(Clone)]
+enum Profile<'a> {
+    Borrowed(&'a IncrementalGlobal),
+    Shared(Arc<IncrementalGlobal>),
+}
+
+impl Profile<'_> {
+    #[inline]
+    fn get(&self) -> &IncrementalGlobal {
+        match self {
+            Self::Borrowed(profile) => profile,
+            Self::Shared(profile) => profile,
+        }
     }
 }
 
@@ -217,7 +286,7 @@ impl IncrementalGlobal {
 /// destination allocation when it is large enough and adopts the source's
 /// preparation. Reading distances and extending a state never allocate.
 pub struct IncrementalGlobalState<'a> {
-    profile: &'a IncrementalGlobal,
+    profile: Profile<'a>,
     data: Vec<usize>,
     len: usize,
 }
@@ -225,7 +294,7 @@ pub struct IncrementalGlobalState<'a> {
 impl Clone for IncrementalGlobalState<'_> {
     fn clone(&self) -> Self {
         Self {
-            profile: self.profile,
+            profile: self.profile.clone(),
             data: self.data.clone(),
             len: self.len,
         }
@@ -233,7 +302,12 @@ impl Clone for IncrementalGlobalState<'_> {
 
     fn clone_from(&mut self, source: &Self) {
         self.data.clone_from(&source.data);
-        self.profile = source.profile;
+        // Resetting a sibling branch needs no reference-count traffic.
+        if !matches!((&self.profile, &source.profile),
+            (Profile::Shared(a), Profile::Shared(b)) if Arc::ptr_eq(a, b))
+        {
+            self.profile = source.profile.clone();
+        }
         self.len = source.len;
     }
 }
@@ -243,7 +317,7 @@ impl IncrementalGlobalState<'_> {
     /// in input order. This constant-time view is not a best-so-far score.
     #[inline]
     pub fn distances(&self) -> &[usize] {
-        &self.data[..self.profile.queries.len()]
+        &self.data[..self.profile.get().queries.len()]
     }
 
     /// Append one target byte. Work depends on the queries, not target length.
@@ -254,7 +328,7 @@ impl IncrementalGlobalState<'_> {
     #[inline]
     pub fn push(&mut self, byte: u8) -> Result<(), AlignError> {
         self.len = self.len.checked_add(1).ok_or(AlignError::InputTooLong)?;
-        self.advance(byte);
+        self.profile.get().advance(&mut self.data, byte);
         Ok(())
     }
 
@@ -268,17 +342,10 @@ impl IncrementalGlobalState<'_> {
             .len
             .checked_add(bytes.len())
             .ok_or(AlignError::InputTooLong)?;
+        let profile = self.profile.get();
         for &byte in bytes {
-            self.advance(byte);
+            profile.advance(&mut self.data, byte);
         }
         Ok(())
-    }
-
-    #[inline]
-    fn advance(&mut self, byte: u8) {
-        let profile = self.profile;
-        let offset = profile.indices[byte as usize] as usize * profile.width;
-        let row = &profile.masks[offset..offset + profile.width];
-        (profile.advance)(profile, &mut self.data, row);
     }
 }

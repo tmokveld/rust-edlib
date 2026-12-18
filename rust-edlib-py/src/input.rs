@@ -171,17 +171,15 @@ pub(super) fn unpack<'py>(
     Ok((a, b))
 }
 
-fn symbol(value: &Bound<'_, PyAny>) -> PyResult<u8> {
+pub(super) fn symbol(value: &Bound<'_, PyAny>) -> PyResult<u8> {
     if value.is_instance_of::<PyInt>() {
         return value
             .extract()
-            .map_err(|_| PyValueError::new_err("equality byte must be between 0 and 255"));
+            .map_err(|_| PyValueError::new_err("byte must be between 0 and 255"));
     }
     match sequence(value)? {
         [byte] => Ok(*byte),
-        _ => Err(PyValueError::new_err(
-            "each equality symbol must be exactly one byte",
-        )),
+        _ => Err(PyValueError::new_err("expected exactly one byte")),
     }
 }
 

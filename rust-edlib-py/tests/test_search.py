@@ -35,6 +35,21 @@ def endpoint_scores(query, target, pairs=(), cost=1.0, max_overhang=0):
     return scores
 
 
+class IncrementalDispatchTests(unittest.TestCase):
+    def test_multiword_fork(self):
+        # This module also runs under QEMU with x86 features masked. Keep
+        # eight distinct three-word queries so both native widths are eligible.
+        prefix = b"A" * 128
+        state = ed.IncrementalGlobal([prefix + bytes([i]) for i in range(8)]).start()
+        state.extend(prefix)
+        self.assertEqual(state.distances(), [1] * 8)
+        branch = state.clone()
+        state.push(0)
+        branch.push(7)
+        self.assertEqual(state.distances(), [0] + [1] * 7)
+        self.assertEqual(branch.distances(), [1] * 7 + [0])
+
+
 class InfixQueryTests(unittest.TestCase):
     def test_owned_query_and_ordered_misses(self):
         query = ed.InfixQuery(

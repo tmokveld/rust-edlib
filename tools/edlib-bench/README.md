@@ -271,6 +271,46 @@ layout avoids that cost on every fork. It also avoids assumptions about
 mask density: an isolated match can propagate through many empty words.
 No final-length band or deferred target buffer is used.
 
+#### Incremental binding overhead
+
+To compare Rust, the installed C shared library and the installed Python
+wheel, run the [matched clients](bindings/run.sh) on macOS or Linux. Use
+the binding toolchain (Rust 1.91.1), a C99 compiler, CMake 3.22+, CPython
+3.11+ with `venv` and `pip`, and Maturin. Linux also needs GNU `time`.
+From the repository root:
+
+```sh
+out=$(mktemp -d)
+python3 -m venv "$out/tools"
+"$out/tools/bin/python" -m pip install maturin==1.16.0
+PATH="$out/tools/bin:$PATH" RUSTUP_TOOLCHAIN=1.91.1 \
+  bash tools/edlib-bench/bindings/run.sh "$out/matched"
+```
+
+The runner creates a **new** output directory. It builds all three clients
+from this checkout with automatic SIMD dispatch, installs the wheel into
+an isolated environment and writes the build commands to `build.log`.
+`SHA256SUMS` identifies the drivers, binaries and input. The fixture uses
+Python's `Random(8431)`: one 16-byte query or eight queries of 1,152–2,944
+bytes, with substitutions only. This is a separate fixture from the mixed
+edits in the Rust panel.
+
+Each client prepares once. `push` and `extend` reset an existing state,
+append the same 2,048 bytes one at a time or in one call, then read and
+sum the scores. `branch` starts a trunk, clones it once and reuses the
+clone for eight alternative 256-byte chunks. Each step scores both paths
+before continuing the trunk. All 16 snapshots count toward the workload.
+
+Before timing, the runner compares every ordered score with separate
+global `distance` calls. It also checks the sums from every timed process.
+Each process warms up each case once, then averages 200 repetitions for
+one query or 50 for eight. The starting client rotates across seven rounds.
+`summary.tsv` reports the first round and the median and range of the other
+six in ns/byte or µs/branching workload. The individual TSVs contain query
+count, operation, score sum and ns/workload. The matching `.log` files
+record process wall time and peak RSS separately (bytes on macOS, KiB on
+Linux); `order.log` records launch order.
+
 ### Native SIMD comparison
 
 Prefix a source directory with `portable:`, `avx2:`, `avx512:`, `neon:` or
@@ -550,6 +590,12 @@ trace, checkpoint, split and infix, plus all four lane widths for ordinary
 batches and both overhang directions. It also checks portable fallback for
 singletons and narrow bands. A `sparse=true` suffix identifies actual sparse
 updates separately from the dense specialization.
+
+For incremental scoring, the native checks require at least two words
+per query group at each eligible group size: 2, 4 and 8 lanes for NEON,
+4, 8 and 16 for AVX2, and 8 and 16 for AVX-512F. The search fuzz replay
+also requires an eight-lane, two-word update on `seed-incremental-fork`
+itself. Short queries, empty groups and other seeds cannot satisfy it.
 
 Current-source comparisons also compare batch infix, prefix and suffix
 callback streams per query. The legacy library has no batch API. `current both`

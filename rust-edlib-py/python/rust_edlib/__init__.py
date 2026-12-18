@@ -3,6 +3,8 @@
 from ._native import (
     Alignment,
     AlignmentStats,
+    IncrementalGlobal,
+    IncrementalGlobalState,
     InfixQuery,
     Location,
     OptimalAlignments,
@@ -20,7 +22,8 @@ from ._native import (
 )
 
 __all__ = [
-    "Alignment", "AlignmentStats", "InfixQuery", "Location", "OptimalAlignments",
-    "ShortInfixBatch", "ShortOverhang", "__version__", "align", "align_all",
-    "align_iter", "align_many", "distance", "distance_iter", "distance_many", "locate",
+    "Alignment", "AlignmentStats", "IncrementalGlobal", "IncrementalGlobalState",
+    "InfixQuery", "Location", "OptimalAlignments", "ShortInfixBatch", "ShortOverhang",
+    "__version__", "align", "align_all", "align_iter", "align_many", "distance",
+    "distance_iter", "distance_many", "locate",
 ]

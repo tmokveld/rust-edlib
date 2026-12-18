@@ -38,8 +38,8 @@ function(consume name library)
     endif()
 endfunction()
 
-consume(c_shared rust_edlib::rust_edlib consumer.c search.c)
-consume(c_static rust_edlib::rust_edlib_static consumer.c search.c)
+consume(c_shared rust_edlib::rust_edlib consumer.c incremental.c search.c)
+consume(c_static rust_edlib::rust_edlib_static consumer.c incremental.c search.c)
 if(UNIX AND NOT APPLE)
     target_link_libraries(c_shared PRIVATE m)
     target_link_libraries(c_static PRIVATE m)
@@ -64,6 +64,6 @@ target_link_libraries(c_shared PRIVATE ${CMAKE_DL_LIBS})
 
 # Exercise the shipped sources, including after relocating the SDK.
 get_filename_component(sdk "${rust_edlib_DIR}/../../.." ABSOLUTE)
-foreach(example IN ITEMS alignment search)
+foreach(example IN ITEMS alignment incremental search)
     consume(example_${example} rust_edlib::rust_edlib "${sdk}/share/rust_edlib/examples/${example}.c")
 endforeach()

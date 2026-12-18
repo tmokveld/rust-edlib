@@ -120,6 +120,6 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/rust_edlib-config.cmake"
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/rust_edlib.pc" "${CMAKE_CURRENT_BINARY_DIR}/rust_edlib-static.pc"
     DESTINATION lib/pkgconfig)
 install(FILES include/rust_edlib.h DESTINATION include)
-install(FILES examples/alignment.c examples/search.c DESTINATION share/rust_edlib/examples)
+install(FILES examples/alignment.c examples/incremental.c examples/search.c DESTINATION share/rust_edlib/examples)
 # The common notices live beside pyproject.toml so the sdist can carry them too.
 install(FILES ../LICENSE ../rust-edlib-py/THIRD-PARTY-NOTICES DESTINATION share/licenses/rust_edlib)

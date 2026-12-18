@@ -169,6 +169,48 @@ impl Cursor for ScalarState<'_> {
     }
 }
 
+// Keep the TSV label, score reads, throughput and allocation contract together.
+#[derive(Clone, Copy)]
+enum Op {
+    Prepare,
+    Start,
+    Push,
+    Extend,
+    Distances,
+    Clone,
+    CloneFrom,
+    Linear,
+    Branch,
+}
+
+enum Rate {
+    PerCall,
+    PerByte,
+}
+
+enum Heap {
+    MayAllocate,
+    NoAlloc,
+}
+
+impl Op {
+    fn metrics(self, reads: usize) -> (&'static str, usize, Rate, Heap) {
+        use Heap::*;
+        use Rate::*;
+        match self {
+            Self::Prepare => ("prepare", 0, PerCall, MayAllocate),
+            Self::Start => ("start", 0, PerCall, MayAllocate),
+            Self::Push => ("push", 0, PerByte, NoAlloc),
+            Self::Extend => ("extend", 0, PerByte, NoAlloc),
+            Self::Distances => ("distances", 1, PerCall, NoAlloc),
+            Self::Clone => ("clone", 0, PerCall, MayAllocate),
+            Self::CloneFrom => ("clone_from", 0, PerCall, NoAlloc),
+            Self::Linear => ("linear", reads, PerByte, MayAllocate),
+            Self::Branch => ("branch", reads, PerByte, MayAllocate),
+        }
+    }
+}
+
 struct Row<'a> {
     name: &'a str,
     count: usize,
@@ -182,12 +224,7 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
-    fn prefix(&self, engine: &str, op: &str) {
-        let reads = match op {
-            "linear" | "branch" => self.reads,
-            "distances" => 1,
-            _ => 0,
-        };
+    fn prefix(&self, engine: &str, op: &str, reads: usize) {
         print!(
             "{}/{op}\t{engine}\t{}\t{}\t{}\t{}\t{}\t{}\t{reads}\t{:016x}",
             self.name,
@@ -202,10 +239,11 @@ impl Row<'_> {
     }
 
     #[cfg(not(edlib_heap))]
-    fn time(&self, engine: &str, op: &str, (calls, ns): (usize, f64)) {
-        self.prefix(engine, op);
+    fn time(&self, engine: &str, op: Op, (calls, ns): (usize, f64)) {
+        let (label, reads, rate, _) = op.metrics(self.reads);
+        self.prefix(engine, label, reads);
         print!("\t{calls}\t{ns:.2}");
-        if matches!(op, "push" | "extend" | "linear" | "branch") {
+        if matches!(rate, Rate::PerByte) {
             let per_byte = ns / self.stream_bytes as f64;
             println!(
                 "\t{per_byte:.3}\t{:.1}",
@@ -216,7 +254,7 @@ impl Row<'_> {
         }
     }
 
-    fn measure<R>(&self, engine: &str, op: &str, mut run: impl FnMut() -> R) -> R {
+    fn measure<R>(&self, engine: &str, op: Op, mut run: impl FnMut() -> R) -> R {
         #[cfg(edlib_heap)]
         let base = super::heap::begin();
         let first = black_box(run());
@@ -224,10 +262,11 @@ impl Row<'_> {
         {
             let (allocs, peak, live) = super::heap::end(base);
             let allocated = super::heap::allocated_bytes();
-            if matches!(op, "push" | "extend" | "distances" | "clone_from") {
-                assert_eq!(allocs, 0, "{}/{op} {engine}", self.name);
+            let (label, reads, _, heap) = op.metrics(self.reads);
+            if matches!(heap, Heap::NoAlloc) {
+                assert_eq!(allocs, 0, "{}/{label} {engine}", self.name);
             }
-            self.prefix(engine, op);
+            self.prefix(engine, label, reads);
             println!("\t{allocs}\t{peak}\t{live}\t{allocated}");
         }
         #[cfg(not(edlib_heap))]
@@ -243,7 +282,7 @@ impl Row<'_> {
 
     // Time a whole stream per clock interval, not a clock read per push.
     // Restore the empty state outside both the timer and the heap meter.
-    fn scan<S: Cursor>(&self, engine: &str, op: &str, empty: &S, mut run: impl FnMut(&mut S)) -> S {
+    fn scan<S: Cursor>(&self, engine: &str, op: Op, empty: &S, mut run: impl FnMut(&mut S)) -> S {
         let mut state = empty.clone();
         #[cfg(edlib_heap)]
         self.measure(engine, op, || run(black_box(&mut state)));
@@ -267,8 +306,8 @@ impl Row<'_> {
 
     fn components<P: Profile>(&self, queries: &[&[u8]], target: &[u8], expected: &[usize]) {
         let name = P::NAME;
-        let profile = self.measure(name, "prepare", || P::prepare(black_box(queries)));
-        let empty = self.measure(name, "start", || black_box(&profile).cursor());
+        let profile = self.measure(name, Op::Prepare, || P::prepare(black_box(queries)));
+        let empty = self.measure(name, Op::Start, || black_box(&profile).cursor());
         assert!(
             empty
                 .scores()
@@ -276,20 +315,20 @@ impl Row<'_> {
                 .copied()
                 .eq(queries.iter().map(|q| q.len()))
         );
-        let pushed = self.scan(name, "push", &empty, |s| {
+        let pushed = self.scan(name, Op::Push, &empty, |s| {
             for &byte in black_box(target) {
                 s.step(byte);
             }
         });
         assert_eq!(pushed.scores(), expected, "{}/push {name}", self.name);
-        let extended = self.scan(name, "extend", &empty, |s| s.append(black_box(target)));
+        let extended = self.scan(name, Op::Extend, &empty, |s| s.append(black_box(target)));
         assert_eq!(extended.scores(), expected, "{}/extend {name}", self.name);
-        let scores = self.measure(name, "distances", || black_box(&extended).scores());
+        let scores = self.measure(name, Op::Distances, || black_box(&extended).scores());
         assert_eq!(scores, expected);
-        let copy = self.measure(name, "clone", || black_box(&extended).clone());
+        let copy = self.measure(name, Op::Clone, || black_box(&extended).clone());
         assert_eq!(copy.scores(), expected);
         let mut reused = empty;
-        self.measure(name, "clone_from", || {
+        self.measure(name, Op::CloneFrom, || {
             reused.clone_from(black_box(&extended));
             black_box(&reused);
         });
@@ -352,7 +391,8 @@ impl Plan<'_> {
         });
     }
 
-    fn validate<P: Profile>(&self, row: &Row, op: &str, expected: &[usize]) {
+    fn validate<P: Profile>(&self, row: &Row, op: Op, expected: &[usize]) {
+        let (label, ..) = op.metrics(row.reads);
         if row.reads == 1 {
             let profile = P::prepare(self.queries);
             let mut cursor = profile.cursor();
@@ -366,7 +406,7 @@ impl Plan<'_> {
             assert_eq!(
                 Some(scores),
                 endpoints.next(),
-                "{}/{op} {}",
+                "{}/{label} {}",
                 row.name,
                 P::NAME
             );
@@ -374,7 +414,7 @@ impl Plan<'_> {
         assert!(endpoints.next().is_none());
     }
 
-    fn compare<P: Profile>(&self, row: &Row, op: &str, expected: &[usize]) {
+    fn compare<P: Profile>(&self, row: &Row, op: Op, expected: &[usize]) {
         if row.reads == 1 {
             row.components::<P>(self.queries, self.target, expected);
         }
@@ -387,9 +427,9 @@ impl Plan<'_> {
 
     fn run(&self, name: &str) {
         let (op, stream_bytes) = if self.forks.is_empty() {
-            ("linear", self.target.len())
+            (Op::Linear, self.target.len())
         } else {
-            ("branch", 2 * self.target.len())
+            (Op::Branch, 2 * self.target.len())
         };
         let reads = stream_bytes / self.stride;
         let count = self.queries.len();

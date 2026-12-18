@@ -13,6 +13,8 @@
 #undef V1
 
 struct rust_edlib_results;
+struct rust_edlib_incremental;
+struct rust_edlib_incremental_state;
 struct rust_edlib_infix;
 struct rust_edlib_short_batch;
 struct rust_edlib_overhang;
@@ -121,8 +123,15 @@ int main() {
         rust_edlib_short_batch *handle = nullptr;
     } batches[] = {{1, 64}, {17, 32}, {9, 64}};
     rust_edlib_results *result;
+    rust_edlib_incremental_state *prefix;
     {
         const std::string word(64, 'q');
+        const auto pattern = bytes(word);
+        rust_edlib_incremental *prepared;
+        CHECK(rust_edlib_incremental_new(&pattern, 1, &prepared) == RUST_EDLIB_OK);
+        CHECK(rust_edlib_incremental_start(prepared, &prefix) == RUST_EDLIB_OK);
+        rust_edlib_incremental_free(prepared);
+        CHECK(rust_edlib_incremental_extend(prefix, {pattern.data, pattern.len - 1}) == RUST_EDLIB_OK);
         for (auto &batch : batches) {
             rust_edlib_bytes patterns[17];
             for (size_t j = 0; j < batch.count; ++j) patterns[j] = {bytes(word).data, batch.width};
@@ -141,6 +150,8 @@ int main() {
             const rust_edlib_bytes target = bytes(text);
             ++ready;
             while (ready.load() < workers) std::this_thread::yield();
+            rust_edlib_incremental_state *branch;
+            CHECK(rust_edlib_incremental_clone(prefix, &branch) == RUST_EDLIB_OK);
             for (unsigned k = 0; k < 32; ++k) {
                 rust_edlib_hit hit;
                 rust_edlib_string cigar;
@@ -153,6 +164,10 @@ int main() {
                 CHECK(stats.matches == 64 && stats.mismatches == 1);
 
                 size_t score;
+                CHECK(rust_edlib_incremental_distances(prefix, &score, 1) == RUST_EDLIB_OK && score == 1);
+                if (k) CHECK(rust_edlib_incremental_clone_from(branch, prefix) == RUST_EDLIB_OK);
+                CHECK(rust_edlib_incremental_push(branch, i % 2 ? '!' : 'q') == RUST_EDLIB_OK);
+                CHECK(rust_edlib_incremental_distances(branch, &score, 1) == RUST_EDLIB_OK && score == i % 2);
                 CHECK(rust_edlib_infix_score(query, target, SIZE_MAX, &score) == RUST_EDLIB_OK && score == i % 2);
                 for (const auto &batch : batches) {
                     Scan scan{std::this_thread::get_id(), i + batch.width, batch.count};
@@ -161,9 +176,11 @@ int main() {
                 }
                 CHECK(cigar.data && !std::strcmp(cigar.data, standard ? "65M" : "64=1X"));
             }
+            rust_edlib_incremental_state_free(branch);
         });
     }
     for (auto &thread : threads) thread.join();
+    rust_edlib_incremental_state_free(prefix);
     rust_edlib_results_free(result);
     for (const auto &batch : batches) rust_edlib_short_batch_free(batch.handle);
     rust_edlib_infix_free(query);

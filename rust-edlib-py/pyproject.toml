@@ -33,7 +33,7 @@ assert list(ed.distance_iter(["AC", "TT"], reference="AC", max_distance=1)) == [
 ```
 
 See the [Python guide](https://github.com/tmokveld/rust-edlib/blob/main/docs/python.md)
-for modes, CIGARs, all optimal ends, streaming, and prepared searches.
+for modes, CIGARs, all optimal ends, streaming, prepared searches and incremental global scoring.
 """
 
 [project.urls]

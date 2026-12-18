@@ -213,10 +213,19 @@ if [[ $mode == native-avx2 || $mode == native || $mode == neon-native ]]; then
         tail -20 incremental-dispatch >&2
         exit 1
     }
-    grep -Fxm1 "rust-edlib: executed $isa incremental" incremental-dispatch || {
-        echo "no observed $isa incremental update" >&2
-        exit 1
-    }
+    # Require real multiword updates for each native group size, including
+    # groups that process several independent vectors concurrently.
+    case $isa in
+        neon) widths=(2 4 8) ;;
+        avx2) widths=(4 8 16) ;;
+        avx512f) widths=(8 16) ;;
+    esac
+    for lanes in "${widths[@]}"; do
+        grep -Em1 "^rust-edlib: executed $isa incremental lanes=$lanes words=([2-9]|[1-9][0-9]+)$" incremental-dispatch || {
+            echo "no observed $isa multiword incremental update ($lanes lanes)" >&2
+            exit 1
+        }
+    done
 fi
 if (( $# == 3 )); then
     grep '^runtime ' dispatch

@@ -1,11 +1,11 @@
 use crate::input::{Sequence, equalities, iterable, sequence, sequences};
-use crate::{overflow, pairwise::scores};
-use pyo3::exceptions::{PyIndexError, PyMemoryError, PyRuntimeError, PyValueError};
+use crate::{overflow, pairwise::scores, poisoned};
+use pyo3::exceptions::{PyIndexError, PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use rust_edlib::{self as ed, AlignError, InfixQuery as RustQuery};
 use self_cell::self_cell;
 use std::ops::ControlFlow;
-use std::sync::{PoisonError, RwLock};
+use std::sync::RwLock;
 
 type Endpoint = (usize, usize);
 type BatchEndpoint = (usize, usize, usize);
@@ -58,10 +58,6 @@ self_cell!(
         dependent: RustQuery,
     }
 );
-
-fn poisoned<T>(_: PoisonError<T>) -> PyErr {
-    PyRuntimeError::new_err("prepared query workspace is poisoned")
-}
 
 /// Reusable infix masks for a query of any length. Distance calls can run
 /// concurrently; endpoint calls reuse this query's scratch space exclusively.

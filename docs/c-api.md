@@ -4,7 +4,7 @@ Use the [C99 header](../rust-edlib-c/include/rust_edlib.h) and a library from th
 
 ## Install and run
 
-Download `SHA256SUMS` and one `rust-edlib-c-<version>-<target>.tar.gz` from the same [GitHub release](https://github.com/tmokveld/rust-edlib/releases). The version omits the tag's `v`. The archive contains the header, shared library, static archive, linker metadata and two examples. Keep `LICENSE` and `THIRD-PARTY-NOTICES` from `share/licenses/rust_edlib/` with redistributed binaries, including applications that link the SDK statically.
+Download `SHA256SUMS` and one `rust-edlib-c-<version>-<target>.tar.gz` from the same [GitHub release](https://github.com/tmokveld/rust-edlib/releases). The version omits the tag's `v`. The archive contains the header, shared library, static archive, linker metadata and three examples. Keep `LICENSE` and `THIRD-PARTY-NOTICES` from `share/licenses/rust_edlib/` with redistributed binaries, including applications that link the SDK statically.
 
 | Platform | Target | Shared runtime to deploy |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ Download `SHA256SUMS` and one `rust-edlib-c-<version>-<target>.tar.gz` from the 
 On macOS or Linux, substitute your archive name. Keep the symlinks when extracting. For a local build, skip extraction and set `sdk` to your installation prefix.
 
 ```sh
-archive=rust-edlib-c-0.10.1-aarch64-apple-darwin.tar.gz
+archive=rust-edlib-c-0.11.0-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS | shasum -a 256 -c - && tar -xzf "$archive"
 sdk="$PWD/${archive%.tar.gz}"
 cc -std=c99 -I"$sdk/include" "$sdk/share/rust_edlib/examples/alignment.c" \
@@ -28,7 +28,7 @@ cc -std=c99 -I"$sdk/include" "$sdk/share/rust_edlib/examples/alignment.c" \
 On Windows, open a Visual Studio x64 Developer PowerShell. Compare the hash to the `SHA256SUMS` entry before extracting:
 
 ```powershell
-$archive = 'rust-edlib-c-0.10.1-x86_64-pc-windows-msvc.tar.gz'
+$archive = 'rust-edlib-c-0.11.0-x86_64-pc-windows-msvc.tar.gz'
 Get-FileHash $archive -Algorithm SHA256
 Select-String -SimpleMatch $archive SHA256SUMS
 tar -xzf $archive
@@ -38,7 +38,7 @@ Copy-Item "$sdk\bin\rust_edlib_1.dll" .
 .\alignment.exe
 ```
 
-[alignment.c](../rust-edlib-c/examples/alignment.c) prints `score=1 target=[2,9) cigar=3=1D3=`. It aligns `ACGTAC` against `TTACGATACGG`. [search.c](../rust-edlib-c/examples/search.c) uses an extra equality and stops after the first two overlapping matches, at exclusive ends 2 and 3.
+[alignment.c](../rust-edlib-c/examples/alignment.c) prints `score=1 target=[2,9) cigar=3=1D3=`. It aligns `ACGTAC` against `TTACGATACGG`. [search.c](../rust-edlib-c/examples/search.c) uses an extra equality and stops after the first two overlapping matches, at exclusive ends 2 and 3. [incremental.c](../rust-edlib-c/examples/incremental.c) scores two continuations of a [growing target](#scoring-a-growing-target).
 
 ### Link a project
 
@@ -113,6 +113,44 @@ Use `rust_edlib_overhang_new` with the same width to discount query bytes extend
 - `rust_edlib_overhang_suffix` visits only virtual ends `target length + r`, where `r > 0`. It can also discount the left edge. Neither scan reports hits for empty targets.
 
 Visitors run on the calling thread. Return zero to continue or nonzero to stop the whole scan (`RUST_EDLIB_STOPPED`). No hits means `RUST_EDLIB_OK` and no callback. Never throw, use `longjmp`, or free an active handle from a callback. The library retains neither the visitor nor its context.
+
+## Scoring a growing target
+
+Use `rust_edlib_incremental_new` to prepare fixed queries once. Each `rust_edlib_incremental_start` begins with an empty target and a distance equal to each query's length. Append a byte with `rust_edlib_incremental_push` or a chunk with `rust_edlib_incremental_extend`. Scores compare each whole query with the **entire target so far**, using literal byte equality. An exact match can get worse on the next byte.
+
+For example, score `AC` and `ACG` after each byte of `ACG`:
+
+```c
+#include <rust_edlib.h>
+#include <stdio.h>
+
+int main(void) {
+    const uint8_t target[] = {'A', 'C', 'G'};
+    const rust_edlib_bytes queries[] = {{target, 2}, {target, 3}};
+    rust_edlib_incremental *prepared = NULL;
+    rust_edlib_incremental_state *state = NULL;
+    rust_edlib_status status = rust_edlib_incremental_new(queries, 2, &prepared);
+    if (status == RUST_EDLIB_OK) status = rust_edlib_incremental_start(prepared, &state);
+    rust_edlib_incremental_free(prepared);
+    for (size_t i = 0; i < sizeof target && status == RUST_EDLIB_OK; ++i) {
+        size_t scores[2];
+        status = rust_edlib_incremental_push(state, target[i]);
+        if (status == RUST_EDLIB_OK) status = rust_edlib_incremental_distances(state, scores, 2);
+        if (status == RUST_EDLIB_OK) printf("%zu %zu\n", scores[0], scores[1]);
+    }
+    rust_edlib_incremental_state_free(state);
+    if (status != RUST_EDLIB_OK) fprintf(stderr, "%s\n", rust_edlib_status_message(status));
+    return status != RUST_EDLIB_OK;
+}
+```
+
+This prints `1 2`, `0 1`, then `1 0`. `rust_edlib_incremental_distances` copies scores in input order. Pass exactly one `size_t` per query. The function checks the output size and address range for overflow (`RUST_EDLIB_OVERFLOW`) before comparing the count with the number of queries (`RUST_EDLIB_INVALID_ARGUMENT` on mismatch). Duplicate queries keep separate slots. Empty queries and empty collections are valid: for zero queries, pass `NULL, 0` for both the query array and the score buffer.
+
+Appending and reading scores do not allocate. You can release the input buffers after preparation and free the preparation as soon as you have started the states you need.
+
+To explore another continuation, call `rust_edlib_incremental_clone(source, &branch)`. Each branch advances independently, sharing the compiled queries without keeping the target history. `rust_edlib_incremental_clone_from(destination, source)` replaces an existing state, reusing its storage if it fits. The destination adopts the source's queries and output count, even across preparations. Copying a state onto itself succeeds without changing it. The installed [incremental.c](../rust-edlib-c/examples/incremental.c) demonstrates both operations.
+
+You can start states concurrently and read or clone the same state concurrently. Push, extend and the destination of `clone_from` require exclusive access to that state. A conflicting call returns `RUST_EDLIB_BUSY` without waiting.
 
 ## Errors, memory and threads
 

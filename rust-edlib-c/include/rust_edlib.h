@@ -23,7 +23,7 @@ typedef int32_t rust_edlib_status;
 #define RUST_EDLIB_OUT_OF_RANGE     (-5) /* result or query index */
 #define RUST_EDLIB_PANIC            (-6) /* caught internal panic */
 #define RUST_EDLIB_NO_PATH          (-7) /* path not requested or not this slot */
-#define RUST_EDLIB_BUSY             (-8) /* conflicting prepared-query access */
+#define RUST_EDLIB_BUSY             (-8) /* conflicting handle access */
 
 /* ABI major and release version are independent. Strings are static,
  * NUL-terminated and valid while the library is loaded. Do not free them. */
@@ -163,6 +163,42 @@ rust_edlib_status rust_edlib_results_cigar(const rust_edlib_results *results, si
 rust_edlib_status rust_edlib_results_stats(const rust_edlib_results *results, size_t index,
                                            rust_edlib_stats *out);
 void rust_edlib_results_free(rust_edlib_results *results);
+
+typedef struct rust_edlib_incremental rust_edlib_incremental;
+typedef struct rust_edlib_incremental_state rust_edlib_incremental_state;
+
+/* Compile fixed queries for literal global scores against a growing target.
+ * Any lengths, duplicates and count zero are valid. Inputs can be released
+ * after new. Starts are independent and share the compiled queries, so the
+ * preparation can be freed before its states. Initial scores are the query
+ * lengths. Concurrent starts and concurrent readers of a state are allowed.
+ * Conflicting state accesses return BUSY rather than waiting. */
+rust_edlib_status rust_edlib_incremental_new(const rust_edlib_bytes *queries, size_t count,
+                                             rust_edlib_incremental **out);
+void rust_edlib_incremental_free(rust_edlib_incremental *prepared);
+rust_edlib_status rust_edlib_incremental_start(const rust_edlib_incremental *prepared,
+                                               rust_edlib_incremental_state **out);
+void rust_edlib_incremental_state_free(rust_edlib_incremental_state *state);
+
+/* Append one byte or a whole chunk. Push, extend and distances do not
+ * allocate. Target length overflow leaves the state unchanged. */
+rust_edlib_status rust_edlib_incremental_push(rust_edlib_incremental_state *state, uint8_t byte);
+rust_edlib_status rust_edlib_incremental_extend(rust_edlib_incremental_state *state,
+                                                rust_edlib_bytes bytes);
+/* Copy scores against the ENTIRE target so far, in query order. Supply the
+ * exact query count. An unrepresentable output size or address range returns
+ * OVERFLOW before a count mismatch is checked (INVALID_ARGUMENT). For an
+ * empty query collection, NULL with count zero is valid. */
+rust_edlib_status rust_edlib_incremental_distances(const rust_edlib_incremental_state *state,
+                                                   size_t *out, size_t count);
+
+/* Clone creates an independent branch. Clone_from replaces the destination
+ * including its query set and count, reusing storage if it fits. Passing the
+ * same state twice succeeds without changing it. */
+rust_edlib_status rust_edlib_incremental_clone(const rust_edlib_incremental_state *source,
+                                               rust_edlib_incremental_state **out);
+rust_edlib_status rust_edlib_incremental_clone_from(rust_edlib_incremental_state *destination,
+                                                    const rust_edlib_incremental_state *source);
 
 /* Visitors run synchronously on the caller's thread. Return zero to continue,
  * nonzero to stop the whole scan (STOPPED). No exceptions, longjmp or handle

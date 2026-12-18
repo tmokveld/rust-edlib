@@ -25,7 +25,7 @@ pub(super) fn select(_count: usize) -> (usize, Advance) {
     if let Some(kernel) = x86::detect(_count) {
         return (16, kernel);
     }
-    (8, column::<false>)
+    (8, column::<0>)
 }
 
 #[cfg(all(
@@ -42,12 +42,7 @@ mod x86 {
         if count >= 8 && is_x86_feature_detected!("avx512f") {
             #[target_feature(enable = "avx512f")]
             fn wide(profile: &IncrementalGlobal, data: &mut [usize], row: &[usize]) {
-                column::<true>(profile, data, row);
-                #[cfg(feature = "avx512-audit")]
-                {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| eprintln!("rust-edlib: executed avx512f incremental"));
-                }
+                column::<8>(profile, data, row);
             }
             // SAFETY: this closure is only constructed after checking CPU
             // and OS support for AVX-512F. All memory accesses are safe Rust.
@@ -57,12 +52,7 @@ mod x86 {
         if count >= 4 && is_x86_feature_detected!("avx2") {
             #[target_feature(enable = "avx2")]
             fn narrow(profile: &IncrementalGlobal, data: &mut [usize], row: &[usize]) {
-                column::<true>(profile, data, row);
-                #[cfg(feature = "avx2-audit")]
-                {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| eprintln!("rust-edlib: executed avx2 incremental"));
-                }
+                column::<4>(profile, data, row);
             }
             // SAFETY: as above, with the corresponding AVX2 check.
             return Some(|p, d, r| unsafe { narrow(p, d, r) });
@@ -71,8 +61,35 @@ mod x86 {
     }
 }
 
+// Record a completed carry chain, not entry into a target-feature wrapper.
+// Scope suppression to this prepared group: fuzz replay runs many seeds in
+// one process, and each seed must supply its own evidence.
+#[cfg(any(
+    feature = "avx2-audit",
+    feature = "avx512-audit",
+    feature = "neon-audit"
+))]
+fn audit(group: &super::Group, vector_lanes: usize) {
+    if group.words < 2 || group.lanes < vector_lanes {
+        return;
+    }
+    let isa = match vector_lanes {
+        2 if cfg!(feature = "neon-audit") => "neon",
+        4 if cfg!(feature = "avx2-audit") => "avx2",
+        8 if cfg!(feature = "avx512-audit") => "avx512f",
+        _ => return,
+    };
+    group.logged.call_once(|| {
+        eprintln!(
+            "rust-edlib: executed {isa} incremental lanes={} words={}",
+            group.lanes, group.words
+        );
+    });
+}
+
+// X86_LANES is zero outside the runtime-selected x86 target-feature functions.
 #[inline(always)]
-fn column<const WIDE: bool>(profile: &IncrementalGlobal, data: &mut [usize], row: &[usize]) {
+fn column<const X86_LANES: usize>(profile: &IncrementalGlobal, data: &mut [usize], row: &[usize]) {
     let (scores, mut vectors) = data.split_at_mut(profile.queries.len());
     if profile.short {
         let (positive, negative) = vectors.split_at_mut(scores.len());
@@ -106,16 +123,24 @@ fn column<const WIDE: bool>(profile: &IncrementalGlobal, data: &mut [usize], row
         ))]
         if group.lanes > 1 {
             neon::advance(current, active, eq, scores);
+            #[cfg(feature = "neon-audit")]
+            audit(group, 2);
             continue;
         }
         match group.lanes {
-            16 if WIDE => advance::<16>(current, active, eq, scores),
+            16 if X86_LANES != 0 => advance::<16>(current, active, eq, scores),
             8 => advance::<8>(current, active, eq, scores),
             4 => advance::<4>(current, active, eq, scores),
             2 => advance::<2>(current, active, eq, scores),
             1 => advance::<1>(current, active, eq, scores),
             _ => unreachable!(),
         }
+        #[cfg(any(
+            feature = "avx2-audit",
+            feature = "avx512-audit",
+            feature = "neon-audit"
+        ))]
+        audit(group, X86_LANES);
     }
 }
 

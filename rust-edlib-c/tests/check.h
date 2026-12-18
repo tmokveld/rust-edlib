@@ -27,6 +27,7 @@ static inline void check_score(rust_edlib_score_result row, rust_edlib_status st
     CHECK(row.status == status && row.score == score && !row.reserved);
 }
 
+void incremental(void);
 void searches(void);
 #endif
 #endif
