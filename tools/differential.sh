@@ -205,6 +205,19 @@ case $mode in
         fi ;;
     *) usage ;;
 esac
+if [[ $mode == native-avx2 || $mode == native || $mode == neon-native ]]; then
+    if [[ $mode == neon-native ]]; then isa=neon; fi
+    rustc --edition=2024 -O --test "$root/tests/incremental.rs" \
+        --extern "rust_edlib=$tmp/candidate/release/librust_edlib.rlib" -o candidate/incremental
+    candidate/incremental --nocapture --quiet 2>incremental-dispatch || {
+        tail -20 incremental-dispatch >&2
+        exit 1
+    }
+    grep -Fxm1 "rust-edlib: executed $isa incremental" incremental-dispatch || {
+        echo "no observed $isa incremental update" >&2
+        exit 1
+    }
+fi
 if (( $# == 3 )); then
     grep '^runtime ' dispatch
     exit 0

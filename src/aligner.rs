@@ -7,10 +7,12 @@ use std::{fmt, ops::Range};
 
 mod batch;
 pub(crate) mod global;
+mod incremental;
 mod infix;
 mod stats;
 pub use batch::{ShortInfixBatch, ShortOverhang};
 pub use global::GlobalProbe;
+pub use incremental::{IncrementalGlobal, IncrementalGlobalState};
 pub use infix::InfixQuery;
 pub use stats::AlignmentStats;
 

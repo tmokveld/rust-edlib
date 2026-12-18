@@ -3,6 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 use rust_edlib::{EqualityPair, InfixQuery, ShortInfixBatch, ShortOverhang};
 use rust_edlib_fuzz::{Input, common::endpoint_scores};
+#[path = "../../tests/common/incremental.rs"]
+mod incremental_oracle;
 #[path = "../../tests/common/batch.rs"]
 mod oracle;
 use oracle::check_batch;
@@ -85,6 +87,36 @@ fn prepared(q: &[u8], t: &[u8], pairs: &[EqualityPair], scores: &[usize], d: usi
     assert_eq!(expected.next(), None);
 }
 
+fn incremental(input: &Input<'_>) {
+    let q = input.query;
+    let queries: Vec<_> = if input.flags & 0x20 == 0 {
+        // Use equal-length windows or staggered suffixes. Overlap keeps
+        // groups full even on short inputs, repeating lanes as needed.
+        let count = 2 + usize::from(input.flags & 15);
+        let span = (count - 1).min(q.len() / 2);
+        (0..count)
+            .map(|i| {
+                let start = i % (span + 1);
+                let end = if input.flags & 0x10 == 0 {
+                    start + q.len() - span
+                } else {
+                    q.len()
+                };
+                &q[start..end]
+            })
+            .collect()
+    } else if let Some((&separator, records)) = q.split_first() {
+        // Independently mutable queries, including empty records.
+        records.split(|&b| b == separator).take(17).collect()
+    } else {
+        Vec::new()
+    };
+    // Bound the prefix oracle even for 17 nearly full-length windows.
+    let width: usize = queries.iter().map(|q| q.len() + 1).sum();
+    let n = input.target.len().min(65_536 / width.max(1));
+    incremental_oracle::compare(&queries, &input.target[..n], input.limit % (n + 1));
+}
+
 fn search(input: &Input<'_>) {
     let (q, t, pairs) = (input.query, input.target, input.pairs());
     let scores = endpoint_scores(q, t, pairs, 0.0, Some(0));
@@ -137,6 +169,9 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     search(&input);
+    if input.flags & 0xc0 == 0x40 {
+        incremental(&input);
+    }
     if let [b'W', shape, cutoff, motif @ ..] = data
         && !motif.is_empty()
     {

@@ -1,0 +1,284 @@
+//! Unbanded global columns for a target whose eventual length is unknown.
+
+use super::AlignError;
+use crate::kernel::{ProfileLayout, Sequence, buffer};
+
+mod lanes;
+
+const BITS: usize = usize::BITS as usize;
+
+/// Fixed queries for scoring a growing target by global Levenshtein distance.
+///
+/// The preparation owns the equality masks, not the input slices. Start any
+/// number of independent targets with [`Self::start`], or clone a state to
+/// share a target prefix. Bytes compare literally, including zero.
+///
+/// With `Q` queries and `W` machine words of query positions (rounded up
+/// separately per query), each appended byte costs O(Q + W). The state uses
+/// O(Q + W) space, independent of the target length. The masks use one row
+/// of words per distinct query byte and one row for all other bytes.
+///
+/// ```
+/// use rust_edlib::IncrementalGlobal;
+///
+/// let prepared = IncrementalGlobal::new(&[b"ACGT", b"ACCT", b"ACGTA"])?;
+/// let mut state = prepared.start()?;
+/// assert_eq!(state.distances(), &[4, 4, 5]);
+/// state.extend(b"AC")?;
+/// let mut other = state.clone();
+/// state.push(b'G')?;
+/// other.push(b'C')?;
+/// assert_eq!(state.distances(), &[1, 2, 2]);
+/// assert_eq!(other.distances(), &[2, 1, 3]);
+/// # Ok::<(), rust_edlib::AlignError>(())
+/// ```
+pub struct IncrementalGlobal {
+    indices: [u16; 256],
+    masks: Vec<usize>,
+    width: usize,
+    queries: Vec<Query>,
+    groups: Vec<Group>,
+    short: bool,
+    advance: lanes::Advance,
+}
+
+struct Group {
+    lanes: usize,
+    words: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Query {
+    index: usize,
+    len: usize,
+}
+
+impl Query {
+    fn words(self) -> usize {
+        self.len.div_ceil(BITS)
+    }
+}
+
+// The order is longest first. Try full groups, halving for an outlier or
+// tail. A wide x86 group can amortize a little more padding across lanes;
+// on ARM and in the portable loop, bound each lane individually instead.
+fn group_size(rest: &[Query], limit: usize) -> usize {
+    let height = rest[0].words();
+    // Empty columns must fit the portable schedule even if the original
+    // query count suggested a wide kernel.
+    let mut lanes = if height == 0 { 8 } else { limit };
+    while lanes > 1 {
+        if let Some(group) = rest.get(..lanes) {
+            let shortest = group[lanes - 1].words();
+            if limit == 16 && lanes >= 4 {
+                let used: usize = group.iter().map(|q| q.words()).sum();
+                if height * lanes - used <= used / 4 {
+                    break;
+                }
+            } else if height - shortest <= height / 4 {
+                break;
+            }
+        }
+        lanes /= 2;
+    }
+    lanes
+}
+
+impl IncrementalGlobal {
+    /// Prepare any number of queries, including duplicates and empty slices.
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] if the profile dimensions or
+    /// allocation exceed platform limits.
+    pub fn new(queries: &[&[u8]]) -> Result<Self, AlignError> {
+        let mut order = buffer(queries.len())?;
+        order.extend(queries.iter().enumerate().map(|(index, q)| Query {
+            index,
+            len: q.len(),
+        }));
+        let (limit, mut advance) = lanes::select(queries.len());
+        let short = order.iter().all(|q| q.len <= BITS);
+        let mut groups = buffer(if short { 1 } else { order.len() })?;
+        if short {
+            // Even empty lanes can participate: all their rows are padding.
+            groups.push(Group {
+                lanes: order.len(),
+                words: 1,
+            });
+        } else {
+            if order.iter().any(|q| q.words() != order[0].words()) {
+                order.sort_unstable_by_key(|q| std::cmp::Reverse(q.words()));
+            }
+            let mut rest = &order[..];
+            let mut widest = 0;
+            while let Some(first) = rest.first() {
+                let words = first.words();
+                let lanes = group_size(rest, limit);
+                if words != 0 {
+                    widest = widest.max(lanes);
+                }
+                groups.push(Group { lanes, words });
+                rest = &rest[lanes..];
+            }
+            // Eight staggered queries might only form pairs. Don't pay for
+            // wide-vector code when no group can use it.
+            if widest < queries.len().min(8) {
+                advance = lanes::select(widest).1;
+            }
+        }
+        let width = groups
+            .iter()
+            .try_fold(0usize, |sum, g| {
+                sum.checked_add(g.words.checked_mul(g.lanes)?)
+            })
+            .ok_or(AlignError::InputTooLong)?;
+        let layout = ProfileLayout::new(queries.iter().copied().map(Sequence::new), &[]);
+        let size = width
+            .checked_mul(layout.rows)
+            .ok_or(AlignError::InputTooLong)?;
+        let mut masks = buffer(size)?;
+        masks.resize(size, 0);
+        let mut offset = 0;
+        let mut remaining = &order[..];
+        for g in &groups {
+            let (group, rest) = remaining.split_at(g.lanes);
+            remaining = rest;
+            for (lane, query) in group.iter().enumerate() {
+                // Right-align every query. Leading artificial rows have zero
+                // Eq and zero vertical deltas. An incoming +1 then produces
+                // +1 throughout them and leaves both deltas zero forever.
+                // Thus the high bit always measures the last *real* row.
+                let pad = g.words * BITS - query.len;
+                for (i, &byte) in queries[query.index].iter().enumerate() {
+                    let row = layout.indices[byte as usize] as usize * width;
+                    let bit = pad + i;
+                    masks[row + offset + bit / BITS * group.len() + lane] |= 1 << (bit % BITS);
+                }
+            }
+            offset += g.words * g.lanes;
+        }
+        Ok(Self {
+            indices: layout.indices,
+            masks,
+            width,
+            queries: order,
+            groups,
+            short,
+            advance,
+        })
+    }
+
+    /// Start at the empty target. The initial distances are the query lengths.
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] if the state cannot be allocated.
+    pub fn start(&self) -> Result<IncrementalGlobalState<'_>, AlignError> {
+        // A single allocation for the scores and all vertical differences.
+        // Each group interleaves one vector of positives and one of negatives.
+        let count = self.queries.len();
+        let size = count + 2 * self.width;
+        let mut data = buffer(size)?;
+        data.resize(size, 0);
+        let (scores, mut vectors) = data.split_at_mut(count);
+        let mut remaining = &self.queries[..];
+        for g in &self.groups {
+            let (group, rest) = remaining.split_at(g.lanes);
+            remaining = rest;
+            let (active, rest) = vectors.split_at_mut(2 * g.lanes * g.words);
+            vectors = rest;
+            for (lane, q) in group.iter().enumerate() {
+                scores[q.index] = q.len;
+                // Only real rows start at +1. All negative planes and any
+                // complete leading padding words already contain zeros.
+                let pad = g.words * BITS - q.len;
+                let mut i = (pad / BITS) * (2 * g.lanes) + lane;
+                if i < active.len() {
+                    active[i] = usize::MAX << (pad % BITS);
+                    i += 2 * g.lanes;
+                    while i < active.len() {
+                        active[i] = usize::MAX;
+                        i += 2 * g.lanes;
+                    }
+                }
+            }
+        }
+        Ok(IncrementalGlobalState {
+            profile: self,
+            data,
+            len: 0,
+        })
+    }
+}
+
+/// A branch of an [`IncrementalGlobal`] computation.
+///
+/// Cloning copies just the current scores and vertical differences. It neither
+/// copies the masks nor stores the target. [`Clone::clone_from`] reuses the
+/// destination allocation when it is large enough and adopts the source's
+/// preparation. Reading distances and extending a state never allocate.
+pub struct IncrementalGlobalState<'a> {
+    profile: &'a IncrementalGlobal,
+    data: Vec<usize>,
+    len: usize,
+}
+
+impl Clone for IncrementalGlobalState<'_> {
+    fn clone(&self) -> Self {
+        Self {
+            profile: self.profile,
+            data: self.data.clone(),
+            len: self.len,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.data.clone_from(&source.data);
+        self.profile = source.profile;
+        self.len = source.len;
+    }
+}
+
+impl IncrementalGlobalState<'_> {
+    /// Global distance from each whole query to the **entire** target so far,
+    /// in input order. This constant-time view is not a best-so-far score.
+    #[inline]
+    pub fn distances(&self) -> &[usize] {
+        &self.data[..self.profile.queries.len()]
+    }
+
+    /// Append one target byte. Work depends on the queries, not target length.
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] without changing the state if the
+    /// new target length would exceed `usize::MAX`.
+    #[inline]
+    pub fn push(&mut self, byte: u8) -> Result<(), AlignError> {
+        self.len = self.len.checked_add(1).ok_or(AlignError::InputTooLong)?;
+        self.advance(byte);
+        Ok(())
+    }
+
+    /// Append all bytes in order, as if by repeated [`Self::push`].
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] without appending any bytes if the
+    /// new target length would exceed `usize::MAX`.
+    pub fn extend(&mut self, bytes: &[u8]) -> Result<(), AlignError> {
+        self.len = self
+            .len
+            .checked_add(bytes.len())
+            .ok_or(AlignError::InputTooLong)?;
+        for &byte in bytes {
+            self.advance(byte);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn advance(&mut self, byte: u8) {
+        let profile = self.profile;
+        let offset = profile.indices[byte as usize] as usize * profile.width;
+        let row = &profile.masks[offset..offset + profile.width];
+        (profile.advance)(profile, &mut self.data, row);
+    }
+}

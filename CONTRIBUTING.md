@@ -36,7 +36,7 @@ See the [x86-64](tools/edlib-bench/README.md#native-simd-comparison) and [ARM64]
 The separate `fuzz/` workspace needs nightly Rust and a C++ compiler for libFuzzer. It has two targets:
 
 - `alignment` checks scores, spans, edit paths and CIGARs against scalar dynamic programming in all four modes.
-- `search` checks prepared and batched endpoint streams, including overhangs and early stopping.
+- `search` checks prepared and batched endpoint streams, including overhangs and early stopping, and incremental global distances at every prefix and on cloned branches.
 
 Install the tools and run a short campaign for each target:
 

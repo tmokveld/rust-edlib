@@ -11,6 +11,8 @@
 //! Use [`prefix_locate`], [`suffix_locate`], or
 //! [`infix_locate`] to get just one score and span. Their bounded variants
 //! return `Ok(None)` when the best span exceeds the cutoff.
+//! [`IncrementalGlobal`] scores one growing target against fixed queries.
+//! Clone an [`IncrementalGlobalState`] to explore a different continuation.
 //! [`InfixQuery`] prepares one query for scoring many targets, with optional
 //! byte matches supplied by [`InfixQuery::with_equalities`].
 //! [`InfixQuery::endpoints_at_most`] streams every end within a fixed cutoff.
@@ -58,9 +60,10 @@ mod word;
 
 pub use aligner::{
     AlignConfig, AlignError, Alignment, AlignmentMode, AlignmentStats, AlignmentTask, Cigar,
-    CigarFormat, EditOperation, EqualityPair, GlobalProbe, InfixQuery, Location, Run, RunAlignment,
-    ShortInfixBatch, ShortOverhang, align, align_runs, distance, distance_at_most,
-    distance_with_hint, infix_distance, infix_distance_at_most, infix_locate, infix_locate_at_most,
-    locate, prefix_distance, prefix_distance_at_most, prefix_locate, prefix_locate_at_most, score,
+    CigarFormat, EditOperation, EqualityPair, GlobalProbe, IncrementalGlobal,
+    IncrementalGlobalState, InfixQuery, Location, Run, RunAlignment, ShortInfixBatch,
+    ShortOverhang, align, align_runs, distance, distance_at_most, distance_with_hint,
+    infix_distance, infix_distance_at_most, infix_locate, infix_locate_at_most, locate,
+    prefix_distance, prefix_distance_at_most, prefix_locate, prefix_locate_at_most, score,
     suffix_distance, suffix_distance_at_most, suffix_locate, suffix_locate_at_most,
 };

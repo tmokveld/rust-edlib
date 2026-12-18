@@ -130,6 +130,147 @@ infix scoring for 1, 8, 64 and 1,024 distinct targets per query, including
 preparation and destruction once per batch. Times and allocations are per
 target. Peak bytes include the prepared masks; work counts are per batch.
 
+### Incremental global scoring
+
+Run the same Rust-only workload with the portable library, individual native
+features and automatic dispatch. Use an unused output directory. The panel
+requires a revision with `IncrementalGlobal`.
+
+```sh
+out=$(mktemp -d)
+set -- portable:. avx2:. avx512:. auto:.  # x86-64
+# On ARM64 instead: set -- portable:. neon:. auto:.
+sh tools/controls.sh --panel incremental --smoke "$@"
+sh tools/controls.sh --panel incremental --repeat 4 "$@" \
+  > "$out/time.tsv" 2> "$out/time.log"
+sh tools/controls.sh --panel incremental --heap "$@" \
+  > "$out/heap.tsv" 2> "$out/heap.log"
+```
+
+Use `--filter 2048x8` for the endpoint-frequency sweep. The deterministic
+panel spans 16–10,000 query bytes and 1–128 queries, not every combination.
+`similar` and `staggered` start from the same DNA, introduce mixed edits
+at a requested 5%, then restore each requested length. `staggered` varies
+the lengths while preserving the total query bytes. `variable` uses 0.5%
+and retains length changes. There are also independent DNA sequences,
+arbitrary bytes, periodic strings and interrupted repeats.
+
+- `distance` makes a fresh global call per query at each requested endpoint.
+  `scalar` is a separate, straightforward 64-bit incremental Myers control.
+  `library` uses `IncrementalGlobal` in the indicated build. Each engine
+  receives the same paths. The driver checks ordered scores against `distance`
+  before timing and compares input, schedule and result checksums across builds.
+- `linear` and `branch` include preparation, initialization, scoring and
+  destruction. `reads` counts complete score vectors, not individual query
+  results. A branch run advances a trunk in eight segments. Before each
+  segment it takes an alternative continuation from the same prefix, using
+  `clone` once and `clone_from` thereafter. `stream_B` counts both paths'
+  new bytes, not their shared histories. Targets are generated outside timing.
+- For `push` and `extend`, `ns_per_call` covers the entire stream starting
+  from an empty state, excluding initialization. `ns_per_target_B` divides
+  by `stream_B`. `logical_query_B_per_s` credits the sum of query lengths
+  (`query_B`) per appended byte. This is a logical rate, not memory bandwidth.
+  `distances` borrows the slice without summing or copying it.
+- `--heap` reports requested heap storage, not object headers or RSS. Read
+  retained bytes for `prepare` (shared masks and metadata) and `start`
+  (one mutable state). `allocated_bytes_per_call` includes allocations freed
+  during the call. The driver requires zero allocations for either extension,
+  borrowing distances and same-sized `clone_from`. Use `--heap` separately
+  from timing; `--counters` does not apply to this panel.
+
+The single-word path advances the entire batch in input order. Longer
+queries are sorted by word count, then packed in groups of up to eight
+lanes (sixteen on wide x86 builds). Leading rows with zero equality and
+zero vertical differences pass through the global insertion cost without
+changing it. This puts every query end at the high bit of its last word.
+There is no score per intermediate word, no retained target and no cutoff:
+the score at an unfinished target can still fall.
+
+On a 64-bit host with `Q` queries and `P` packed words per mask row,
+`start` requests `8 × (Q + 2P)` bytes of heap. The masks use
+`8 × (alphabet size + 1) × P` bytes, plus O(Q) scheduling metadata and
+a fixed byte-to-row index. Preparation scans the query bytes, initializes
+the mask table and, for mixed word counts, sorts in O(Q log Q) time.
+Each `push` updates `P` words and `Q` scores;
+`extend` amortizes the target-length check, not the column updates.
+`clone_from` copies the mutable bytes even when it reuses an allocation.
+
+#### Incremental results on native hardware
+
+These measurements use the commands above with Rust 1.89.0, `rustc -O`,
+no global CPU flags, one thread, and four process rounds with rotating
+build order. Each process warms up by calibration and reports the median
+of five batches. The tables use the median of rounds 2–4. The first round
+is listed separately for the branching comparison; it is not a cold-cache
+measurement. Heap instrumentation ran separately. All ordered results and
+fixture checksums agreed.
+
+**Update cost, ns per appended byte** (lower is better). `32 equal` is
+`similar-2048x32`; `8 staggered` is `staggered-2048x8`, with query lengths
+1,152–2,944 and 16,384 query bytes in total. GB/s is the automatic build's
+logical query-byte rate. Columns denote feature builds, not guarantees
+that a particular instruction ran on every group.
+
+| CPU and workload | Scalar | Portable | NEON | AVX2 | AVX-512 | Auto | GB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Apple M5 Pro, 32 equal | 1488 | 553 | 471 | — | — | 476 | 137.6 |
+| AMD EPYC 9654P, 32 equal | 2828 | 825 | — | 415 | 333 | 329 | 199.3 |
+| Intel Xeon Gold 6148, 32 equal | 3166 | 1497 | — | 670 | 477 | 480 | 136.4 |
+| Apple M5 Pro, 8 staggered | 375 | 185 | 133 | — | — | 136 | 120.5 |
+| AMD EPYC 9654P, 8 staggered | 708 | 268 | — | 148 | 252 | 148 | 111.0 |
+| Intel Xeon Gold 6148, 8 staggered | 806 | 424 | — | 206 | 441 | 205 | 79.8 |
+
+Running several independent vectors together beat a single long carry chain.
+The x86 builds use AVX-512F for full eight-lane groups, or AVX2 for four
+when available. Here the staggered queries fit in two groups of four.
+The AVX-512-only build falls back for those groups. Allowing up to 25%
+extra words per group on wide x86 reduced update time, but increased the
+size of each branch. The same policy slowed the M5 Pro, which instead
+limits padding to a quarter of each lane's packed height.
+
+**Eight staggered queries, eight forks, 64 score reads.** Times in ms
+include setup and both continuations (4,096 new target bytes). Brackets
+give the warm range for automatic dispatch.
+
+| CPU | Independent calls | Scalar | Portable | Auto, first round | Auto, warm median [range] | Auto vs scalar |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Apple M5 Pro | 8.716 | 1.546 | 0.766 | 0.566 | 0.576 [0.564–0.589] | 2.69× |
+| AMD EPYC 9654P | 11.876 | 2.764 | 1.124 | 0.640 | 0.641 [0.639–0.643] | 4.31× |
+| Intel Xeon Gold 6148 | 17.748 | 3.416 | 1.771 | 0.909 | 0.910 [0.908–0.916] | 3.75× |
+
+With the same staggered queries and **one linear target**, independent
+calls won for one final read on all three CPUs. Reading at the midpoint
+and end was already enough for automatic incremental scoring to win.
+That crossover is workload-specific. For `variable-4096x10`, the trunk
+was only 1,024 bytes and edits were rare. Even at 16 reads with forks,
+independent calls took 0.140, 0.228 and 0.771 ms respectively versus
+0.651, 0.771 and 1.348 ms for automatic incremental scoring.
+
+**Automatic build, eight staggered queries.** Preparation includes
+destruction in the time panel. Heap sizes are retained bytes from the
+separate allocation panel. A fresh clone allocates once; reuse allocates
+nothing. Reading the scores measures obtaining the slice, not consuming it.
+
+| CPU | Prepare (µs) | Start (ns) | Read (ns) | Clone (ns) | `clone_from` (ns) | Profile bytes | State bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Apple M5 Pro | 13.1 | 111 | 0.70 | 53 | 37 | 11,136 | 4,416 |
+| AMD EPYC 9654P | 21.6 | 193 | 1.08 | 62 | 47 | 12,416 | 4,928 |
+| Intel Xeon Gold 6148 | 44.6 | 266 | 1.38 | 100 | 66 | 12,416 | 4,928 |
+
+There are costs even when updates are faster. The scalar control initialized
+these states in 55, 103 and 213 ns, respectively. For a single 16-byte
+query on the M5 Pro, the automatic build took 2.57 ns per byte versus
+2.40 ns for portable. Both use the single-word loop. Measure the actual
+distribution of query lengths, branch lengths and score reads.
+
+The existing adjacent-word SIMD kernels were also tested on complete
+64-row blocks. On EPYC they were faster than the new scalar loop for a
+single long query, but need three words of mutable storage per block
+instead of two, including an intermediate score. The independent-query
+layout avoids that cost on every fork. It also avoids assumptions about
+mask density: an isolated match can propagate through many empty words.
+No final-length band or deferred target buffer is used.
+
 ### Native SIMD comparison
 
 Prefix a source directory with `portable:`, `avx2:`, `avx512:`, `neon:` or
@@ -397,7 +538,8 @@ Do not use audit builds for timing.
 `native-avx2` and `native` enable `avx2-audit` and `avx512-audit` respectively
 in isolation. They require runtime support, observed updates for distance,
 checkpoint and trace passes with custom equalities and both carry modes,
-multiword infix updates, ordinary batches and both overhang directions.
+multiword infix updates, ordinary batches, both overhang directions and
+incremental global updates checked against a scalar prefix oracle.
 Check the emitted ISA and lane count: AVX-512 byte and halfword kernels
 require BW, with wider lanes available on F-only hardware. The batch tests
 count columns to catch scans that do too much work before a callback break.

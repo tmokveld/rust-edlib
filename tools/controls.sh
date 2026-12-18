@@ -2,7 +2,7 @@
 # Build the same standalone consumer against each supplied source tree.
 set -eu
 usage() {
-    echo 'usage: sh tools/controls.sh [--smoke] [--panel profiles|shortcuts|budgets|trace|history|width|simd|search|reuse|regressions] [--filter SUBSTRING] [--native|--native-avx2] [--repeat N] [--heap|--counters] [[portable:|avx2:|avx512:|neon:|auto:]source-root ...]' >&2
+    echo 'usage: sh tools/controls.sh [--smoke] [--panel profiles|shortcuts|budgets|trace|history|width|simd|search|reuse|regressions|incremental] [--filter SUBSTRING] [--native|--native-avx2] [--repeat N] [--heap|--counters] [[portable:|avx2:|avx512:|neon:|auto:]source-root ...]' >&2
     echo '       sh tools/controls.sh --panel neon [--smoke] [--repeat N] [--heap|--counters] [portable-baseline ...]  # appends current portable and current neon' >&2
     exit 2
 }
@@ -37,7 +37,7 @@ while [ "$#" -gt 0 ]; do
             [ -z "$strict" ] || usage
             if [ "$1" = --native ]; then strict=avx512; isa=avx512f; else strict=avx2; isa=avx2; fi
             ;;
-        --panel) shift; panel=${1:-}; case $panel in profiles|shortcuts|budgets|trace|history|width|simd|search|reuse|regressions|neon) ;; *) usage ;; esac ;;
+        --panel) shift; panel=${1:-}; case $panel in profiles|shortcuts|budgets|trace|history|width|simd|search|reuse|regressions|incremental|neon) ;; *) usage ;; esac ;;
         --filter) shift; filter=${1:-}; [ -n "$filter" ] || usage ;;
         --repeat) shift; repeat=${1:-} ;;
         --heap|--counters) [ "$mode" = time ] || usage; mode=${1#--} ;;
@@ -49,7 +49,11 @@ while [ "$#" -gt 0 ]; do
 done
 case $repeat in ''|*[!0-9]*|0*) usage ;; esac
 if [ -n "$filter" ]; then
-    case $panel in width|simd|search) ;; *) usage ;; esac
+    case $panel in width|simd|search|incremental) ;; *) usage ;; esac
+fi
+if [ "$panel" = incremental ] && [ "$mode" = counters ]; then
+    echo 'the incremental panel supports timing and --heap, not --counters' >&2
+    exit 2
 fi
 if [ "$panel" = neon ]; then
     [ -z "$strict" ] || usage
@@ -121,7 +125,7 @@ build_counters() {
 
 build_driver() {
     case $panel in
-        reuse|simd) set -- --cfg "edlib_$panel" ;;
+        reuse|simd|incremental) set -- --cfg "edlib_$panel" ;;
         neon|search) set -- --cfg edlib_neon_panel ;;
     esac
     if [ "$mode" != time ]; then set -- "$@" --cfg "edlib_$mode"; fi
@@ -230,6 +234,7 @@ done
 semantic_rows() {
     case $panel in
         neon|search) cut -f1-8 "$1" ;;
+        incremental) cut -f1-10 "$1" ;;
         *) awk -F '\t' '
             BEGIN { OFS = FS }
             $6 == "hit" && $1 ~ /\/path(\/|$)|\/runs$/ { $8 = "-" }

@@ -10,9 +10,12 @@ use rust_edlib::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-// Older controls can still target revisions without the batch API.
+// Compile newer APIs only for panels that use them.
 #[cfg(any(edlib_neon_panel, edlib_simd))]
 mod batch_op;
+#[cfg(edlib_incremental)]
+#[path = "controls/incremental.rs"]
+mod incremental;
 #[cfg(any(edlib_neon_panel, edlib_simd))]
 #[path = "controls/neon.rs"]
 mod neon;
@@ -28,10 +31,14 @@ mod heap {
     static LIVE: AtomicUsize = AtomicUsize::new(0);
     static PEAK: AtomicUsize = AtomicUsize::new(0);
     static CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(edlib_incremental)]
+    static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
     fn record(p: *mut u8, size: usize) -> *mut u8 {
         if !p.is_null() {
             CALLS.fetch_add(1, Relaxed);
+            #[cfg(edlib_incremental)]
+            ALLOCATED.fetch_add(size, Relaxed);
             PEAK.fetch_max(LIVE.fetch_add(size, Relaxed) + size, Relaxed);
         }
         p
@@ -64,7 +71,14 @@ mod heap {
         let base = LIVE.load(Relaxed);
         PEAK.store(base, Relaxed);
         CALLS.store(0, Relaxed);
+        #[cfg(edlib_incremental)]
+        ALLOCATED.store(0, Relaxed);
         base
+    }
+
+    #[cfg(edlib_incremental)]
+    pub fn allocated_bytes() -> usize {
+        ALLOCATED.load(Relaxed)
     }
 
     pub fn end(base: usize) -> (usize, usize, usize) {
@@ -78,13 +92,17 @@ mod heap {
 
 #[cfg(not(any(edlib_heap, edlib_counters)))]
 fn sample(calls_per_repeat: usize, mut run: impl FnMut()) -> (usize, f64) {
-    let mut batch = |repeats| {
+    calibrate(calls_per_repeat, |repeats| {
         let start = std::time::Instant::now();
         for _ in 0..repeats {
             run();
         }
         start.elapsed().as_nanos()
-    };
+    })
+}
+
+#[cfg(not(any(edlib_heap, edlib_counters)))]
+fn calibrate(calls_per_repeat: usize, mut batch: impl FnMut(usize) -> u128) -> (usize, f64) {
     let mut repeats = 1;
     while batch(repeats) < 1_000_000 {
         repeats *= 2;
@@ -1838,6 +1856,10 @@ fn main() {
     #[cfg(any(edlib_neon_panel, edlib_simd))]
     if panel == "neon" || panel == "search" {
         return neon::run(columns, smoke, panel == "neon", &filter);
+    }
+    #[cfg(edlib_incremental)]
+    if panel == "incremental" {
+        return incremental::run(columns, smoke, &filter);
     }
     println!("case\tm\tn\ttargets\td\tstatus\tspans\tchecksum\tqueries\tk\t{columns}");
     match panel.as_str() {

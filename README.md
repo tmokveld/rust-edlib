@@ -84,12 +84,13 @@ Pass the query first and the target second, both as byte slices (`&[u8]`). Each 
 | [Find all optimal ends](#finding-all-optimal-ends) | `align(query, target, &config)` | Best score and all reported optimal ends, optionally with starts and one path |
 | [Visit every end within a cutoff](#finding-a-read-in-a-longer-reference) | `InfixQuery::new(query)` | A reusable query whose `endpoints_at_most` method streams overlapping hits |
 | [Search several short queries](#searching-for-several-short-reads) | `ShortInfixBatch::new(queries)` | A reusable batch for equal-length queries of 1 to 64 bytes |
+| [Score a growing target](#scoring-a-growing-target) | `IncrementalGlobal::new(queries)` | Global distances to fixed queries after each extension, with cloneable branches |
 
 `score`, `locate` and `align_runs` take the same arguments. Pass an `AlignmentMode`, an inclusive cutoff (`Some(k)` or `None` for no limit) and a slice of `EqualityPair`s. Use `&[]` for literal byte comparison. Extra pairs match in either direction but do not chain. All three calls return `Ok(None)` above the cutoff.
 
 For literal comparisons, `prefix_distance`, `suffix_distance` and `infix_distance` have matching `*_locate` functions. To [set an inclusive edit limit](#setting-an-edit-limit) on these shortcuts or `distance`, append `_at_most` and pass `k` last.
 
-For infix search, `align` reports only ends tied for the best score. Both prepared types also let you stream **every** end with a score at most `k`, even after an exact match. Use [`ShortOverhang`](#allowing-reads-to-overhang-a-target) to discount query bytes that extend past a target edge.
+For infix search, `align` reports only ends tied for the best score. `InfixQuery` and `ShortInfixBatch` also let you stream **every** end with a score at most `k`, even after an exact match. Use [`ShortOverhang`](#allowing-reads-to-overhang-a-target) to discount query bytes that extend past a target edge.
 
 ## Comparing a read with a reference
 
@@ -119,6 +120,36 @@ Every mode consumes the whole query. The mode determines which part of the targe
 | `Infix` (HW) | Any contiguous substring | `infix_distance` |
 
 The best prefix, suffix or substring can be empty. All four functions return `Result<usize, AlignError>`.
+
+## Scoring a growing target
+
+Use `IncrementalGlobal` when you repeatedly need distances to the same queries while building a target. Each score compares a **whole query with the entire target so far**. Extending past an exact match can raise its score again. This differs from `prefix_distance`, which reports the best prefix.
+
+```rust
+use rust_edlib::{AlignError, IncrementalGlobal};
+
+fn main() -> Result<(), AlignError> {
+    let prepared = IncrementalGlobal::new(&[b"ACGT", b"ACCT", b"ACGTA"])?;
+    let mut trunk = prepared.start()?;
+    trunk.extend(b"AC")?;
+    let mut branch = trunk.clone();
+    trunk.push(b'G')?;
+    branch.push(b'C')?;
+    assert_eq!(trunk.distances(), &[1, 2, 2]);
+    assert_eq!(branch.distances(), &[2, 1, 3]);
+
+    branch.clone_from(&trunk); // Reuse the branch's storage.
+    branch.extend(b"TA")?;
+    assert_eq!(branch.distances(), &[1, 2, 0]);
+    Ok(())
+}
+```
+
+Prepare once, then drop the input slices if you like. States borrow the preparation, so masks are shared and a branch cannot accidentally use another query set. An empty target starts with the query lengths. Empty collections, empty queries, duplicates and all byte values are valid. `distances()` borrows a slice in input order in constant time.
+
+For `Q` queries, let `W` be the sum of their lengths rounded up separately to machine words (64 positions per word on 64-bit platforms). Appending a byte takes O(Q + W) time. Neither appending nor reading scores allocates. A branch stores one score per query and two words per packed position block, with no target history. Starting or cloning costs O(Q + W). The shared masks have one row per distinct query byte plus one for unseen bytes. Nearby lengths can share vector groups with limited padding.
+
+If you need only a final score, start with `distance`: it can trim matching ends and restrict the search to a band. Incremental scoring does the work on **every** extension, including branches you later discard. See the [incremental benchmarks](tools/edlib-bench/README.md#incremental-global-scoring) for the tradeoff. This interface is Rust-only and uses literal equality.
 
 ## Setting an edit limit
 
