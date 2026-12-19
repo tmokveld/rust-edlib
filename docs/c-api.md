@@ -56,7 +56,7 @@ target_link_libraries(example PRIVATE rust_edlib::rust_edlib)
 
 Use `rust_edlib::rust_edlib_static` for static linking, including system libraries. The archive is `lib-static/librust_edlib_static.a` on Unix or `lib-static/rust_edlib_1.lib` on Windows. The separate `lib/rust_edlib.lib` on Windows is the DLL import library. Use the dynamic MSVC runtime.
 
-For pkg-config on Unix:
+For pkg-config on Unix, use `pkgconf` if the SDK path contains spaces. Classic `pkg-config` 0.29.2 splits those paths. With that version, set `sdk` to the absolute path of a symlink to the SDK whose full path contains no spaces.
 
 ```sh
 export PKG_CONFIG_PATH="$sdk/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"

@@ -120,7 +120,14 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           sdk="$PWD/installed SDK"
-          export PKG_CONFIG_PATH="$sdk/lib/pkgconfig"
+          # Classic pkg-config splits spaces in ${pcfiledir} before emitting
+          # flags. Keep the real install path for pkgconf and the compiler.
+          if pkg-config --atleast-pkgconfig-version=1; then
+            export PKG_CONFIG_PATH="$sdk/lib/pkgconfig"
+          else
+            ln -s "$sdk" sdk-link
+            export PKG_CONFIG_PATH=sdk-link/lib/pkgconfig
+          fi
           for lib in rust_edlib rust_edlib-static; do
             test "$(pkg-config --modversion "$lib")" = "$VERSION"
             pkg-config --cflags --libs "$lib" > flags.rsp
