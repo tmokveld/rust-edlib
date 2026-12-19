@@ -192,7 +192,7 @@ pub fn distance_at_most(
     target: &[u8],
     k: usize,
 ) -> Result<Option<usize>, AlignError> {
-    global::distance_at_most(query, target, k)
+    global::distance_at_most(query, target, k, &mut kernel::Fresh)
 }
 
 /// Exact Levenshtein distance from the entire `query` to the best prefix of
@@ -229,7 +229,7 @@ pub fn prefix_distance_at_most(
     target: &[u8],
     k: usize,
 ) -> Result<Option<usize>, AlignError> {
-    anchored_distance::<false>(query, target, k)
+    anchored_distance::<false>(query, target, k, &mut kernel::Fresh)
 }
 
 /// Exact Levenshtein distance from the entire `query` to the best suffix of
@@ -265,13 +265,34 @@ pub fn suffix_distance_at_most(
     target: &[u8],
     k: usize,
 ) -> Result<Option<usize>, AlignError> {
-    anchored_distance::<true>(query, target, k)
+    anchored_distance::<true>(query, target, k, &mut kernel::Fresh)
+}
+
+impl kernel::Scratch {
+    pub(crate) fn infix(
+        &mut self,
+        query: &[u8],
+        target: &[u8],
+        k: usize,
+    ) -> Result<Option<usize>, AlignError> {
+        infix::score(query, target, k, None, self)
+    }
+
+    pub(crate) fn anchored<const REVERSE: bool>(
+        &mut self,
+        query: &[u8],
+        target: &[u8],
+        k: usize,
+    ) -> Result<Option<usize>, AlignError> {
+        anchored_distance::<REVERSE>(query, target, k, self)
+    }
 }
 
 fn anchored_distance<const REVERSE: bool>(
     query: &[u8],
     target: &[u8],
     k: usize,
+    work: &mut impl kernel::Workspace,
 ) -> Result<Option<usize>, AlignError> {
     let budget = Budget::semiglobal(query.len(), target.len(), Some(k));
     if budget.impossible() {
@@ -279,7 +300,7 @@ fn anchored_distance<const REVERSE: bool>(
     }
     if budget.gap_only() {
         // No shorter prefix or suffix can fit this cutoff.
-        return global::distance_at_most(query, target, k);
+        return global::distance_at_most(query, target, k, work);
     }
     let shared = if REVERSE {
         query
@@ -307,7 +328,7 @@ fn anchored_distance<const REVERSE: bool>(
         (&query[shared..], &target[shared..shared + extent])
     };
     // Both slices are nonempty and their first bytes in traversal order differ.
-    myers::distance::<REVERSE>(query, target, budget)
+    myers::distance::<REVERSE>(query, target, budget, work)
 }
 
 /// Minimum Levenshtein distance from the entire `query` to any contiguous
@@ -352,7 +373,7 @@ pub fn infix_distance_at_most(
     target: &[u8],
     k: usize,
 ) -> Result<Option<usize>, AlignError> {
-    infix::score(query, target, k, None)
+    infix::score(query, target, k, None, &mut kernel::Fresh)
 }
 
 /// Compute just the minimum edit count, with the same options as [`align_runs`].
@@ -677,10 +698,12 @@ pub fn align(
         result.distance = if global && config.task == AlignmentTask::Path {
             // Unit traceback has its own legacy tie rules. Do not trim or
             // swap the inputs as the literal score-only search can.
-            crate::path::find_global(query, target, pairs, budget, 0)?.map(|(score, path)| {
-                result.path = Some(path);
-                score
-            })
+            crate::path::find_global(query, target, pairs, budget, 0, false)?.map(
+                |(score, path)| {
+                    result.path = Some(path);
+                    score
+                },
+            )
         } else if pairs.is_empty() {
             match budget.cutoff {
                 Some(k) => distance_at_most(query, target, k)?,
@@ -837,7 +860,7 @@ pub fn align_runs(
                 runs,
             }));
         }
-        let hit = crate::path::find_global(query, target, additional_equalities, budget, 0)?;
+        let hit = crate::path::find_global(query, target, additional_equalities, budget, 0, false)?;
         return Ok(hit.map(|(score, runs)| RunAlignment {
             score,
             target: 0..n,

@@ -2,13 +2,16 @@ use std::mem::size_of;
 
 use crate::aligner::{AlignError, EditOperation, EqualityPair, Run};
 use crate::kernel::tiles::History;
-use crate::kernel::{Band, Block, Profile, Sequence, Trace, distance_global, global, trace_single};
+use crate::kernel::{
+    Band, Block, Fresh, Profile, Scratch, Sequence, Trace, Workspace, distance_global, global,
+    trace_single,
+};
 use crate::search::Budget;
 
 mod cuts;
 
 const WORD_BITS: usize = u64::BITS as usize;
-const TRACE_BYTES: usize = 1024 * 1024;
+pub(crate) const TRACE_BYTES: usize = 1024 * 1024;
 
 #[cfg(test)]
 #[test]
@@ -17,7 +20,7 @@ fn configured_zero_saved_recovery() {
     let t = [b'B'; 8192];
     let pairs = [EqualityPair::new(b'A', b'B')];
     let budget = Budget::global(q.len(), t.len(), None);
-    let (score, runs) = find_global::<Vec<Run>>(&q, &t, &pairs, budget, 0)
+    let (score, runs) = find_global::<Vec<Run>>(&q, &t, &pairs, budget, 0, false)
         .unwrap()
         .unwrap();
     assert_eq!(score, 0);
@@ -270,6 +273,7 @@ pub(crate) fn find_global<O: Output>(
     pairs: &[EqualityPair],
     budget: Budget,
     prefix: usize,
+    predicted: bool,
 ) -> Result<Option<(usize, O)>, AlignError> {
     let (m, n) = (query.len(), target.len());
     let buffer = |d| {
@@ -304,13 +308,14 @@ pub(crate) fn find_global<O: Output>(
     let profile = Profile::new(Sequence::new(query), pairs)?;
     // Only literal runs permit a different optimal crossing at a tile edge.
     let allow_tiles = !O::LEGACY_SPLIT_TIES && pairs.is_empty();
-    let Some((d, recorded)) = score_for_traceback(query, target, &profile, budget, allow_tiles)?
+    let Some((d, recorded)) =
+        score_for_traceback(query, target, &profile, budget, allow_tiles, predicted)?
     else {
         return Ok(None);
     };
     match recorded {
-        // The bounded prepass uses ordinary reconstruction, even for a
-        // custom-equality zero. Recorded zeros need only a single match.
+        // An unrecorded bounded hit uses ordinary reconstruction, even for
+        // a custom-equality zero. Recorded zeros need only a single match.
         Recorded::ScoreOnly => {}
         _ if d == 0 => {
             drop(recorded);
@@ -321,7 +326,11 @@ pub(crate) fn find_global<O: Output>(
             // Even at distance one, a saved trace fixes the gap placement.
             drop(profile);
             let mut output = buffer(d)?;
-            append_traceback(m, n, d, &trace, &mut output)?;
+            if allow_tiles && d <= m.min(n) / 4 {
+                append_literal_runs(query, target, d, &trace, &mut output)?;
+            } else {
+                append_traceback(m, n, d, &trace, &mut output)?;
+            }
             return Ok(Some((d, output)));
         }
         Recorded::Tiles(history) => {
@@ -389,12 +398,23 @@ enum Recorded {
     },
 }
 
+// Use only for a logical leaf. The backend's width bound covers all saved
+// columns, even on a miss. Allocation refusal leaves the full leaf available.
+fn compact_leaf(profile: &Profile, n: usize, k: usize) -> Option<Trace> {
+    let width = crate::kernel::trace_capacity(profile, n, k).words;
+    if width == profile.blocks {
+        return None;
+    }
+    Trace::new(width, n).ok()
+}
+
 fn score_for_traceback(
     query: &[u8],
     target: &[u8],
     profile: &Profile,
     budget: Budget,
     allow_tiles: bool,
+    predicted: bool,
 ) -> Result<Option<(usize, Recorded)>, AlignError> {
     let (m, n) = (query.len(), target.len());
     let seq = Sequence::new(target);
@@ -406,26 +426,66 @@ fn score_for_traceback(
         if let Some(k) = limit
             && (k == 0 || !diagonal_fits(query, target, k - budget.lower))
         {
-            let distance = distance_global(profile, seq, k, &mut blocks);
-            return Ok(distance.map(|d| (d, Recorded::ScoreOnly)));
+            let Some(d) = distance_global(profile, seq, k, &mut blocks) else {
+                return Ok(None);
+            };
+            // The prepass proved d, so replay only that band and reuse its
+            // scratch. Refusal still has the original known-score recovery.
+            if allow_tiles
+                && d > 1
+                && let Some(mut trace) = compact_leaf(profile, n, d)
+            {
+                #[cfg(edlib_counters)]
+                let _phase = crate::counters::Phase::Replay.start();
+                let hit = global(profile, seq, d, n, &mut blocks, Some(&mut trace))
+                    .expect("an optimal path must survive its exact bound");
+                debug_assert_eq!(hit.distance(m, d), Some(d));
+                return Ok(Some((d, Recorded::Trace(trace))));
+            }
+            return Ok(Some((d, Recorded::ScoreOnly)));
         }
-        let mut trace = Trace::leaf(profile.blocks, n)?;
+        let mut trace = Trace::default();
         let distance = if profile.blocks == 1 {
+            trace.reset_leaf(1, n)?;
             // The complete column recurrence is exact, independently of k.
             let score = trace_single(profile, seq, &mut trace) as usize;
             (score <= budget.ceiling()).then_some(score)
         } else {
-            budget.trace_leaf(|k| {
-                trace.clear();
-                global(profile, seq, k, n, &mut blocks, Some(&mut trace))?.distance(m, k)
-            })
+            // Skip the first recording on open literal leaves with at most
+            // one word of mandatory gap. Start exactly at the old second
+            // bound, 2 * (gap + 64), so no later attempt moves.
+            let mut compact = allow_tiles && budget.lower <= WORD_BITS;
+            let slack = if compact && limit.is_none() {
+                budget.lower + 2 * WORD_BITS
+            } else {
+                WORD_BITS
+            };
+            budget
+                .trace_leaf(slack, |k| {
+                    // Release a missed narrow history before buying a full
+                    // leaf. Reuse that leaf through all subsequent retries.
+                    if std::mem::take(&mut compact)
+                        && let Some(narrow) = compact_leaf(profile, n, k)
+                    {
+                        trace = narrow;
+                    } else if let Err(err) = trace.reset_leaf(profile.blocks, n) {
+                        return Some(Err(err));
+                    }
+                    global(profile, seq, k, n, &mut blocks, Some(&mut trace))?
+                        .distance(m, k)
+                        .map(Ok)
+                })
+                .transpose()?
         };
         return Ok(distance.map(|d| (d, Recorded::Trace(trace))));
     }
 
-    let first_bound = budget.global_start(None);
+    let first_bound = budget.first_pass(m.max(n), None);
     let capacity = crate::kernel::trace_capacity(profile, n, first_bound);
-    let tiled = allow_tiles && limit.is_none() && m.min(n) >= 2048;
+    // A predicted hit can reuse its exact band rather than searching for
+    // splits again. Don't buy that history for a hard cutoff: misses are
+    // common there, and the original cut plan needs less storage.
+    let tiled = allow_tiles && (predicted || limit.is_none());
     // Only the cut plan persists across misses. Once chosen, even an
     // exhausted plan stays on the distance-only path rather than retrying tiles.
     let mut cuts = None;
@@ -513,17 +573,47 @@ fn operation_buffer(m: usize, n: usize, distance: usize) -> Result<Vec<EditOpera
 }
 
 // Sibling leaves are traced in order, so only one trace is live per path.
-struct Recovery<'a> {
+pub(crate) struct Recovery<'a, W = Fresh> {
     pairs: &'a [EqualityPair],
     trace: Trace,
+    work: W,
 }
 
 impl<'a> Recovery<'a> {
-    fn new(pairs: &'a [EqualityPair]) -> Self {
+    pub(crate) fn new(pairs: &'a [EqualityPair]) -> Self {
         Self {
             pairs,
             trace: Trace::default(),
+            work: Fresh,
         }
+    }
+}
+
+impl Recovery<'static, Scratch> {
+    pub(crate) fn pieces() -> Self {
+        Self {
+            pairs: &[],
+            trace: Trace::default(),
+            work: Scratch::default(),
+        }
+    }
+
+    /// Append a certified piece without scoring the enclosing problem again.
+    pub(crate) fn append(
+        &mut self,
+        query: &[u8],
+        target: &[u8],
+        distance: usize,
+        output: &mut Vec<Run>,
+    ) -> Result<(), AlignError> {
+        if distance > 1
+            && distance <= crate::word::BAND
+            && query.len().min(target.len()) > crate::word::WIDTH
+            && trace_fits(1, query.len().max(target.len()))
+        {
+            return crate::word::replay(query, target, distance, &mut self.trace, output);
+        }
+        append_alignment(query, target, self, distance, None, output)
     }
 }
 
@@ -609,7 +699,7 @@ fn one_edit(query: &[u8], target: &[u8], masks: Option<&Profile>) -> OneEdit {
 fn append_alignment<O: Output>(
     query: &[u8],
     target: &[u8],
-    recovery: &mut Recovery<'_>,
+    recovery: &mut Recovery<'_, impl Workspace>,
     distance: usize,
     profile: Option<Profile>,
     output: &mut O,
@@ -645,30 +735,33 @@ fn append_alignment<O: Output>(
         let _phase = crate::counters::Phase::Replay.start();
         let profile = match profile {
             Some(profile) => profile,
-            None => Profile::new(Sequence::new(query), recovery.pairs)?,
+            None => recovery
+                .work
+                .profile::<true>(Sequence::new(query), recovery.pairs)?,
         };
         debug_assert_eq!(profile.len, query.len());
         let trace = &mut recovery.trace;
         trace.reset_leaf(blocks, target.len())?;
-        let score = if blocks == 1 {
-            Some(trace_single(&profile, Sequence::new(target), trace))
-        } else {
-            global(
-                &profile,
-                Sequence::new(target),
-                distance,
-                target.len(),
-                &mut profile.scratch()?,
-                Some(trace),
-            )
-            .expect("a known optimal path must remain in the global band")
-            .value(query.len())
-        };
+        let score = recovery.work.run(profile, |profile, frontier| {
+            if blocks == 1 {
+                Some(trace_single(profile, Sequence::new(target), trace))
+            } else {
+                global(
+                    profile,
+                    Sequence::new(target),
+                    distance,
+                    target.len(),
+                    frontier,
+                    Some(trace),
+                )
+                .expect("a known optimal path must remain in the global band")
+                .value(query.len())
+            }
+        })?;
         debug_assert_eq!(
             score,
             Some(isize::try_from(distance).map_err(|_| AlignError::InputTooLong)?)
         );
-        drop(profile);
         append_traceback(query.len(), target.len(), distance, trace, output)?;
         if !fits {
             // The one-column exception applies only to this leaf.
@@ -710,6 +803,49 @@ fn trace_fits_budget(blocks: usize, columns: usize, budget: usize) -> bool {
         .and_then(|bytes| bytes.checked_add(size_of::<(usize, std::ops::Range<usize>)>()))
         .and_then(|bytes| bytes.checked_mul(columns))
         .is_some_and(|bytes| bytes < budget)
+}
+
+// Only literal global runs may choose another optimum. An equal diagonal
+// preserves the prefix score, so the whole common suffix lies on an optimal
+// path and survives band pruning. Decode neighbors only at actual edits.
+#[inline(never)]
+fn append_literal_runs(
+    query: &[u8],
+    target: &[u8],
+    mut score: usize,
+    trace: &Trace,
+    output: &mut impl Output,
+) -> Result<(), AlignError> {
+    let (mut row, mut col) = (query.len(), target.len());
+    let (first, tail) = output.begin_leaf();
+    while row != 0 && col != 0 {
+        let same = matching_end::<true>(&query[..row], &target[..col], None);
+        if same != 0 {
+            output.append_run(first, EditOperation::Match, same)?;
+            row -= same;
+            col -= same;
+            if row == 0 || col == 0 {
+                break;
+            }
+        }
+        score -= 1;
+        let op = if trace.can_insert(row, col) {
+            row -= 1;
+            EditOperation::Insert
+        } else if trace.scores(row, col - 1).0 == Some(score as isize) {
+            col -= 1;
+            EditOperation::Delete
+        } else {
+            row -= 1;
+            col -= 1;
+            EditOperation::Mismatch
+        };
+        output.append_step(first, op)?;
+    }
+    debug_assert_eq!(score, row.max(col));
+    output.append_run(first, EditOperation::Insert, row)?;
+    output.append_run(first, EditOperation::Delete, col)?;
+    output.finish_leaf(first, tail)
 }
 
 #[inline(never)]
@@ -765,25 +901,28 @@ fn append_traceback<O: Output>(
 fn split(
     query: &[u8],
     target: &[u8],
-    recovery: &mut Recovery<'_>,
+    recovery: &mut Recovery<'_, impl Workspace>,
     distance: usize,
     forward: Option<Profile>,
 ) -> Result<(usize, usize), AlignError> {
-    // A fresh split needs two bands and a profile. Do not keep a sibling's
-    // trace live alongside them. Certified cuts need no bands and skip this.
-    recovery.trace = Trace::default();
+    // Ordinary splits release a sibling's trace before allocating. Across
+    // bounded partition pieces retain one leaf (never two) for reuse.
+    let work = &mut recovery.work;
+    if work.reusable().is_none() {
+        recovery.trace = Trace::default();
+    }
     let pairs = recovery.pairs;
     let profile = match forward {
         Some(profile) => profile,
-        None => Profile::new(Sequence::new(query), pairs)?,
+        None => work.profile::<true>(Sequence::new(query), pairs)?,
     };
     let middle = target.len() / 2;
     #[cfg(edlib_counters)]
     let _phase = crate::counters::Phase::Split.start();
     // Keep the full target length: pruning depends on the far endpoint.
     // Even one-word split passes retain their column for split_rows.
-    let mut forward_blocks = crate::kernel::buffer(profile.blocks)?;
-    let mut reverse_blocks = crate::kernel::buffer(profile.blocks)?;
+    let mut forward_blocks = work.frontier::<false>(profile.blocks)?;
+    let mut reverse_blocks = work.frontier::<true>(profile.blocks)?;
     let left = global(
         &profile,
         Sequence::new(target),
@@ -793,8 +932,8 @@ fn split(
         None,
     )
     .expect("a known optimal path must cross the forward split column");
-    drop(profile);
-    let reverse_profile = Profile::new(Sequence::reversed(query), pairs)?;
+    work.release(profile);
+    let reverse_profile = work.profile::<true>(Sequence::reversed(query), pairs)?;
     let right = global(
         &reverse_profile,
         Sequence::reversed(target),
@@ -804,13 +943,13 @@ fn split(
         None,
     )
     .expect("a known optimal path must cross the reverse split column");
-    drop(reverse_profile);
-
-    Ok(
-        split_rows(query.len(), target.len(), middle, distance, left, right)
-            .next()
-            .expect("an optimum crosses the retained split columns"),
-    )
+    work.release(reverse_profile);
+    let crossing = split_rows(query.len(), target.len(), middle, distance, left, right)
+        .next()
+        .expect("an optimum crosses the retained split columns");
+    work.restore::<false>(forward_blocks);
+    work.restore::<true>(reverse_blocks);
+    Ok(crossing)
 }
 
 fn split_rows<'a>(

@@ -267,6 +267,31 @@ fn step<const LOCAL: bool>(
     (p, m, scores)
 }
 
+// Certified rectangles need signs and the bottom carry, not intermediate
+// scores. Array bitcasts preserve the two consecutive halves of each word.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) fn signs<const LOCAL: bool>(
+    p: &mut [u128; 2],
+    m: &mut [u128; 2],
+    eq: &[u128; 2],
+    above: &mut (__m256i, __m256i),
+) {
+    // SAFETY: all three arrays are exactly 256 initialized bits. x86 is
+    // little endian and every register bit pattern is a valid array.
+    unsafe {
+        let (pos, neg, _) = step::<LOCAL>(
+            std::mem::transmute(*p),
+            std::mem::transmute(*m),
+            _mm256_setzero_si256(),
+            std::mem::transmute(*eq),
+            above,
+        );
+        *p = std::mem::transmute(pos);
+        *m = std::mem::transmute(neg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

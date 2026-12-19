@@ -22,6 +22,15 @@ mod avx2;
 #[allow(unsafe_code)]
 mod avx512;
 
+#[cfg(all(feature = "avx2", target_arch = "x86_64", target_pointer_width = "64"))]
+pub(crate) use avx2::signs as signs256;
+#[cfg(all(
+    feature = "avx512",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+pub(crate) use avx512::signs as signs512;
+
 // The interleaved LD3/ST3 kernel uses little-endian lane order. On
 // big-endian AArch64 the portable recurrence preserves word order.
 #[cfg(all(
@@ -40,6 +49,100 @@ pub(crate) fn buffer<T>(len: usize) -> Result<Vec<T>, AlignError> {
         .try_reserve_exact(len)
         .map_err(|_| AlignError::InputTooLong)?;
     Ok(storage)
+}
+
+// Ordinary searches own one profile and frontier. Only a series of local
+// problems retains their allocations, never masks, dimensions or a band.
+pub(crate) struct Fresh;
+
+#[derive(Default)]
+pub(crate) struct Scratch {
+    words: Vec<u64>,
+    // The second frontier stays empty unless replay has to split a piece.
+    bands: [Vec<Block>; 2],
+    #[cfg(test)]
+    pub(crate) fail_growth: bool,
+}
+
+pub(crate) trait Workspace {
+    fn reusable(&mut self) -> Option<&mut Scratch>;
+
+    #[inline(always)]
+    fn profile<const PAD: bool>(
+        &mut self,
+        query: Sequence<'_>,
+        pairs: &[EqualityPair],
+    ) -> Result<Profile, AlignError> {
+        let layout = ProfileLayout::new([query], pairs);
+        let words = match self.reusable() {
+            Some(s) => {
+                #[cfg(test)]
+                if query.len().div_ceil(64) * layout.rows > s.words.capacity()
+                    && std::mem::take(&mut s.fail_growth)
+                {
+                    return Err(AlignError::InputTooLong);
+                }
+                std::mem::take(&mut s.words)
+            }
+            None => Vec::new(),
+        };
+        Profile::with_layout::<PAD>(query, pairs, layout, words)
+    }
+
+    #[inline(always)]
+    fn release(&mut self, profile: Profile) {
+        if let Some(s) = self.reusable() {
+            s.words = profile.words;
+        }
+    }
+
+    #[inline(always)]
+    fn frontier<const REVERSE: bool>(&mut self, count: usize) -> Result<Vec<Block>, AlignError> {
+        let mut blocks = match self.reusable() {
+            Some(s) => std::mem::take(&mut s.bands[REVERSE as usize]),
+            None => Vec::new(),
+        };
+        blocks.clear();
+        blocks
+            .try_reserve_exact(count)
+            .map_err(|_| AlignError::InputTooLong)?;
+        Ok(blocks)
+    }
+
+    #[inline(always)]
+    fn restore<const REVERSE: bool>(&mut self, blocks: Vec<Block>) {
+        if let Some(s) = self.reusable() {
+            s.bands[REVERSE as usize] = blocks;
+        }
+    }
+
+    #[inline(always)]
+    fn run<R>(
+        &mut self,
+        profile: Profile,
+        solve: impl FnOnce(&Profile, &mut Vec<Block>) -> R,
+    ) -> Result<R, AlignError> {
+        let width = if profile.blocks == 1 { 0 } else { profile.blocks };
+        let mut blocks = self.frontier::<false>(width)?;
+        let answer = solve(&profile, &mut blocks);
+        self.release(profile);
+        self.restore::<false>(blocks);
+        Ok(answer)
+    }
+}
+
+impl Workspace for Fresh {
+    #[inline(always)]
+    fn reusable(&mut self) -> Option<&mut Scratch> {
+        None
+    }
+}
+
+impl Workspace for Scratch {
+    #[inline(always)]
+    fn reusable(&mut self) -> Option<&mut Scratch> {
+        Some(self)
+    }
 }
 
 /// Reversed traversal without copying input bytes.
@@ -223,7 +326,7 @@ pub(crate) struct Profile {
 impl Profile {
     #[inline(always)]
     pub fn new(query: Sequence<'_>, pairs: &[EqualityPair]) -> Result<Self, AlignError> {
-        Self::build::<true>(query, pairs)
+        Fresh.profile::<true>(query, pairs)
     }
 
     // Symmetric global scoring can profile either input. Compare masks plus
@@ -259,36 +362,18 @@ impl Profile {
         } else {
             (short, long, layout)
         };
-        Ok((Self::with_layout::<true>(query, pairs, layout)?, target))
-    }
-
-    // Anchored scoring tracks the last real row and leaves all higher bits zero.
-    #[inline(always)]
-    pub fn anchored<const REVERSE: bool>(bytes: &[u8]) -> Result<Self, AlignError> {
-        Self::build::<false>(
-            Sequence {
-                bytes,
-                reverse: REVERSE,
-            },
-            &[],
-        )
+        let profile = Self::with_layout::<true>(query, pairs, layout, Vec::new())?;
+        Ok((profile, target))
     }
 
     // Keep construction in the caller: out-of-line Result returns copied the
     // profile index twice in short alignments.
     #[inline(always)]
-    fn build<const WILDCARDS: bool>(
-        query: Sequence<'_>,
-        pairs: &[EqualityPair],
-    ) -> Result<Self, AlignError> {
-        Self::with_layout::<WILDCARDS>(query, pairs, ProfileLayout::new([query], pairs))
-    }
-
-    #[inline(always)]
     fn with_layout<const WILDCARDS: bool>(
         query: Sequence<'_>,
         pairs: &[EqualityPair],
         layout: ProfileLayout,
+        mut words: Vec<u64>,
     ) -> Result<Self, AlignError> {
         count!(profiles: 1);
         let blocks = query.len().div_ceil(64);
@@ -299,7 +384,10 @@ impl Profile {
             uniform,
         } = layout;
         let size = blocks.checked_mul(rows).ok_or(AlignError::InputTooLong)?;
-        let mut words = buffer(size)?;
+        words.clear();
+        words
+            .try_reserve_exact(size)
+            .map_err(|_| AlignError::InputTooLong)?;
         let used = query.len() % 64;
         if uniform {
             // The sole symbol and its direct partners match every real
@@ -617,6 +705,13 @@ impl Trace {
         } else {
             Self::new(blocks, columns)
         }
+    }
+
+    // Reuse one implicit-column leaf. The sliding representation has two
+    // positive-step masks and a row origin instead of a bottom score.
+    pub(crate) fn sliding_blocks(&mut self, columns: usize) -> Result<&mut Vec<Block>, AlignError> {
+        self.reset_leaf(1, columns)?;
+        Ok(&mut self.blocks)
     }
 
     pub fn reset_leaf(&mut self, blocks: usize, columns: usize) -> Result<(), AlignError> {
@@ -1600,8 +1695,8 @@ fn semi_columns(
 #[cfg(test)]
 mod tests {
     use super::{
-        EqualityPair, Profile, Sequence, Trace, distance_global, global, horizontal, semiglobal,
-        trace_single,
+        EqualityPair, Fresh, Profile, Sequence, Trace, Workspace, distance_global, global,
+        horizontal, semiglobal, trace_single,
     };
 
     fn pass_bounds(
@@ -1874,12 +1969,7 @@ mod tests {
                         let profile = Profile::new(sequence, extra).unwrap();
                         let mut expected = scatter_words(&profile, sequence);
                         if extra.is_empty() {
-                            let anchored = if reverse {
-                                Profile::anchored::<true>(&query)
-                            } else {
-                                Profile::anchored::<false>(&query)
-                            }
-                            .unwrap();
+                            let anchored = Fresh.profile::<false>(sequence, &[]).unwrap();
                             assert_eq!(anchored.words, expected);
                         } else {
                             Profile::add_equalities(

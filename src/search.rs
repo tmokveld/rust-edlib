@@ -1,7 +1,6 @@
 //! Score bounds and exact-pass scheduling. Kernels see only one inclusive bound.
 
-use crate::AlignError;
-use crate::kernel::{Profile, Sequence, center_projection, distance_trial, retry_projection};
+use crate::kernel::{Block, Profile, Sequence, center_projection, distance_trial, retry_projection};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
@@ -49,23 +48,24 @@ impl Budget {
     /// Never start below the mandatory gap. An incumbent may make even
     /// the feasible upper bound uninteresting to a score-only caller.
     pub fn doubling<T>(self, last: usize, pass: impl FnMut(usize) -> Option<T>) -> Option<T> {
-        self.double_to::<false, _>(last, pass)
+        self.double_to::<false, _>(last, 64, pass)
     }
 
-    /// A leaf already has storage for the full rectangle. Avoid recording
-    /// it twice when the remaining widening is less than one word.
-    pub fn trace_leaf<T>(self, pass: impl FnMut(usize) -> Option<T>) -> Option<T> {
-        self.double_to::<true, _>(self.upper, pass)
+    /// A leaf can fit the full rectangle. Avoid recording it twice when
+    /// the remaining widening is less than one word.
+    pub fn trace_leaf<T>(self, slack: usize, pass: impl FnMut(usize) -> Option<T>) -> Option<T> {
+        self.double_to::<true, _>(self.upper, slack, pass)
     }
 
     fn double_to<const TRACE: bool, T>(
         self,
         last: usize,
+        slack: usize,
         mut pass: impl FnMut(usize) -> Option<T>,
     ) -> Option<T> {
         let last = last.min(self.ceiling());
         debug_assert!(self.lower <= last);
-        let mut k = self.cutoff.unwrap_or(self.lower + 64).min(last);
+        let mut k = self.cutoff.unwrap_or(self.lower + slack).min(last);
         loop {
             if TRACE && last - k < 64 {
                 k = last;
@@ -91,6 +91,20 @@ impl Budget {
         }
     }
 
+    // Recording capacity and the first scheduled attempt must refer to
+    // the same bound when a feasible script avoids a near-complete miss.
+    pub(crate) fn first_pass(self, longer: usize, hint: Option<usize>) -> usize {
+        if let Some(k) = self.cutoff {
+            return k;
+        }
+        let slack = (self.global_start(hint) - self.lower).max(1);
+        if self.upper < longer && self.upper - self.lower <= slack.saturating_mul(2) {
+            self.upper
+        } else {
+            self.lower + slack
+        }
+    }
+
     /// Score-only searches can try a narrower pass without reserving trace
     /// storage. Reuse the same profile and block buffer on a miss. In
     /// particular, a failed pilot never rejects the caller's hard cutoff.
@@ -100,7 +114,9 @@ impl Budget {
         target: Sequence<'_>,
         hint: Option<usize>,
         script: Option<usize>,
-    ) -> Result<Option<usize>, AlignError> {
+        literal: Option<(&[u8], &[u8])>,
+        blocks: &mut Vec<Block>,
+    ) -> Option<usize> {
         // A feasible script can shrink the final bounded pass without
         // disabling a cheaper pilot selected for the original request.
         // Unbounded searches still widen towards the proven upper bound.
@@ -112,17 +128,22 @@ impl Budget {
                 self.upper = cost;
             }
         }
-        let mut blocks = profile.scratch()?;
-        let mut pass =
-            |k, reached: &mut usize| distance_trial(profile, target, k, &mut blocks, reached);
+        let mut pass = |k, reached: &mut usize| distance_trial(profile, target, k, blocks, reached);
         if let Some(requested) = requested
             && let Some(k) = self.pilot(profile, target, requested.min(self.upper))
             && k < self.ceiling()
             && let Some(score) = attempt!(k, pass(k, &mut 0))
         {
-            return Ok(Some(score));
+            return Some(score);
         }
-        Ok(self.search_global(profile, target, hint, pass))
+        // A cheap pilot retains priority even when a script capped a wide
+        // request. Never repeat the pilot or script scan on proof refusal.
+        if let Some((q, t)) = literal
+            && let Some(result) = crate::certified::attempt(q, t, self.ceiling(), script, false)
+        {
+            return result.into_score();
+        }
+        self.search_global(profile, target, hint, pass)
     }
 
     /// A very wide request can be expensive even on nearly equal inputs.
@@ -157,12 +178,7 @@ impl Budget {
         // embedding; a one-edit miss needn't restart at the full seed.
         debug_assert!(limit > 0);
         let seed = initial_slack(gap, limit);
-        let mut slack = (self.global_start(hint) - gap).max(1);
-        // Within a doubling, the known script saves a potential full replay.
-        // Otherwise keep a narrow pass in case its anchors were poor.
-        if scripted && limit <= slack.saturating_mul(2) {
-            slack = limit;
-        }
+        let mut slack = self.first_pass(profile.len.max(target.len()), hint) - gap;
         let mut previous = None;
         loop {
             let mut reached = 0;

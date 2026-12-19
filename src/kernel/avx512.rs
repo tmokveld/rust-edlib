@@ -235,6 +235,35 @@ unsafe fn store(base: *mut i64, stride: __m512i, lanes: u8, p: __m512i, m: __m51
     }
 }
 
+#[inline]
+#[target_feature(enable = "avx512f")]
+pub(crate) fn signs<const LOCAL: bool>(
+    p: &mut [u128; 4],
+    m: &mut [u128; 4],
+    eq: &[u128; 4],
+    top: (u8, u8),
+) -> (u8, u8) {
+    let carry = Deltas {
+        p: u64::from(top.0),
+        m: u64::from(top.1),
+    };
+    // SAFETY: four consecutive u128s are eight initialized little-endian
+    // u64 lanes. No padding, overread or vector alignment requirement.
+    let bottom = unsafe {
+        let (pos, neg, _, hp, hm) = step::<LOCAL>(
+            std::mem::transmute(*p),
+            std::mem::transmute(*m),
+            _mm512_setzero_si512(),
+            std::mem::transmute(*eq),
+            carry,
+        );
+        *p = std::mem::transmute(pos);
+        *m = std::mem::transmute(neg);
+        high(hp, hm)
+    };
+    (bottom.p as u8, bottom.m as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

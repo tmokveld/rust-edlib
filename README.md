@@ -318,6 +318,14 @@ With the read as the query, `Insert` (`I`) consumes one read byte and `Delete` (
 
 `RunAlignment::stats()` counts operations and gap runs without expanding the path. `Alignment::stats()` returns the same counts for the first path, or `None` when no path was computed. Identity includes gap columns. For target coverage, pass the **full** target length, not just the aligned span. Ratios with a zero denominator return `None`.
 
+## Exact global alignment on long inputs
+
+For literal byte equality, rust-edlib can try a partition or a narrow Myers corridor before running the ordinary banded search. Matches suggest where to split or where to search. They do not force the alignment through those positions. A partition must rule out cheaper placements of every piece. A corridor must rule out a better path leaving its boundaries, even if that path returns later.
+
+An inconclusive attempt, including failure to allocate speculative storage, falls back to exact Myers. Score-only calls do not record paths. For run recovery, the 1 MiB history budget covers saved checkpoints and the active refill tile, not the input profile, working frontiers or returned runs. Custom equalities, non-global modes and `align` keep their existing semantics.
+
+Applications that already have a global search in progress can retain a `GlobalProbe`. After considering their own partition, they can call `resume_distance(cutoff, hint)` or `resume_runs(cutoff, hint)` without trying that partition again. Both reuse the diagonal proof. Only the inclusive `cutoff` can rule out a result; an underestimated `hint` cannot. Ordinary callers can keep using `distance`, `distance_at_most`, `distance_with_hint` and `align_runs`.
+
 ## Related projects
 
 rust-edlib is a Rust alternative to [Martin Šošić's Edlib](https://github.com/Martinsos/edlib). Both use Myers' bit-parallel algorithm to update up to 64 query positions at a time. The Rust implementation translates Edlib's banding and traceback algorithms with additional optimizations.

@@ -71,6 +71,56 @@ pub struct Counts {
     /// Byte positions inspected by direct traceback, including terminating
     /// mismatches and shifted probes, excluding chunk lookahead and rescans.
     pub direct_bytes: u64,
+    /// Attempts to certify an entire partition.
+    pub partition_attempts: u64,
+    /// Certified partition answers, including proven misses.
+    pub partition_hits: u64,
+    /// Local partition verifications.
+    pub partition_pieces: u64,
+    /// Reopened cut groups.
+    pub partition_reopens: u64,
+    /// Hash-chain visits, including collisions.
+    pub witness_visits: u64,
+    /// Adaptive corridor attempts.
+    pub corridor_attempts: u64,
+    /// Certified corridor answers, including proven misses.
+    pub corridor_hits: u64,
+    /// Inconclusive corridors requiring the ordinary search.
+    pub cert_fallbacks: u64,
+    /// Myers words charged to unsuccessful probes.
+    pub declined_words: u64,
+    /// Rectangular forward work, including extensions and pilot.
+    pub rectangle_words: u64,
+    /// Rectangular fills including incremental updates.
+    pub rectangle_fills: u64,
+    /// Largest settled or provisional width in packed 128-bit lanes.
+    pub max_rectangle_lanes: u64,
+    /// Words in incremental extensions.
+    pub extension_words: u64,
+    /// Words spent establishing a connected internal path.
+    pub pilot_words: u64,
+    /// Suffix terms evaluated for chaining and first exits.
+    pub bound_terms: u64,
+    /// Passes over checkpoint intervals, including retries.
+    pub refill_attempts: u64,
+    /// Recomputed words in sign-only recovery.
+    pub refill_words: u64,
+    /// Inconclusive recovery attempts.
+    pub refill_failures: u64,
+    /// Long guides reflected before exclusion.
+    pub reflections: u64,
+    /// Nanoseconds in partition certification and any replay.
+    pub partition_ns: u64,
+    /// Nanoseconds constructing the corridor proposal.
+    pub guide_ns: u64,
+    /// Nanoseconds constructing occurrence and suffix evidence.
+    pub evidence_ns: u64,
+    /// Nanoseconds in the pilot.
+    pub pilot_ns: u64,
+    /// Nanoseconds certifying and recording settled boundaries.
+    pub settle_ns: u64,
+    /// Nanoseconds recovering from saved boundaries.
+    pub refill_ns: u64,
 }
 
 thread_local! {

@@ -1,0 +1,309 @@
+//! Speculative global cuts, certified without assuming that a seed lies on
+//! an optimal path. Split any competing script at the same query positions,
+//! assigning each target-only step once. To beat our script it must beat at
+//! least one piece, possibly at completely different target coordinates.
+
+use super::Answer;
+use super::witness::{GROUP, Index, SEED, Seed, bucket, cone};
+use crate::aligner::global::common_end;
+use crate::kernel::Scratch;
+use crate::path::{Output, Recovery};
+use crate::{AlignError, EditOperation, RunAlignment};
+
+const MIN_LEN: usize = 64 * 1024;
+const MAX_LEN: usize = 1 << 20;
+const TILE: usize = 256;
+const MAX_TILE: usize = 8192;
+const _: () = {
+    assert!(MIN_LEN / 4 >= MAX_TILE + TILE);
+    assert!(MAX_LEN / 4 / SEED < u16::MAX as usize);
+    // Every span, including a reopened span, is at most MAX_TILE. Placement
+    // or the final tail adds at most one tile. No local score can re-enter
+    // certification, which requires *both* dimensions to reach 16 KiB.
+    assert!(MAX_TILE + TILE < 16 * 1024);
+};
+
+// Sample every sixteenth seed. The dispatcher uses this only to refuse
+// speculation: a hash collision says nothing about the score.
+pub(super) fn repetitive(q: &[u8]) -> bool {
+    let mut counts = [0u8; 1024];
+    let shift = 64 - counts.len().ilog2();
+    q.chunks_exact(16 * SEED).any(|word| {
+        let count = &mut counts[bucket(word, shift)];
+        *count += 1;
+        *count == 32
+    })
+}
+
+type Cut = (usize, usize);
+
+// Prefer a cut inside a literal match. This proposes an upper bound only.
+fn cut(q: &[u8], t: &[u8], seeds: &[Seed], (i, j): Cut, span: usize) -> Option<Cut> {
+    if q.len() - i <= span + TILE {
+        return Some((q.len(), t.len()));
+    }
+    let mut alternative = None;
+    for (k, seed) in seeds.iter().enumerate().skip(span / SEED).take(TILE / SEED) {
+        let x = i + k * SEED;
+        if x + TILE > q.len() {
+            break;
+        }
+        if seed.lo > seed.hi {
+            continue;
+        }
+        let y = (x as i32 + seed.lo) as usize;
+        if y < j + SEED {
+            continue;
+        }
+        if q[x - SEED..x] == t[y - SEED..y] {
+            return Some((x, y));
+        }
+        // Regularly spaced edits can leave no 16-byte match anywhere.
+        if q[x - 2..x] == t[y - 2..y] {
+            alternative = Some((x, y));
+        }
+    }
+    alternative
+}
+
+// Each endpoint lies in at least seeds.len() - k distinct row hulls
+// expanded by k. Clip before expansion, then take the Lth smallest left
+// and Lth largest right. Ties count; holes only add false positives.
+#[inline(never)]
+fn supported(seeds: &[Seed], k: usize, (left, right): (i32, i32)) -> Option<(i32, i32)> {
+    let need = seeds.len() - k;
+    let mut rows = [(0, 0); (MAX_TILE + TILE) / SEED];
+    let mut count = 0;
+    for seed in seeds {
+        let lo = seed.lo.max(left);
+        let hi = seed.hi.min(right);
+        if lo <= hi {
+            rows[count] = (lo, hi);
+            count += 1;
+        }
+    }
+    if count < need {
+        return None;
+    }
+    let rows = &mut rows[..count];
+    let lo = rows.select_nth_unstable_by_key(need - 1, |r| r.0).1.0 - k as i32;
+    let hi = rows.select_nth_unstable_by_key(count - need, |r| r.1).1.1 + k as i32;
+    (lo <= hi).then_some((lo, hi))
+}
+
+// Exclude any cheaper placement, not just a cheaper alignment between cuts.
+// A witness at diagonal z bounds BOTH endpoint diagonals by z +/- k, since
+// changing diagonal costs at least one per step. No witness also suffices.
+// A still-wide window is inconclusive, not a negative infix result.
+fn cheaper(
+    q: &[u8],
+    t: &[u8],
+    seeds: &[Seed],
+    i: usize,
+    k: usize,
+    n: usize,
+    work: &mut Scratch,
+) -> Result<Option<bool>, AlignError> {
+    debug_assert!(k + GROUP <= q.len() / SEED);
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    for seed in seeds {
+        lo = lo.min(seed.lo);
+        hi = hi.max(seed.hi);
+    }
+    if lo > hi {
+        return Ok(Some(false));
+    }
+    let mut start = i.saturating_add_signed(lo as isize - k as isize);
+    let mut end = (i + q.len())
+        .saturating_add_signed(hi as isize + k as isize)
+        .min(t.len());
+    if end - start > 2 * q.len() {
+        let budget = n.min(t.len()) / SEED;
+        let Some((a, b)) = supported(seeds, k, cone(n, t.len(), budget)) else {
+            return Ok(Some(false));
+        };
+        start = i.saturating_add_signed(a as isize);
+        end = (i + q.len()).saturating_add_signed(b as isize).min(t.len());
+        if end - start > 2 * q.len() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(work.infix(q, &t[start..end], k)?.is_some()))
+}
+
+fn piece(
+    q: &[u8],
+    t: &[u8],
+    seeds: &[Seed],
+    (i, j): Cut,
+    (x, y): Cut,
+    work: &mut Scratch,
+) -> Result<Option<usize>, AlignError> {
+    count!(partition_pieces: 1);
+    let (a, b) = (&q[i..x], &t[j..y]);
+    debug_assert!((TILE..=MAX_TILE + TILE).contains(&a.len()));
+    let count = a.len() / SEED + 1 - GROUP;
+    // The outer pieces have one pinned end and need no seed lower bound.
+    let cap = if i == 0 || x == q.len() {
+        a.len() / 4
+    } else {
+        count
+    };
+    let Some(d) = work.global(a, b, cap)? else {
+        return Ok(None);
+    };
+    let Some(k) = d.checked_sub(1) else {
+        return Ok(Some(0));
+    };
+    let excluded = if i == 0 {
+        work.anchored::<false>(a, t, k)?.is_none()
+    } else if x == q.len() {
+        work.anchored::<true>(a, t, k)?.is_none()
+    } else {
+        cheaper(a, t, &seeds[..count], i, k, q.len(), work)? == Some(false)
+    };
+    Ok(excluded.then_some(d))
+}
+
+// A failed proof discards the entire candidate, including partial cuts.
+// In particular, it is not evidence that the caller's cutoff was missed.
+fn solve(q: &[u8], t: &[u8], mut cuts: Option<&mut Vec<(Cut, usize)>>) -> Option<usize> {
+    let n = q.len().min(t.len());
+    let budget = n / SEED;
+    if n < MIN_LEN || q.len().max(t.len()) > MAX_LEN || q.len().abs_diff(t.len()) > budget {
+        return None;
+    }
+    let mut score = 0;
+    let mut pos = (0, 0);
+    let mut joins = 64usize;
+    let mut index = Index::for_partition(2 * budget)?;
+    let mut work = Scratch::default();
+    while pos.0 < q.len() {
+        let start = pos.0;
+        let end = (start + 2 * budget).min(q.len());
+        let seeds = index.witnesses(q, t, start..end, budget)?;
+        // Scores need no cut vector. Retain only the recent boundaries of
+        // this strip, with their cumulative (not per-piece) costs.
+        const LOOKBACK: usize = 8;
+        let mut recent = [(pos, score); LOOKBACK];
+        let mut saved = 0;
+        // Leave room to retry a longer piece before rebuilding the index.
+        while pos.0 < q.len() && (end == q.len() || pos.0 + MAX_TILE + TILE <= end) {
+            let mut span = TILE;
+            let obstruction = pos.0;
+            let mut reopened = 0;
+            loop {
+                let window = &seeds[(pos.0 - start) / SEED..];
+                let next = cut(q, t, window, pos, span);
+                if let Some(next) = next
+                    && let Some(d) = piece(q, t, window, pos, next, &mut work).ok()?
+                {
+                    if reopened != 0 {
+                        saved = 0;
+                    }
+                    recent[saved % LOOKBACK] = (pos, score);
+                    saved += 1;
+                    score += d;
+                    // Only a completed sum within the scan horizon proves
+                    // that every competitor we need to exclude was covered.
+                    if score > budget {
+                        return None;
+                    }
+                    if let Some(cuts) = &mut cuts {
+                        cuts.try_reserve(1).ok()?;
+                        cuts.push((next, d));
+                    }
+                    pos = next;
+                    break;
+                }
+                if span < MAX_TILE && next.is_none_or(|p| p.0 < q.len()) {
+                    span *= 2;
+                    continue;
+                }
+                // Try the last boundary first. If several cuts landed on
+                // one copy of a repeat, reprice them together. In either
+                // case the replacement must pass the full proof and cross
+                // the ORIGINAL obstruction by a tile or reach the sink.
+                let back = if reopened == 0 {
+                    saved.min(1)
+                } else {
+                    saved.min(LOOKBACK)
+                };
+                if back <= reopened {
+                    return None;
+                }
+                joins = joins.checked_sub(1)?;
+                let (prior, cost) = recent[(saved - back) % LOOKBACK];
+                span = (obstruction - prior.0 + TILE).next_power_of_two();
+                if span > MAX_TILE {
+                    return None;
+                }
+                count!(partition_reopens: 1);
+                if let Some(cuts) = &mut cuts {
+                    cuts.truncate(cuts.len() - (back - reopened));
+                }
+                score = cost;
+                pos = prior;
+                reopened = back;
+            }
+        }
+    }
+    Some(score)
+}
+
+// The index is gone before any runs are allocated. Replay into a single
+// coalescing output and reuse the same trace storage across known-score cuts.
+fn replay(q: &[u8], t: &[u8], score: usize, cuts: Vec<(Cut, usize)>) -> Option<RunAlignment> {
+    let mut runs = Vec::new();
+    runs.try_reserve_exact(2 * score + 1).ok()?; // At most one more match run than edits.
+    let mut recovery = Recovery::pieces();
+    let (mut i, mut j) = (0, 0);
+    for ((x, y), d) in cuts {
+        let (a, b) = (&q[i..x], &t[j..y]);
+        // Zero and one edit already have direct recovery. For larger
+        // distances, cancel free matching ends before refilling the trace.
+        let (prefix, suffix) = if d > 1 {
+            let prefix = common_end::<false>(a, b);
+            (prefix, common_end::<true>(&a[prefix..], &b[prefix..]))
+        } else {
+            (0, 0)
+        };
+        if prefix != 0 {
+            runs.append_run(0, EditOperation::Match, prefix).ok()?;
+        }
+        recovery
+            .append(
+                &q[i + prefix..x - suffix],
+                &t[j + prefix..y - suffix],
+                d,
+                &mut runs,
+            )
+            .ok()?;
+        if suffix != 0 {
+            runs.append_run(0, EditOperation::Match, suffix).ok()?;
+        }
+        (i, j) = (x, y);
+    }
+    Some(RunAlignment {
+        score,
+        target: 0..t.len(),
+        runs,
+    })
+}
+
+// The caller chooses admission (slack, expected work and repetitiveness).
+// Only a fully certified optimum above the inclusive limit proves a miss.
+pub(super) fn attempt(q: &[u8], t: &[u8], limit: usize, path: bool) -> Option<Answer> {
+    let mut cuts = Vec::new();
+    let d = solve(q, t, path.then_some(&mut cuts))?;
+    if d > limit {
+        Some(Answer::Miss)
+    } else if path {
+        replay(q, t, d, cuts).map(Answer::Path)
+    } else {
+        Some(Answer::Score(d))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,7 +1,8 @@
 //! Global scoring, literal shortcuts and exact continuation after a diagonal probe.
 
 use super::{AlignError, EditOperation, EqualityPair, Run, RunAlignment, check_lengths};
-use crate::kernel::{Profile, Sequence};
+use crate::certified::{self, Answer};
+use crate::kernel::{Fresh, Profile, Scratch, Sequence, Workspace};
 use crate::path::{self, Output};
 use crate::search::Budget;
 use crate::word;
@@ -41,7 +42,7 @@ impl<'a> GlobalProbe<'a> {
         if let Some(score) = self.diagonal_score() {
             return Ok((score <= k).then_some(score));
         }
-        self.core.bounded::<false>(k)
+        self.core.bounded::<false>(k, &mut Fresh)
     }
 
     /// One optimal global alignment as forward, coalesced runs, with an optional
@@ -54,7 +55,81 @@ impl<'a> GlobalProbe<'a> {
         if let Some(diagonal) = self.diagonal {
             return self.core.finish_diagonal(diagonal, k);
         }
-        self.core.align_runs::<false>(k)
+        self.core.align_runs::<false>(k, PathTrial::Standalone)
+    }
+
+    /// Finish a literal global score after another search hands off.
+    ///
+    /// The caller has already considered partitioning. This continuation
+    /// skips partitioning and may certify a corridor before ordinary Myers.
+    /// `cutoff` is inclusive. `hint` predicts the score, never a hard limit.
+    /// With no cutoff a successful call always returns `Some`.
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] if exact fallback cannot fit.
+    pub fn resume_distance(
+        &self,
+        cutoff: Option<usize>,
+        hint: Option<usize>,
+    ) -> Result<Option<usize>, AlignError> {
+        let limit = cutoff.unwrap_or(usize::MAX);
+        if let Some(d) = self.diagonal_score() {
+            return Ok((d <= limit).then_some(d));
+        }
+        let c = self.core;
+        if let Some(hit) = certified::restart(
+            c.query,
+            c.target,
+            limit.min(c.query.len().max(c.target.len())),
+            false,
+        ) {
+            return Ok(hit.into_score());
+        }
+        // A local workspace is also the non-speculating Myers route. The
+        // final restart must not attempt another partition or corridor.
+        let mut work = Scratch::default();
+        if limit < c.query.len().max(c.target.len()) {
+            c.bounded::<false>(limit, &mut work)
+        } else {
+            c.distance::<false>(hint, &mut work).map(Some)
+        }
+    }
+
+    /// Recover an optimal global path after an external search hands off.
+    /// As in [`Self::resume_distance`], skip partitioning. A failed prediction
+    /// retries the inclusive `cutoff`, never the certificate. `None` as the
+    /// cutoff permits every score, regardless of `hint`.
+    ///
+    /// # Errors
+    /// Returns [`AlignError::InputTooLong`] if required storage cannot fit.
+    pub fn resume_runs(
+        &self,
+        cutoff: Option<usize>,
+        hint: Option<usize>,
+    ) -> Result<Option<RunAlignment>, AlignError> {
+        if let Some(diagonal) = self.diagonal {
+            return self.core.finish_diagonal(diagonal, cutoff);
+        }
+        let c = self.core;
+        let limit = cutoff
+            .unwrap_or(usize::MAX)
+            .min(c.query.len().max(c.target.len()));
+        match certified::restart(c.query, c.target, limit, true) {
+            Some(Answer::Miss) => return Ok(None),
+            Some(Answer::Path(hit)) => {
+                if let Some(hit) = c.frame_hit(hit) {
+                    return Ok(Some(hit));
+                }
+            }
+            Some(Answer::Score(_)) => unreachable!("a path was requested"),
+            None => {}
+        }
+        if let Some(k) = hint.filter(|&k| k <= limit / 2)
+            && let Ok(Some(hit)) = c.align_runs::<false>(Some(k), PathTrial::Prediction)
+        {
+            return Ok(Some(hit));
+        }
+        c.align_runs::<false>(cutoff, PathTrial::Restart)
     }
 }
 
@@ -63,13 +138,14 @@ pub(super) fn distance(
     target: &[u8],
     hint: Option<usize>,
 ) -> Result<usize, AlignError> {
-    Core::new(query, target).distance::<true>(hint)
+    Core::new(query, target).distance::<true>(hint, &mut Fresh)
 }
 
 pub(super) fn distance_at_most(
     query: &[u8],
     target: &[u8],
     k: usize,
+    work: &mut impl Workspace,
 ) -> Result<Option<usize>, AlignError> {
     if k == 0 {
         return Ok((query == target).then_some(0));
@@ -77,7 +153,22 @@ pub(super) fn distance_at_most(
     if Budget::global(query.len(), target.len(), Some(k)).impossible() {
         return Ok(None);
     }
-    Core::new(query, target).bounded::<true>(k)
+    Core::new(query, target).bounded::<true>(k, work)
+}
+
+impl Scratch {
+    pub(crate) fn global(
+        &mut self,
+        query: &[u8],
+        target: &[u8],
+        k: usize,
+    ) -> Result<Option<usize>, AlignError> {
+        distance_at_most(query, target, k, self)
+    }
+
+    pub(crate) fn distance(&mut self, query: &[u8], target: &[u8]) -> Result<usize, AlignError> {
+        Core::new(query, target).distance::<true>(None, self)
+    }
 }
 
 fn shorter_first<'a>(query: &'a [u8], target: &'a [u8]) -> (&'a [u8], &'a [u8]) {
@@ -101,7 +192,7 @@ pub(super) fn score_with_equalities(
     }
     let (short, long) = shorter_first(query, target);
     let (profile, text) = Profile::global_pair(Sequence::new(short), Sequence::new(long), pairs)?;
-    budget.score_global(&profile, text, None, None)
+    Ok(budget.score_global(&profile, text, None, None, None, &mut profile.scratch()?))
 }
 
 pub(super) fn align_runs(
@@ -112,7 +203,14 @@ pub(super) fn align_runs(
     if Budget::global(query.len(), target.len(), k).impossible() {
         return Ok(None);
     }
-    Core::new(query, target).align_runs::<true>(k)
+    Core::new(query, target).align_runs::<true>(k, PathTrial::Standalone)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathTrial {
+    Standalone,
+    Prediction,
+    Restart,
 }
 
 #[derive(Clone, Copy)]
@@ -138,7 +236,11 @@ impl<'a> Core<'a> {
         }
     }
 
-    fn distance<const AUTO_PROBE: bool>(self, hint: Option<usize>) -> Result<usize, AlignError> {
+    fn distance<const AUTO_PROBE: bool>(
+        self,
+        hint: Option<usize>,
+        work: &mut impl Workspace,
+    ) -> Result<usize, AlignError> {
         let (short, long) = shorter_first(self.query, self.target);
         match short.len() {
             0 => return Ok(long.len()),
@@ -155,17 +257,21 @@ impl<'a> Core<'a> {
         if short.len() <= word::WIDTH {
             return Ok(word::short(short, long));
         }
-        Ok(long_score(short, long, budget, hint)?
+        Ok(long_score(short, long, budget, hint, work)?
             .expect("the maximum bound admits every alignment"))
     }
 
-    fn bounded<const AUTO_PROBE: bool>(self, k: usize) -> Result<Option<usize>, AlignError> {
+    fn bounded<const AUTO_PROBE: bool>(
+        self,
+        k: usize,
+        work: &mut impl Workspace,
+    ) -> Result<Option<usize>, AlignError> {
         let (short, long) = shorter_first(self.query, self.target);
         let budget = Budget::global(short.len(), long.len(), Some(k));
         // Trimming may have made a formerly restrictive cutoff vacuous.
         // Keep the probe's proof state: never repeat a failed diagonal scan.
         if budget.cutoff.is_none() {
-            return self.distance::<AUTO_PROBE>(None).map(Some);
+            return self.distance::<AUTO_PROBE>(None, work).map(Some);
         }
         let gap = budget.lower;
         if budget.impossible() {
@@ -193,7 +299,7 @@ impl<'a> Core<'a> {
         if k <= word::BAND {
             return Ok(attempt!(k, word::sliding(short, long, k)));
         }
-        long_score(short, long, budget, None)
+        long_score(short, long, budget, None, work)
     }
 
     // A hint selects the traversal, never the point at which we can reject.
@@ -223,9 +329,10 @@ impl<'a> Core<'a> {
     fn align_runs<const AUTO_PROBE: bool>(
         self,
         limit: Option<usize>,
+        trial: PathTrial,
     ) -> Result<Option<RunAlignment>, AlignError> {
         let (m, n) = (self.query.len(), self.target.len());
-        let budget = Budget::global(m, n, limit);
+        let mut budget = Budget::global(m, n, limit);
         let limit = budget.cutoff;
         let gap = budget.lower;
         if budget.impossible() {
@@ -276,13 +383,66 @@ impl<'a> Core<'a> {
             return self.finish_diagonal(diagonal, limit);
         }
         check_lengths(m, n)?;
-        let Some((score, mut runs)) =
-            path::find_global::<Vec<Run>>(self.query, self.target, &[], budget, self.prefix)?
+        if trial == PathTrial::Standalone && m.min(n) >= 2048 && budget.ceiling() >= 1024 {
+            let (short, long) = shorter_first(self.query, self.target);
+            let script = sparse_bound(short, long, limit);
+            if let Some(cost) = script {
+                if cost == gap {
+                    return self.subsequence_runs(gap);
+                }
+                if limit.is_some() {
+                    budget.cutoff = Some(cost);
+                } else if cost > budget.global_start(None) {
+                    budget.upper = cost;
+                }
+            }
+            if let Some(answer) =
+                certified::attempt(self.query, self.target, budget.ceiling(), script, true)
+            {
+                match answer {
+                    Answer::Miss => return Ok(None),
+                    Answer::Path(hit) => {
+                        if let Some(hit) = self.frame_hit(hit) {
+                            return Ok(Some(hit));
+                        }
+                    }
+                    Answer::Score(_) => unreachable!("a path was requested"),
+                }
+            }
+        }
+        let Some((score, mut runs)) = path::find_global::<Vec<Run>>(
+            self.query,
+            self.target,
+            &[],
+            budget,
+            self.prefix,
+            trial == PathTrial::Prediction,
+        )?
         else {
             return Ok(None);
         };
         runs.append_run(0, EditOperation::Match, self.suffix)?;
         Ok(Some(self.result(score, runs)))
+    }
+
+    fn frame_hit(self, mut hit: RunAlignment) -> Option<RunAlignment> {
+        // Trimmed ends border mismatches. Refuse a speculative result if
+        // even the final outer framing cannot reserve the required slots.
+        let extra = usize::from(self.prefix != 0) + usize::from(self.suffix != 0);
+        hit.runs.try_reserve_exact(extra).ok()?;
+        if self.prefix != 0 {
+            hit.runs.insert(
+                0,
+                Run {
+                    op: EditOperation::Match,
+                    len: self.prefix,
+                },
+            );
+        }
+        hit.runs
+            .append_run(0, EditOperation::Match, self.suffix)
+            .ok()?;
+        Some(self.result(hit.score, hit.runs))
     }
 
     fn finish_diagonal(
@@ -449,6 +609,7 @@ fn long_score(
     long: &[u8],
     budget: Budget,
     mut hint: Option<usize>,
+    work: &mut impl Workspace,
 ) -> Result<Option<usize>, AlignError> {
     if embedded(short, long) {
         return Ok(Some(budget.lower));
@@ -470,8 +631,30 @@ fn long_score(
             return Ok(attempt!(cost, word::sliding(short, long, cost)));
         }
     }
-    let profile = Profile::new(Sequence::new(short), &[])?;
-    budget.score_global(&profile, Sequence::new(long), hint, script)
+    // With no pilot, keep the ordinary profile and scratch out of the
+    // certificate's lifetime. Bounded and hinted calls first get their
+    // original pilot opportunity in the shared score scheduler.
+    let mut after_pilot = None;
+    // Nested calls share every shortcut, cap and pilot but can never
+    // dispatch another certificate, even if the admission geometry changes.
+    if work.reusable().is_none() && short.len() >= certified::MIN_LEN {
+        if hint.is_some() || budget.cutoff.is_some() {
+            after_pilot = Some((short, long));
+        } else if let Some(answer) = certified::attempt(short, long, budget.upper, script, false) {
+            return Ok(answer.into_score());
+        }
+    }
+    let profile = work.profile::<true>(Sequence::new(short), &[])?;
+    work.run(profile, |profile, blocks| {
+        budget.score_global(
+            profile,
+            Sequence::new(long),
+            hint,
+            script,
+            after_pilot,
+            blocks,
+        )
+    })
 }
 
 // Build a feasible script across the *whole* trimmed core instead of

@@ -18,6 +18,30 @@ fn exercise(query: &[u8], target: &[u8], pairs: &[EqualityPair]) {
     }
 }
 
+#[test]
+fn anchored_tight_budget_keeps_the_last_viable_word() {
+    // A paid overhang followed by a long matching island. Gap, carry
+    // and final partial-word rounding matter in both orientations.
+    for n in [191, 192, 193, 319, 320, 321] {
+        let mut q: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+        for shift in [63, 64, 65] {
+            let mut t = vec![255; shift];
+            t.extend_from_slice(&q[..n - 5]);
+            for mode in [AlignmentMode::Prefix, AlignmentMode::Suffix] {
+                let d = quadratic(&q, &t, mode, &[]).distance;
+                for bound in [None, Some(d - 1), Some(d), Some(d + 1)] {
+                    assert_eq!(
+                        rust_edlib::score(&q, &t, mode, bound, &[]).unwrap(),
+                        bound.is_none_or(|k| d <= k).then_some(d)
+                    );
+                }
+                q.reverse();
+                t.reverse();
+            }
+        }
+    }
+}
+
 fn check_tasks(
     query: &[u8],
     target: &[u8],

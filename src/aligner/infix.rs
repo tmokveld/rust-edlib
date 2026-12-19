@@ -1,5 +1,5 @@
 use super::{AlignError, EqualityPair, check_lengths, end_offset, global};
-use crate::kernel::{self, Block, Profile, Sequence};
+use crate::kernel::{self, Block, Fresh, Profile, Sequence, Workspace};
 use crate::search::{Budget, anchored_extent};
 use crate::word;
 use std::ops::ControlFlow;
@@ -120,7 +120,7 @@ impl<'a> InfixQuery<'a> {
     /// Returns [`AlignError::InputTooLong`] if dimensions or scratch
     /// storage cannot be accommodated.
     pub fn distance_at_most(&self, target: &[u8], k: usize) -> Result<Option<usize>, AlignError> {
-        score(self.query, target, k, Some(self))
+        score(self.query, target, k, Some(self), &mut Fresh)
     }
 
     /// Visit every exclusive `end` whose best suffix of `target[..end]`
@@ -183,6 +183,7 @@ pub(super) fn score(
     target: &[u8],
     k: usize,
     prepared: Option<&InfixQuery<'_>>,
+    work: &mut impl Workspace,
 ) -> Result<Option<usize>, AlignError> {
     let (m, n) = (query.len(), target.len());
     check_lengths(m, n)?;
@@ -203,21 +204,20 @@ pub(super) fn score(
             return Ok(Some(usize::from(!target.contains(byte))));
         }
         if budget.gap_only() {
-            return global::distance_at_most(query, target, k);
+            return global::distance_at_most(query, target, k, work);
         }
         if prepared.is_none() && m <= word::WIDTH {
             return Ok(short_literal::<false>(query, target, budget).map(|hit| hit.0));
         }
     }
-    let owned;
-    let profile = match prepared.and_then(|p| p.profile.as_ref()) {
-        Some(profile) => profile,
-        None => {
-            owned = Profile::new(Sequence::new(query), &[])?;
-            &owned
-        }
-    };
-    score_profile(profile, target, budget, literal.then_some(query))
+    let literal = literal.then_some(query);
+    if let Some(profile) = prepared.and_then(|p| p.profile.as_ref()) {
+        return score_profile(profile, target, budget, literal);
+    }
+    let profile = work.profile::<true>(Sequence::new(query), &[])?;
+    work.run(profile, |profile, blocks| {
+        search(profile, target, budget, literal, blocks)
+    })
 }
 
 // The literal continuation can use byte search. With extra equalities, keep
@@ -228,18 +228,27 @@ pub(super) fn score_profile(
     budget: Budget,
     literal_query: Option<&[u8]>,
 ) -> Result<Option<usize>, AlignError> {
+    Ok(search(profile, target, budget, literal_query, &mut profile.scratch()?))
+}
+
+fn search(
+    profile: &Profile,
+    target: &[u8],
+    budget: Budget,
+    literal_query: Option<&[u8]>,
+    blocks: &mut Vec<Block>,
+) -> Option<usize> {
     let m = profile.len;
     // Score only: seek a strict improvement over the feasible empty span.
     let empty = budget.cutoff.is_none().then_some(m);
-    let mut blocks = profile.scratch()?;
     let hit = budget.doubling(m - 1, |k| {
         if let Some(query) = literal_query {
-            first_literal(query, target, profile, k, &mut blocks).map(|hit| hit.0)
+            first_literal(query, target, profile, k, blocks).map(|hit| hit.0)
         } else {
-            kernel::semiglobal(profile, target.iter().copied(), k, true, &mut blocks)
+            kernel::semiglobal(profile, target.iter().copied(), k, true, blocks)
         }
     });
-    Ok(hit.or(empty))
+    hit.or(empty)
 }
 
 #[inline]

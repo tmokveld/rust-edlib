@@ -51,7 +51,19 @@ macro_rules! attempt {
     }};
 }
 
+// Phase clocks are confined to the diagnostic build, never the timing arm.
+macro_rules! measure {
+    ($field:ident, $expr:expr) => {{
+        #[cfg(edlib_counters)]
+        let start = std::time::Instant::now();
+        let value = $expr;
+        count!($field: start.elapsed().as_nanos());
+        value
+    }};
+}
+
 pub mod aligner;
+mod certified;
 mod kernel;
 mod myers;
 mod path;

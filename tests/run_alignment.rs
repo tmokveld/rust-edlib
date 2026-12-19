@@ -184,6 +184,95 @@ fn one_edit_ties_at_logical_trace_splits() {
 }
 
 #[test]
+fn literal_trace_recovers_across_word_edges_and_retries() {
+    // A gap of four gives absolute pass bounds 68 and 136. Every changed
+    // or extra byte is absent from the other input, so each costs one edit.
+    let target: Vec<_> = (0..911).map(|i| (i * 53 % 251) as u8).collect();
+    for edits in [63, 64, 65, 131, 132, 133] {
+        let mut query = target.clone();
+        for i in 0..edits {
+            query[i * 910 / (edits - 1)] = 255;
+        }
+        query.splice(63..63, [254; 4]);
+        let d = edits + 4;
+        for (a, b) in [(&query, &target), (&target, &query)] {
+            for k in [None, Some(d - 1), Some(d), Some(d + 1)] {
+                let answer = align_runs(a, b, AlignmentMode::Global, k, &[]).unwrap();
+                assert_eq!(
+                    answer.as_ref().map(|hit| hit.score),
+                    k.is_none_or(|x| d <= x).then_some(d)
+                );
+                if let Some(hit) = answer {
+                    assert_eq!(hit.target, 0..b.len());
+                    replay(a, b, &[], &hit);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bounded_literal_recovery_at_partial_and_straddled_checkpoints() {
+    // Force mismatched ends and two gaps crossing word and checkpoint
+    // boundaries. Compare to a separate quadratic score, not the tile pass.
+    let mut seed = 0x8a72_0135u32;
+    let q: Vec<_> = (0..2323)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    let mut t = q.clone();
+    t.drain(241..382);
+    t.splice(1089..1089, (0..79).map(|i| i * 3));
+    for byte in t.iter_mut().step_by(17) {
+        *byte ^= 193;
+    }
+    *t.last_mut().unwrap() ^= 255;
+    for (a, b) in [(&q, &t), (&t, &q)] {
+        let d = quadratic(a, b, AlignmentMode::Global, &[]).distance;
+        let probe = rust_edlib::GlobalProbe::new(a, b);
+        for hint in [d - 1, d, d + 1] {
+            for bound in [Some(d - 1), Some(d), Some(d + 1), Some(2 * d), None] {
+                let hit = probe.resume_runs(bound, Some(hint)).unwrap();
+                assert_eq!(
+                    hit.as_ref().map(|h| h.score),
+                    bound.is_none_or(|k| d <= k).then_some(d)
+                );
+                if let Some(hit) = hit {
+                    assert_eq!(hit.target, 0..b.len());
+                    replay(a, b, &[], &hit);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn literal_trace_recovers_tied_compact_bands() {
+    // Every way to distribute four deletions among the 68 absent symbols
+    // is optimal. Long matches cross pruning columns and both trimmed ends.
+    let query = vec![b'A'; 8192];
+    let mut target = query.clone();
+    for i in 0..64 {
+        target[1 + i * 8189 / 63] = 0;
+    }
+    target.splice(2049..2049, [255; 4]);
+    for (a, b) in [(&query, &target), (&target, &query)] {
+        let probe = GlobalProbe::new(a, b);
+        assert_eq!(probe.align_runs(Some(67)), Ok(None));
+        for k in [None, Some(68)] {
+            let hit = probe.align_runs(k).unwrap().unwrap();
+            assert_eq!(hit.score, 68);
+            assert_eq!(hit.target, 0..b.len());
+            replay(a, b, &[], &hit);
+        }
+    }
+}
+
+#[test]
 fn global_one_edit_keeps_the_successful_pass_gap_placement() {
     use rust_edlib::CigarFormat::Extended;
 

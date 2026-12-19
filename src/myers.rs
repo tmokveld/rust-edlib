@@ -1,7 +1,7 @@
 //! Score-only anchored Myers search.
 
 use crate::AlignError;
-use crate::kernel::{Block, Deltas, Profile, advance_semi};
+use crate::kernel::{Block, Deltas, Profile, Sequence, Workspace, advance_semi};
 use crate::search::{Budget, initial_slack};
 
 /// The caller has trimmed the shared pinned end and cropped the free end.
@@ -10,6 +10,7 @@ pub(crate) fn distance<const REVERSE: bool>(
     query: &[u8],
     target: &[u8],
     budget: Budget,
+    work: &mut impl Workspace,
 ) -> Result<Option<usize>, AlignError> {
     let m = query.len();
     let gap = budget.lower;
@@ -32,8 +33,27 @@ pub(crate) fn distance<const REVERSE: bool>(
         .and_then(|sum| sum.checked_add(64))
         .filter(|&sum| sum <= isize::MAX as usize)
         .ok_or(AlignError::InputTooLong)?;
-    let profile = Profile::anchored::<REVERSE>(query)?;
-    let mut blocks = profile.scratch()?;
+    let seq = if REVERSE {
+        Sequence::reversed(query)
+    } else {
+        Sequence::new(query)
+    };
+    let profile = work.profile::<false>(seq, &[])?;
+    work.run(profile, |p, blocks| {
+        search::<REVERSE>(p, target, budget, blocks)
+    })
+}
+
+fn search<const REVERSE: bool>(
+    profile: &Profile,
+    target: &[u8],
+    budget: Budget,
+    blocks: &mut Vec<Block>,
+) -> Option<usize> {
+    let m = profile.len;
+    let gap = budget.lower;
+    let lower = gap.max(1);
+    let limit = budget.ceiling();
     // Only use the empty flank as an incumbent when it is within the cutoff.
     let empty = (limit == m).then_some(m);
     let upper = limit.min(m - 1);
@@ -45,9 +65,9 @@ pub(crate) fn distance<const REVERSE: bool>(
             .min(upper)
     };
     loop {
-        let reach = match banded::<REVERSE>(&profile, target, lower, bound, &mut blocks) {
-            Pass::Hit(score) => return Ok(Some(score)),
-            Pass::Miss(_) if bound == upper => return Ok(empty),
+        let reach = match banded::<REVERSE>(profile, target, lower, bound, blocks) {
+            Pass::Hit(score) => return Some(score),
+            Pass::Miss(_) if bound == upper => return empty,
             Pass::Miss(reach) => reach,
         };
         // The failed pass's query extent predicts a useful budget, not a
@@ -136,7 +156,13 @@ fn banded<const REVERSE: bool>(
             break; // Prefix length c + 1 exceeds m + k.
         }
         let mut end = advance_semi(profile, symbol, blocks, first, k, Deltas::ANCHORED);
-        while first < end && blocks[first].score >= k + 64 {
+        // A crossing at row r needs D(r) + m - r - remaining <= k.
+        // Moving up can reduce D by at most one per row. A strict miss
+        // at the bottom therefore rules out the entire word. Rounding a
+        // partial last row up only weakens the bound.
+        let edge = k + (target.len() - c - 1) as isize - m as isize;
+        while first < end && blocks[first].score > (edge + ((first + 1) * 64) as isize).min(k + 63)
+        {
             first += 1;
         }
         // Cheap whole-word pruning allows slack; periodically inspect the

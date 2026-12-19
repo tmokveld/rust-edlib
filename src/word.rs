@@ -162,6 +162,15 @@ pub(super) fn short_at_most(query: &[u8], target: &[u8], k: usize) -> Option<usi
 /// through it and still reach the endpoint. Above k the window only supplies
 /// an upper bound, so do not return that value as a score.
 pub(super) fn sliding(query: &[u8], target: &[u8], k: usize) -> Option<usize> {
+    scan(query, target, k, |_, _, _| {})
+}
+
+fn scan(
+    query: &[u8],
+    target: &[u8],
+    k: usize,
+    mut record: impl FnMut(u64, u64, usize),
+) -> Option<usize> {
     debug_assert!(query.len() > WIDTH && query.len() <= target.len());
     let gap = target.len() - query.len();
     debug_assert!(gap <= k && (1..=BAND).contains(&k));
@@ -183,7 +192,8 @@ pub(super) fn sliding(query: &[u8], target: &[u8], k: usize) -> Option<usize> {
         };
         let rotation = (base % WIDTH) as u32;
         for &byte in &target[start..end] {
-            col.advance(masks[byte as usize].rotate_right(rotation));
+            let (ph, _) = col.advance(masks[byte as usize].rotate_right(rotation));
+            record(col.positive, ph, base);
         }
         top += end - start;
         if remaining == WIDTH {
@@ -215,4 +225,70 @@ pub(super) fn sliding(query: &[u8], target: &[u8], k: usize) -> Option<usize> {
         base += shift;
         start = end;
     }
+}
+
+/// Positive vertical and horizontal signs say which unit predecessors
+/// attain the optimum. The origin moves with the exact same sliding strip
+/// as the distance pass. Only literal, known-score partitions use this.
+pub(crate) fn replay(
+    a: &[u8],
+    b: &[u8],
+    d: usize,
+    trace: &mut crate::kernel::Trace,
+    out: &mut Vec<crate::Run>,
+) -> Result<(), crate::AlignError> {
+    use crate::EditOperation::*;
+    use crate::kernel::Block;
+    use crate::path::Output;
+    let (q, t, vertical, horizontal) = if a.len() <= b.len() {
+        (a, b, Insert, Delete)
+    } else {
+        (b, a, Delete, Insert)
+    };
+    let blocks = trace.sliding_blocks(t.len())?;
+    count!(trace_bytes: t.len() * size_of::<Block>());
+    #[cfg(edlib_counters)]
+    let _phase = crate::counters::Phase::Replay.start();
+    let score = scan(q, t, d, |p, m, base| {
+        blocks.push(Block {
+            p,
+            m,
+            score: base as isize,
+        })
+    });
+    debug_assert_eq!(score, Some(d));
+    let (first, tail) = out.begin_leaf();
+    let (mut i, mut j, mut left) = (q.len(), t.len(), d);
+    while i != 0 && j != 0 {
+        // Cancelling a shared suffix preserves the distance. Its predecessor
+        // still has a complete path within d, hence remains inside the strip.
+        let matches = crate::aligner::global::common_end::<true>(&q[..i], &t[..j]);
+        if matches != 0 {
+            out.append_run(first, Match, matches)?;
+            i -= matches;
+            j -= matches;
+            if i == 0 || j == 0 {
+                break;
+            }
+        }
+        let x = blocks[j - 1];
+        let bit = 1u64 << (i - 1 - x.score as usize);
+        let op = if x.p & bit != 0 {
+            i -= 1;
+            vertical
+        } else if x.m & bit != 0 {
+            j -= 1;
+            horizontal
+        } else {
+            i -= 1;
+            j -= 1;
+            Mismatch
+        };
+        left -= 1;
+        out.append_step(first, op)?;
+    }
+    debug_assert_eq!(i + j, left);
+    out.append_run(first, vertical, i)?;
+    out.append_run(first, horizontal, j)?;
+    out.finish_leaf(first, tail)
 }
