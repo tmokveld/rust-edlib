@@ -1,0 +1,11 @@
+get_filename_component(directory "${program}" DIRECTORY)
+get_filename_component(name "${baseline}" NAME)
+set(slot "${directory}/${name}")
+cmake_path(NATIVE_PATH slot NORMALIZE loaded_path)
+
+foreach(library IN ITEMS "${baseline}" "${candidate}")
+    message(STATUS "Running ${program} with ${library}")
+    file(REMOVE "${slot}")
+    file(COPY_FILE "${library}" "${slot}")
+    execute_process(COMMAND "${program}" "${loaded_path}" COMMAND_ERROR_IS_FATAL ANY)
+endforeach()

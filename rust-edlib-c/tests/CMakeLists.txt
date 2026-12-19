@@ -6,6 +6,8 @@ find_package(Threads REQUIRED)
 enable_testing()
 
 option(RUST_EDLIB_SANITIZE "Instrument native consumers with ASan and UBSan" OFF)
+set(RUST_EDLIB_BASELINE_PREFIX "" CACHE PATH "Previous installed ABI 1 SDK for the replacement test")
+
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -54,10 +56,15 @@ target_link_libraries(cxx_static PRIVATE Threads::Threads)
 # Resolve ABI 1 symbols in the already loaded runtime, not a second copy.
 if(WIN32)
     set(runtime rust_edlib_1.dll)
-elseif(APPLE)
-    set(runtime "$<TARGET_FILE_DIR:rust_edlib::rust_edlib>/librust_edlib.1.dylib")
 else()
-    set(runtime "$<TARGET_FILE_DIR:rust_edlib::rust_edlib>/librust_edlib.so.1")
+    if(APPLE)
+        set(soname librust_edlib.1.dylib)
+        set(origin "@loader_path")
+    else()
+        set(soname librust_edlib.so.1)
+        set(origin "$ORIGIN")
+    endif()
+    set(runtime "$<TARGET_FILE_DIR:rust_edlib::rust_edlib>/${soname}")
 endif()
 target_compile_definitions(c_shared PRIVATE "RUST_EDLIB_RUNTIME=\"${runtime}\"")
 target_link_libraries(c_shared PRIVATE ${CMAKE_DL_LIBS})
@@ -67,3 +74,26 @@ get_filename_component(sdk "${rust_edlib_DIR}/../../.." ABSOLUTE)
 foreach(example IN ITEMS alignment incremental search)
     consume(example_${example} rust_edlib::rust_edlib "${sdk}/share/rust_edlib/examples/${example}.c")
 endforeach()
+
+# Build once against the old SDK. Search beside the executable, never in
+# either SDK, so replacing just the runtime exercises the original binary.
+if(RUST_EDLIB_BASELINE_PREFIX)
+    if(WIN32)
+        set(baseline "${RUST_EDLIB_BASELINE_PREFIX}/bin/${runtime}")
+        set(link_library "${RUST_EDLIB_BASELINE_PREFIX}/lib/rust_edlib.lib")
+    else()
+        set(baseline "${RUST_EDLIB_BASELINE_PREFIX}/lib/${soname}")
+        set(link_library "${baseline}")
+    endif()
+    add_executable(abi_v1 v1.c "${RUST_EDLIB_BASELINE_PREFIX}/include/rust_edlib.h")
+    target_include_directories(abi_v1 PRIVATE "${RUST_EDLIB_BASELINE_PREFIX}/include")
+    target_link_libraries(abi_v1 PRIVATE "${link_library}" ${CMAKE_DL_LIBS})
+    set_target_properties(abi_v1 PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v1"
+        BUILD_WITH_INSTALL_RPATH YES INSTALL_RPATH "${origin}")
+    add_test(NAME abi_v1 COMMAND "${CMAKE_COMMAND}"
+        "-Dprogram=$<TARGET_FILE:abi_v1>" "-Dbaseline=${baseline}"
+        "-Dcandidate=$<TARGET_FILE:rust_edlib::rust_edlib>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/replace.cmake")
+    set_tests_properties(abi_v1 PROPERTIES TIMEOUT 30)
+endif()

@@ -93,6 +93,35 @@ jobs:
       - run: cargo build --locked --all-features
       - run: bash tools/differential.sh current neon-native
 
+  revisions:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0 # Resolve the previous stable release from reachable tags.
+          persist-credentials: false
+      - name: Check paired samples and reporting thresholds
+        if: runner.arch == 'X64'
+        run: /usr/bin/python3 -m unittest tools.test_regressions
+      - name: Compare timing and peak heap with the previous release
+        shell: bash
+        run: |
+          /usr/bin/python3 tools/revisions.py results --platform "${{ matrix.runner }}" \
+            | tee regressions.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: regressions-${{ matrix.runner }}
+          path: |
+            results/
+            regressions.md
+          if-no-files-found: error
+
   benchmark:
     runs-on: ubuntu-24.04
     steps:

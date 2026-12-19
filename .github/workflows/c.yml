@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-2025]
+        runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-15-intel, macos-15, windows-2025]
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -93,9 +93,21 @@ jobs:
             test -L 'installed SDK/lib/librust_edlib.dylib'
             otool -D 'installed SDK/lib/librust_edlib.dylib' | grep -Fx '@rpath/librust_edlib.1.dylib'
           fi
-      - name: Run C and C++ consumers against both installed libraries
+      - name: Check out the PR base or the pre-incremental ABI 1 release
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha || 'ac56407c730852f493a2d87ec59fae76a40987e2' }} # v0.10.1
+          path: previous
+          persist-credentials: false
+      - name: Build the baseline SDK on the same system as the candidate
         run: |
-          args=()
+          cmake -S previous/rust-edlib-c -B previous-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX:PATH="$GITHUB_WORKSPACE/previous-sdk"
+          cmake --build previous-build --config Release
+          cmake --install previous-build --config Release
+      - name: Test both installed libraries and replace the runtime under an existing ABI 1 caller
+        run: |
+          args=(-DRUST_EDLIB_BASELINE_PREFIX:PATH="$GITHUB_WORKSPACE/previous-sdk")
           if [[ "$RUNNER_OS" != Windows ]]; then
             export CC=clang CXX=clang++
             args+=(-DRUST_EDLIB_SANITIZE=ON)
@@ -104,19 +116,6 @@ jobs:
             -DCMAKE_PREFIX_PATH:PATH="$GITHUB_WORKSPACE/installed SDK" "${args[@]}"
           cmake --build consumers --config Release
           ctest --test-dir consumers -C Release --output-on-failure
-      - name: Test both installed release libraries with masked x86 features
-        if: runner.os == 'Linux' && runner.arch == 'X64'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
-          # ASan's shadow mapping is incompatible with user-mode emulation.
-          # Rebuild only the consumers, against the same relocated archive.
-          cmake -S rust-edlib-c/tests -B masked -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH:PATH="$GITHUB_WORKSPACE/installed SDK"
-          cmake --build masked --target c_shared c_static
-          for consumer in c_shared c_static; do
-            bash rust-edlib-c/tests/masked-x86.sh "masked/$consumer"
-          done
       - name: Compile the shipped C examples via pkg-config
         if: runner.os != 'Windows'
         run: |
@@ -134,8 +133,74 @@ jobs:
             test "$(./incremental)" = $'ACG: 1 2 2\nACC: 2 1 3\nACGTA: 1 2 0'
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        if: matrix.runner == 'ubuntu-22.04' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         with:
           name: c-sdk-${{ steps.archive.outputs.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
+
+  masked:
+    needs: native
+    # Keep the newer QEMU for AVX2 emulation, but test the actual 22.04 archive.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: c-sdk-x86_64-unknown-linux-gnu
+          path: dist
+      - name: Test both installed release libraries with masked x86 features
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          mkdir sdk
+          tar -xzf dist/*.tar.gz --strip-components=1 -C sdk
+          # ASan's shadow mapping is incompatible with user-mode emulation.
+          cmake -S rust-edlib-c/tests -B masked -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH:PATH="$GITHUB_WORKSPACE/sdk"
+          cmake --build masked --target c_shared c_static
+          for consumer in c_shared c_static; do
+            bash rust-edlib-c/tests/masked-x86.sh "masked/$consumer"
+          done
+
+  asan:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-07-11
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Run the Rust FFI tests under AddressSanitizer
+        run: |
+          RUSTFLAGS=-Zsanitizer=address cargo test --locked --manifest-path rust-edlib-c/Cargo.toml \
+            --target "$(rustc --print host-tuple)" --lib
+      - name: Instrument the Rust SDK and its C and C++ consumers together
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Apple Clang's private ASan ABI differs from Rust's upstream LLVM ABI.
+            brew list --versions llvm >/dev/null || brew install llvm
+            llvm=$(brew --prefix llvm)
+            export PATH="$llvm/bin:$PATH"
+          fi
+          cmake -S rust-edlib-c -B asan-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX:PATH="$GITHUB_WORKSPACE/asan-sdk"
+          # Use one Clang ASan runtime for the executable and both Rust libraries.
+          flags="-Zsanitizer=address -Zexternal-clangrt -Clinker=clang"
+          RUSTFLAGS="$flags -Cdefault-linker-libraries=yes -Clink-arg=-fsanitize=address" \
+            cmake --build asan-build --config Release
+          cmake --install asan-build --config Release
+          cmake -S rust-edlib-c/tests -B asan-consumers -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH:PATH="$GITHUB_WORKSPACE/asan-sdk" -DRUST_EDLIB_SANITIZE=ON
+          cmake --build asan-consumers --config Release
+          ctest --test-dir asan-consumers -C Release --output-on-failure

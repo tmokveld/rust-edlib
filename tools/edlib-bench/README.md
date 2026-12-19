@@ -43,6 +43,32 @@ the table records the resolved commit and adds `Baseline ns/call` and
 [CI workflow on GitHub Actions](https://github.com/tmokveld/rust-edlib/actions/workflows/ci.yml)
 publishes this table under **Release benchmark** in the run summary.
 
+## Previous-release regressions
+
+On pull requests and pushes to the main branches, CI also compares automatic
+SIMD dispatch on Linux x86-64 and ARM64. This is separate from the historical
+Criterion baseline. It selects the highest stable `vX.Y.Z` tag in the checkout's
+history below the version in `Cargo.toml` and checks the tagged manifest.
+To reproduce the comparison with Python 3.11+ and a full checkout with tags:
+
+```sh
+python3 tools/revisions.py target/revisions
+```
+
+Use a new output directory. Add `--smoke` for smaller fixtures. Both builds
+run the same default, width, search and incremental controls on one host.
+Source 1 is the release; source 2 is the working tree. The starting order
+alternates across nine paired timing rounds. Peak live heap is measured
+separately, without instrumentation in the timed builds.
+
+The job summary flags increases in median time of at least 15% and 500 ns
+that exceed three times the larger median absolute deviation and occur in
+at least seven paired rounds. Peak heap must grow by at least 20% and 16 KiB
+(16 KiB from zero). These signals don't fail CI. Missing measurements or
+disagreements in the results checked by the controls do. Download the
+`regressions-<runner>` artifact for the raw TSVs, build logs, CPU, compiler
+and revisions.
+
 ## Native Criterion output
 
 For native Criterion output or HTML reports without a Git comparison, invoke

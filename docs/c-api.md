@@ -14,6 +14,8 @@ Download `SHA256SUMS` and one `rust-edlib-c-<version>-<target>.tar.gz` from the 
 | macOS Intel | `x86_64-apple-darwin` | `lib/librust_edlib.1.dylib` |
 | Windows x64, MSVC | `x86_64-pc-windows-msvc` | `bin/rust_edlib_1.dll` |
 
+CI builds both Linux SDKs on Ubuntu 22.04 and tests the extracted archives there. For older glibc systems, build the SDK locally.
+
 On macOS or Linux, substitute your archive name. Keep the symlinks when extracting. For a local build, skip extraction and set `sdk` to your installation prefix.
 
 ```sh
@@ -182,4 +184,6 @@ cmake --build rust-edlib-c/target/consumers --config Release
 ctest --test-dir rust-edlib-c/target/consumers -C Release --output-on-failure
 ```
 
-Use `-DRUST_EDLIB_SANITIZE=ON` when configuring the consumers to run them under AddressSanitizer and UndefinedBehaviorSanitizer with Clang or GCC. Use the CMake install rather than raw Cargo output for versioned loader names, system link flags and relocatable metadata.
+To check a shared library upgrade, add `-DRUST_EDLIB_BASELINE_PREFIX:PATH=/path/to/older/sdk` when configuring the consumers. CTest links an application against the older SDK and runs it twice, replacing only the shared library for the second run. Use installed SDKs rather than raw Cargo output for versioned loader names, system link flags and relocatable metadata.
+
+`-DRUST_EDLIB_SANITIZE=ON` instruments the C and C++ consumers with AddressSanitizer and UndefinedBehaviorSanitizer under Clang or GCC. The [C ABI workflow](../.github/workflows/c.yml) also runs the Rust FFI tests and builds a separate AddressSanitizer-instrumented SDK on Linux x86-64 and macOS ARM64. The release archives contain the ordinary optimized libraries.
