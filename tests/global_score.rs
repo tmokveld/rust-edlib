@@ -313,6 +313,108 @@ fn trimmed_global_scores_keep_the_ordered_gap_lower_bound() {
 }
 
 #[test]
+fn tight_prefix_certificates_distinguish_misses_from_late_conflicts() {
+    for n in [255, 256, 257, 513] {
+        let mut a = vec![0; n];
+        let mut b = a.clone();
+        for i in 0..32 {
+            b[i * (n - 1) / 31] = 255;
+        }
+        for conflict in [false, true] {
+            if conflict {
+                // The last mismatch cancels a surplus. A disjoint prefix
+                // can rule out 30, but not establish the cost of the rest.
+                a[n - 1] = 255;
+                b[n - 1] = 0;
+            }
+            let d = scalar(&a, &b);
+            check(&a, &b, d);
+            let probe = GlobalProbe::new(&a, &b);
+            assert_eq!(probe.diagonal_score(), (!conflict).then_some(d));
+            for k in [1, 30, 31, 32, 33] {
+                let expected = Ok((d <= k).then_some(d));
+                assert_eq!(distance_at_most(&a, &b, k), expected);
+                assert_eq!(probe.distance_at_most(k), expected);
+                assert_eq!(distance_with_hint(&a, &b, k), Ok(d));
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_cost_gaps_can_extend_past_a_substitution_anchor() {
+    for runs in [55, 56, 57, 64, 65, 130] {
+        let a: Vec<_> = (0..runs).flat_map(|i| [i % 2; 20]).collect();
+        for shift in [1, 2, 7, 8, 9] {
+            let mut b = a.clone();
+            b.rotate_left(shift);
+            check(&a, &b, 2 * shift);
+            assert_eq!(distance_at_most(&a, &b, 57), Ok(Some(2 * shift)));
+        }
+    }
+}
+
+#[test]
+fn repeated_anchors_can_overprice_a_shift_even_in_a_tiny_band() {
+    // A marker can be replaced and recreated every 64 bytes, but moving
+    // the whole pattern beats that script. Never return the script itself.
+    for blocks in [28, 29, 33, 65] {
+        let mut a: Vec<_> = (0..blocks * 64).map(|i| (i % 4) as u8).collect();
+        for marker in a.iter_mut().step_by(64) {
+            *marker = 255;
+        }
+        let mut b = a.clone();
+        b.rotate_left(12);
+        let d = scalar(&a, &b);
+        check(&a, &b, d);
+        for k in [31, 32, 55, 56, 57, 111, 112, 113, 511, 512, 513, 1024] {
+            assert_eq!(distance_at_most(&a, &b, k), Ok((d <= k).then_some(d)));
+            assert_eq!(distance_with_hint(&a, &b, k), Ok(d));
+        }
+    }
+}
+
+#[test]
+fn sparse_and_clustered_scripts_agree_with_scalar_across_lookahead_edges() {
+    let mut rng = common::Rng::new(common::SEED);
+    for n in [65, 128, 257, 512, 1023] {
+        for burst in [7, 8, 9, 15, 16, 17] {
+            let a = rng.bytes(n);
+            let mut b = a.clone();
+            b[0] ^= 1;
+            b[n - 1] ^= 1;
+            for _ in 0..n / 32 {
+                b[rng.next() as usize % n] ^= 255;
+            }
+            b.splice(n / 2..n / 2, rng.bytes(burst));
+            let d = scalar(&a, &b);
+            check(&a, &b, d);
+            for k in [55, 56, 57, 2 * d - 1, 2 * d, 2 * d + 1] {
+                assert_eq!(distance_at_most(&a, &b, k), Ok((d <= k).then_some(d)));
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_small_hints_and_loose_ceilings_keep_the_inclusive_optimum() {
+    for n in [4095, 4096, 4097] {
+        let a = vec![0; n];
+        for d in [55, 56, 57, 63, 64, 65, 129] {
+            // No ends trim. Every 255 costs one, including the insertion.
+            let mut b = vec![0; n + 1];
+            for i in 0..d {
+                b[i * n / (d - 1)] = 255;
+            }
+            check(&a, &b, d);
+            for k in [56, 57, 2 * d - 1, 2 * d, 2 * d + 1, 511, 512, 513] {
+                assert_eq!(distance_at_most(&a, &b, k), Ok((d <= k).then_some(d)));
+            }
+        }
+    }
+}
+
+#[test]
 fn disjoint_mismatch_proof_gives_exact_scores_but_overlap_is_inconclusive() {
     let mut query = [b'x'; 384];
     query[128..192].fill(b'y');

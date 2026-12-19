@@ -19,6 +19,9 @@ mod incremental;
 #[cfg(any(edlib_neon_panel, edlib_simd))]
 #[path = "controls/neon.rs"]
 mod neon;
+#[cfg(edlib_schedule_panel)]
+#[path = "controls/schedule.rs"]
+mod schedule;
 
 #[cfg(edlib_heap)]
 mod heap {
@@ -1867,6 +1870,8 @@ fn main() {
         "trace" => return traceback(),
         "history" => return history(smoke),
         "regressions" => return regressions(smoke),
+        #[cfg(edlib_schedule_panel)]
+        "schedule" => return schedule::run(smoke, &filter),
         "width" => return width(smoke, &filter),
         #[cfg(edlib_simd)]
         "simd" => return simd::run(smoke, &filter),

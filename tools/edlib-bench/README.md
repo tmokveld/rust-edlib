@@ -156,6 +156,18 @@ infix scoring for 1, 8, 64 and 1,024 distinct targets per query, including
 preparation and destruction once per batch. Times and allocations are per
 target. Peak bytes include the prepared masks; work counts are per batch.
 
+### Global score scheduling
+
+Use `--panel schedule` for score-only comparisons of the same input under
+different cutoffs and estimates. `--filter` selects substrings of fixture
+names: `ref-` for the 67 comparison rows, `band-` for planted scores across
+scheduling boundaries, `dna-` for seeded mixed edits and `trap-` for
+adversarial inputs. `--smoke` limits the seeded sweep to seed 3 through
+10,000 bytes. `probe` includes constructing a `GlobalProbe`; `low`, `slide`,
+`accurate` and `high` use hints 0, 56, the optimum and `usize::MAX`.
+See the [scheduling report](SCHEDULING.md) for the controls, results and
+reproduction commands.
+
 ### Incremental global scoring
 
 Run the same Rust-only workload with the portable library, individual native

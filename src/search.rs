@@ -95,16 +95,29 @@ impl Budget {
     /// storage. Reuse the same profile and block buffer on a miss. In
     /// particular, a failed pilot never rejects the caller's hard cutoff.
     pub fn score_global(
-        self,
+        mut self,
         profile: &Profile,
         target: Sequence<'_>,
         hint: Option<usize>,
+        script: Option<usize>,
     ) -> Result<Option<usize>, AlignError> {
+        // A feasible script can shrink the final bounded pass without
+        // disabling a cheaper pilot selected for the original request.
+        // Unbounded searches still widen towards the proven upper bound.
+        let requested = self.cutoff.or(hint);
+        if let Some(cost) = script {
+            if self.cutoff.is_some() {
+                self.cutoff = Some(cost);
+            } else {
+                self.upper = cost;
+            }
+        }
         let mut blocks = profile.scratch()?;
         let mut pass =
             |k, reached: &mut usize| distance_trial(profile, target, k, &mut blocks, reached);
-        if let Some(requested) = self.cutoff.or(hint)
+        if let Some(requested) = requested
             && let Some(k) = self.pilot(profile, target, requested.min(self.upper))
+            && k < self.ceiling()
             && let Some(score) = attempt!(k, pass(k, &mut 0))
         {
             return Ok(Some(score));

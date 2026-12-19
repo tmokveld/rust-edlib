@@ -22,7 +22,7 @@ impl<'a> GlobalProbe<'a> {
         let core = Core::new(query, target);
         Self {
             core,
-            diagonal: certified_diagonal::<true>(core.query, core.target),
+            diagonal: certified_diagonal::<true, false>(core.query, core.target, usize::MAX),
         }
     }
 
@@ -101,7 +101,7 @@ pub(super) fn score_with_equalities(
     }
     let (short, long) = shorter_first(query, target);
     let (profile, text) = Profile::global_pair(Sequence::new(short), Sequence::new(long), pairs)?;
-    budget.score_global(&profile, text, None)
+    budget.score_global(&profile, text, None, None)
 }
 
 pub(super) fn align_runs(
@@ -138,10 +138,7 @@ impl<'a> Core<'a> {
         }
     }
 
-    fn distance<const AUTO_PROBE: bool>(
-        self,
-        mut hint: Option<usize>,
-    ) -> Result<usize, AlignError> {
+    fn distance<const AUTO_PROBE: bool>(self, hint: Option<usize>) -> Result<usize, AlignError> {
         let (short, long) = shorter_first(self.query, self.target);
         match short.len() {
             0 => return Ok(long.len()),
@@ -149,40 +146,17 @@ impl<'a> Core<'a> {
             _ => {}
         }
 
-        let mut budget = Budget::global(short.len(), long.len(), None);
-        let first = budget.global_start(hint);
-        if AUTO_PROBE {
-            if let Some(diagonal) = self.maybe_diagonal::<false>(first) {
-                return Ok(diagonal.score);
-            }
+        let budget = Budget::global(short.len(), long.len(), None);
+        if let Some(d) =
+            self.checked_diagonal::<AUTO_PROBE>(budget.global_start(hint), usize::MAX)?
+        {
+            return Ok(d);
         }
-        check_lengths(short.len(), long.len())?;
         if short.len() <= word::WIDTH {
             return Ok(word::short(short, long));
         }
-        if embedded(short, long) {
-            return Ok(budget.lower);
-        }
-        // Reserve speculative sliding for small estimates. An ordinary
-        // search just outside this band would otherwise scan twice.
-        if first <= word::BAND {
-            if let Some(d) = attempt!(word::BAND, word::sliding(short, long, word::BAND)) {
-                return Ok(d);
-            }
-            // The sliding pass ruled out the entire small band. Resume at
-            // the ordinary seed, with the same retry policy as an unhinted call.
-            hint = None;
-        }
-        if let Some(cost) = sparse_bound(short, long) {
-            if cost == budget.lower {
-                return Ok(cost);
-            }
-            budget.upper = cost;
-        }
-        let profile = Profile::new(Sequence::new(short), &[])?;
-        Ok(budget
-            .score_global(&profile, Sequence::new(long), hint)?
-            .expect("the maximum bound admits every global alignment"))
+        Ok(long_score(short, long, budget, hint)?
+            .expect("the maximum bound admits every alignment"))
     }
 
     fn bounded<const AUTO_PROBE: bool>(self, k: usize) -> Result<Option<usize>, AlignError> {
@@ -210,23 +184,40 @@ impl<'a> Core<'a> {
                 (gap != 0 && subsequence_blocks(short, long, |_, _| {}).is_some()).then_some(gap),
             );
         }
-        if AUTO_PROBE {
-            if let Some(diagonal) = self.maybe_diagonal::<false>(k) {
-                return Ok((diagonal.score <= k).then_some(diagonal.score));
-            }
+        if let Some(d) = self.checked_diagonal::<AUTO_PROBE>(k, k)? {
+            return Ok((d <= k).then_some(d));
         }
-        check_lengths(short.len(), long.len())?;
         if short.len() <= word::WIDTH {
             return Ok(word::short_at_most(short, long, k));
         }
         if k <= word::BAND {
             return Ok(attempt!(k, word::sliding(short, long, k)));
         }
-        if embedded(short, long) {
-            return Ok(Some(gap));
+        long_score(short, long, budget, None)
+    }
+
+    // A hint selects the traversal, never the point at which we can reject.
+    // Preserve the old dimension check: only a complete certificate at the
+    // original threshold may bypass an otherwise unrepresentable band.
+    fn checked_diagonal<const AUTO_PROBE: bool>(
+        self,
+        first: usize,
+        cutoff: usize,
+    ) -> Result<Option<usize>, AlignError> {
+        let checked = check_lengths(self.query.len(), self.target.len());
+        if AUTO_PROBE && self.query.len() >= 256 {
+            let proof = if first < 32 {
+                checked?;
+                certified_diagonal::<false, true>(self.query, self.target, cutoff)
+            } else {
+                let limit = if checked.is_ok() { cutoff } else { usize::MAX };
+                certified_diagonal::<false, false>(self.query, self.target, limit)
+            };
+            if let Some(diagonal) = proof {
+                return Ok(Some(diagonal.score));
+            }
         }
-        let profile = Profile::new(Sequence::new(short), &[])?;
-        budget.score_global(&profile, Sequence::new(long), None)
+        checked.map(|()| None)
     }
 
     fn align_runs<const AUTO_PROBE: bool>(
@@ -276,10 +267,13 @@ impl<'a> Core<'a> {
             }
             // A failed embedding only rules out the gap, not a higher cutoff.
         }
-        if AUTO_PROBE {
-            if let Some(diagonal) = self.maybe_diagonal::<true>(budget.ceiling()) {
-                return self.finish_diagonal(diagonal, limit);
-            }
+        if AUTO_PROBE
+            && m >= 256
+            && budget.ceiling() >= 32
+            && let Some(diagonal) =
+                certified_diagonal::<true, false>(self.query, self.target, usize::MAX)
+        {
+            return self.finish_diagonal(diagonal, limit);
         }
         check_lengths(m, n)?;
         let Some((score, mut runs)) =
@@ -289,15 +283,6 @@ impl<'a> Core<'a> {
         };
         runs.append_run(0, EditOperation::Match, self.suffix)?;
         Ok(Some(self.result(score, runs)))
-    }
-
-    fn maybe_diagonal<const COUNT_RUNS: bool>(self, budget: usize) -> Option<Diagonal> {
-        // Avoid a whole-input scan on a short core or for a tight search.
-        if self.query.len() >= 256 && budget >= 32 {
-            certified_diagonal::<COUNT_RUNS>(self.query, self.target)
-        } else {
-            None
-        }
     }
 
     fn finish_diagonal(
@@ -408,7 +393,13 @@ struct Diagonal {
     groups: usize,
 }
 
-fn certified_diagonal<const COUNT_RUNS: bool>(query: &[u8], target: &[u8]) -> Option<Diagonal> {
+// Certify min(distance, cutoff + 1). Probes and traces always request the
+// complete certificate; only bounded scores can stop with a proven miss.
+fn certified_diagonal<const COUNT_RUNS: bool, const SPARSE: bool>(
+    query: &[u8],
+    target: &[u8],
+    cutoff: usize,
+) -> Option<Diagonal> {
     if query.len() != target.len() {
         return None;
     }
@@ -417,7 +408,8 @@ fn certified_diagonal<const COUNT_RUNS: bool>(query: &[u8], target: &[u8]) -> Op
     // one surplus byte, and the diagonal changes exactly that many bytes.
     let (mut from, mut to) = ([0u64; 4], [0u64; 4]);
     let (mut score, mut groups, mut previous_end) = (0, 0, 0);
-    for (i, (&x, &y)) in query.iter().zip(target).enumerate() {
+    let mut bytes = query.iter().zip(target).enumerate();
+    while let Some((i, (&x, &y))) = bytes.next() {
         if x == y {
             continue;
         }
@@ -433,26 +425,73 @@ fn certified_diagonal<const COUNT_RUNS: bool>(query: &[u8], target: &[u8]) -> Op
             previous_end = i + 1;
         }
         score += 1;
+        // Equal-length prefix distances cannot decrease along the diagonal:
+        // the two off-diagonal predecessors cost at least D[i,i] - 1, and
+        // taking either adds one. The prefix alone can therefore rule out k.
+        if score > cutoff {
+            break;
+        }
+        if SPARSE {
+            // A late conflict must not add a bytewise scan of long equal runs.
+            let matches = common_end::<false>(&query[i + 1..], &target[i + 1..]);
+            if matches != 0 {
+                bytes.nth(matches - 1);
+            }
+        }
     }
     Some(Diagonal { score, groups })
+}
+
+// Literal multiword cores only. A restrictive cutoff through BAND has
+// already used sliding directly; a small hint can try it before any script.
+fn long_score(
+    short: &[u8],
+    long: &[u8],
+    budget: Budget,
+    mut hint: Option<usize>,
+) -> Result<Option<usize>, AlignError> {
+    if embedded(short, long) {
+        return Ok(Some(budget.lower));
+    }
+    if hint.is_some_and(|h| h.max(budget.lower) <= word::BAND) {
+        if let Some(d) = attempt!(word::BAND, word::sliding(short, long, word::BAND)) {
+            return Ok(Some(d));
+        }
+        hint = None;
+    }
+    let script = sparse_bound(short, long, budget.cutoff);
+    if let Some(cost) = script {
+        if cost == budget.lower {
+            return Ok(Some(cost));
+        }
+        if cost <= word::BAND {
+            // A feasible script guarantees the sliding pass will finish.
+            // Its score, not the script cost, is the optimum.
+            return Ok(attempt!(cost, word::sliding(short, long, cost)));
+        }
+    }
+    let profile = Profile::new(Sequence::new(short), &[])?;
+    budget.score_global(&profile, Sequence::new(long), hint, script)
 }
 
 // Build a feasible script across the *whole* trimmed core instead of
 // extrapolating a burst or a quiet stretch. Skip equal runs and reconnect
 // across short edits. False anchors can make the script dearer, never cheaper
 // than the optimum. Dense or unrecognizable inputs keep the normal schedule.
-fn sparse_bound(mut a: &[u8], mut b: &[u8]) -> Option<usize> {
+fn sparse_bound(mut a: &[u8], mut b: &[u8], cutoff: Option<usize>) -> Option<usize> {
     const ANCHOR: usize = 4;
-    const LOOKAHEAD: usize = 16;
-    let limit = a.len() / 16;
-    if a.len() < 4096 || b.len() - a.len() > limit {
+    // For bounded searches, aim to save at least half the band or avoid
+    // the profile altogether. Stop paying for anchors once neither is likely.
+    let ceiling = cutoff.map_or(usize::MAX, |k| (k / 2).max(word::BAND));
+    let n = a.len();
+    let limit = (n / 16).min(ceiling);
+    if b.len() - n > limit {
         return None;
     }
 
-    // Visit anchors in increasing order of the longer skip. Prefer a
-    // substitution to a change of diagonal when the skips are tied.
-    fn reconnect(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
-        for i in 1..=LOOKAHEAD {
+    // Visit anchors in increasing order of the longer skip, diagonal first.
+    fn reconnect(a: &[u8], b: &[u8], lookahead: usize) -> Option<(usize, usize)> {
+        for i in 1..=lookahead {
             let x = a.get(i..)?.first_chunk::<ANCHOR>()?;
             let y = b.get(i..)?.first_chunk::<ANCHOR>()?;
             if x == y {
@@ -470,21 +509,37 @@ fn sparse_bound(mut a: &[u8], mut b: &[u8]) -> Option<usize> {
         None
     }
 
+    // Reconnecting costs quadratic work in the lookahead. Only a long
+    // unbounded search justifies the full window and riding out a dense
+    // prefix. Otherwise allow one window of headroom over the rate needed
+    // to fit the script. limit >= 4 here, and cost * stride <= n in the loop.
+    let cheap = n < 4096 || cutoff.is_some();
+    let lookahead = if cheap { 8 } else { 16 };
+    let stride = n / limit;
     let mut cost = 0;
-    while cost <= limit {
-        let Some((i, j)) = reconnect(a, b) else {
+    while cost <= limit && (!cheap || cost.saturating_sub(lookahead) * stride <= n - a.len()) {
+        let Some((mut i, mut j)) = reconnect(a, b, lookahead) else {
             let tail = a.len().max(b.len());
-            return (tail <= LOOKAHEAD + ANCHOR).then_some(cost + tail);
+            return (tail <= lookahead + ANCHOR && cost + tail <= ceiling).then_some(cost + tail);
         };
         // Pair the skipped bytes on the diagonal and insert/delete the
         // remainder. Don't charge an entire cluster for two nearby edits.
         let changed = a[..i].iter().zip(&b[..j]).filter(|(x, y)| x != y).count();
         cost += changed + i.abs_diff(j);
-        a = &a[i + ANCHOR..];
-        b = &b[j + ANCHOR..];
-        let matched = common_end::<false>(a, b);
-        a = &a[matched..];
-        b = &b[matched..];
+        let mut matched = ANCHOR + common_end::<false>(&a[i + ANCHOR..], &b[j + ANCHOR..]);
+        if i == j && changed == i {
+            // A run of substitutions ties a single gap of the same length.
+            // Since a[0] != b[0] and a[i] == b[i], at most one shift can
+            // start a match. Only switch if it consumes at least as much
+            // on both sides, so both scans amortize over the chosen run.
+            let (x, y) = if a[0] == b[i] { (0, i) } else { (i, 0) };
+            let shifted = common_end::<false>(&a[x..], &b[y..]);
+            if shifted >= matched + i {
+                (i, j, matched) = (x, y, shifted);
+            }
+        }
+        a = &a[i + matched..];
+        b = &b[j + matched..];
     }
     None
 }
