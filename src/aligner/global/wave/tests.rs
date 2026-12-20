@@ -107,3 +107,41 @@ fn a_wide_displacement_forecast_stops_after_a_single_failed_trial() {
         );
     }
 }
+
+#[test]
+fn a_single_gap_can_tighten_myers_or_close_the_last_stack_layer() {
+    let n = 16384;
+    let gap = 768;
+    let mut seed = 0xbcde_3412_7839_ada7u64;
+    let q: Vec<_> = (0..n)
+        .map(|_| {
+            seed ^= seed << 7;
+            seed ^= seed >> 17;
+            seed ^= seed << 39;
+            (seed >> 28) as u8 & 1
+        })
+        .collect();
+    // Every new 255 needs its own edit. A burst makes poor progress in
+    // the pilot, so pass the feasible price on without a full stack trial.
+    let mut t = q.clone();
+    t[..STACK_SLACK - 1].fill(255);
+    t[n - 1] = 255;
+    t.splice(n / 2..n / 2, std::iter::repeat_n(255, gap));
+    let d = gap + STACK_SLACK;
+    let b = search(&q, &t, t.len()).unwrap();
+    assert_eq!(b.lower, gap + 9);
+    assert_eq!(b.upper, d);
+    assert_eq!(crate::distance(&q, &t), Ok(d));
+
+    // Distributed changes let the pilot advance. A second trial can
+    // prove the script optimal even one edit beyond the stack limit.
+    let mut t = q.clone();
+    for i in 0..=STACK_SLACK {
+        t[i * (n - 1) / STACK_SLACK] = 255;
+    }
+    t.splice(n / 2..n / 2, std::iter::repeat_n(255, gap));
+    let b = search(&q, &t, t.len()).unwrap();
+    assert_eq!((b.lower, b.upper), (d + 1, d + 1));
+    assert_eq!(crate::distance_at_most(&q, &t, d), Ok(None));
+    assert_eq!(crate::distance_at_most(&q, &t, d + 1), Ok(Some(d + 1)));
+}

@@ -79,9 +79,17 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
             debug_assert!((before.lower..cap).contains(&cost));
             before.upper = cost;
             stop = cost - gap;
-            if cost == before.lower || stop > limit {
+            // An excess of len / 512 spends roughly a quarter of a
+            // pruned Myers pass's word count on scalar reaches. Above
+            // that, require the same progress as the forecast below
+            // (8 * 1.5 / 192 = 1/16). A dense prefix can make each
+            // displaced reach more expensive than a whole word.
+            if cost == before.lower || stop > limit + 1 || (stop > sparse / 8 && done < len / 16) {
                 return Some(before);
             }
+            // At cost = gap + limit + 1 a miss through the stack
+            // limit proves that the one-gap script itself is optimal.
+            stop = stop.min(limit);
         }
     }
     if stop > limit && gap == 0 && len >= 16384 {
