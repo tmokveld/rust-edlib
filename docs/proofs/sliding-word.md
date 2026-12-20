@@ -6,6 +6,15 @@ A word of 64 **differences** represents 65 row values once its top
 value is known. This distinction lets a long literal global score move
 its query window even at an inclusive cutoff of 63.
 
+Myers's [bit-vector algorithm](https://doi.org/10.1145/316542.316550)
+updates many dynamic programming cells using differences represented
+as bits. [Edlib](https://doi.org/10.1093/bioinformatics/btw753) applies
+banded bit-vector search to global and other alignment modes. The issue
+here is how to retain the relevant rows while *moving* one word. A
+fixed stride of eight leaves too little overlap as the required
+displacement approaches 64. The global endpoints tell us when a
+smaller stride is sufficient.
+
 ## One column
 
 Normalize a cell by subtracting its northwest value. Let `v` be the
@@ -117,9 +126,42 @@ earliest viable row is 1. A slide by eight could lose it. A slide
 by one preserves it and still makes progress.
 
 [`scan`](../../src/word.rs) uses a fixed 256-word literal profile
-and constant column state. Score-only calls permit the smaller
+(2,048 bytes), plus constant column state. It reads each target column
+once and changes each query position in the circular profile at most
+twice, once on entry and once on exit. Thus time is linear in the
+combined lengths. Near price 63 more columns require a slide, a change
+of the top score and an early rejection check.
+
+[`long_score`](../../src/aligner/global.rs) uses the scanner when the
+trimmed shorter input exceeds 64 bytes and the remaining ceiling is
+at most 63. Inputs of 64 bytes or fewer already fit in a fixed word.
+At price 64 the formula for a slide can give a stride of zero. Higher
+ceilings retain the other complete solvers, including multiword SIMD
+when available. Score-only calls permit the smaller
 strides through 63. Hints and narrow path recovery keep their existing
 56-price limit and eight-row stride except at the last slide.
 [Tests](../../src/aligner/global/tests.rs) compare the one- through
 seven-row cases with scalar dynamic programming and exercise the
 extreme diagonals.
+
+## Measurements at the word boundary
+
+The change from `614b60d8` to `0091edd2` extends the score scanner
+through price 63. The [paired calls](measurements.md) used 542
+requests through price 192, varying alphabet, distance, displacement
+and bound. Dense misses and late clusters extend the short length to
+65,537. The following 97 requests had an inclusive cutoff from 57
+through 63. Ratios include dispatch and the cost of fallbacks.
+
+| Host and build | Faster / slower | Median | Sum | P95 | Worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| EPYC 7763 portable | 97 / 0 | 0.3654 | 0.5316 | 0.9808 | 0.991 |
+| EPYC 9V74 SIMD | 83 / 14 | 0.5056 | 0.7160 | 1.101 | 1.158 |
+
+The number of these calls allocating heap storage fell from 81 to zero
+on both builds. The largest additional live allocation fell from 68,640
+bytes to zero. The worst SIMD ratio was a miss on two different
+4,097-byte inputs. Across all 542 requests the
+summed ratios were 0.9068 and 0.9609. On the original 448 requests
+they were 1.006 and 1.009. Reducing work at the word boundary does
+not imply an improvement on an unrelated mix of cutoffs.

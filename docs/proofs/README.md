@@ -17,6 +17,11 @@ machine-checked correctness of the Rust code.
 | How can one 64-bit word cover a long input at limit 63? | [Sliding Myers](sliding-word.md) | [Single-word passes](../../src/word.rs) |
 | Why can a proposed partition or a restricted search certify the full answer? | [Partitions and corridors](partitions.md) | [Certified searches](../../src/certified.rs) |
 
+[Measurements](measurements.md) compare these choices with the public
+score API in 0.12.0. The examples in each note compare smaller changes
+in isolation. A speedup for one kind of input need not justify trying
+that shortcut on every call.
+
 ## One specification
 
 Write `Q[:i]` and `T[:j]` for prefixes of lengths `i` and `j`.
@@ -31,6 +36,8 @@ D(i,j) = min(D(i-1,j)   + 1,                     delete a query byte
              D(i-1,j-1) + [Q[i-1] != T[j-1]])    match or substitute
 ```
 
+This is the unit-cost recurrence studied by Wagner and Fischer in
+[The String-to-String Correction Problem](https://doi.org/10.1145/321796.321811).
 Brackets denote 0 or 1. Empty inputs follow from the boundaries. For
 literal global scores we may exchange the strings and exchange insertions
 with deletions. Use `m = |Q| ≤ n = |T|` and `g = n − m` after that exchange.
@@ -53,6 +60,25 @@ a common suffix. Reversing a script also proves cancellation of a common
 prefix. [Core::new](../../src/aligner/global.rs) trims the prefix before
 testing the suffix, so the trimmed ranges never overlap. A path returned
 for the core can be framed with those literal matches.
+
+## Which question should the solver ask first?
+
+Consider a long query and a target containing 1,000 extra bytes. The
+answer might be 1,000, or it might be much larger. If the caller asks
+whether 1,000 is enough, a subsequence test settles it. At 1,003 the
+[wavefront](narrow-wavefront.md) can bound the search by four entries
+per price layer. If a pilot ends at 1,003 and the caller allows 1,500,
+the search can use the new lower bound of 1,004 **only if the pilot
+misses**. The bytes left on the final diagonal may also provide a
+better upper bound. A subsequent Myers search starts with these prices
+and its own state.
+
+This illustrates the separation in [global dispatch](../../src/aligner/global.rs)
+between a caller's cutoff, the price of a feasible script, and a trial
+budget. [Search scheduling](../../src/search.rs) may choose any order of
+complete attempts consistent with the proved bounds. Short inputs, narrow
+cutoffs and long inputs with evidence of a good partition benefit from
+different representations of the same recurrence.
 
 ## What the caller can rely on
 

@@ -21,7 +21,16 @@ and public interfaces. The new score shortcuts use literal equality.
 Custom equalities and calls that need an edit path retain their own
 search and recovery rules.
 
-### Where the algorithms come from
+### Measured effects
+
+On 448 global score requests the ratio of summed times to 0.12.0
+was 0.388 for the portable build on an EPYC 9V45 and 0.398 for
+runtime SIMD on an EPYC 9V74. A second trial can still be expensive.
+In a separate panel of split insertions one SIMD request took 3.47
+times as long. The [measurements](docs/proofs/measurements.md)
+include the request counts, memory effects and backend usage.
+
+### Relationship to Rattle and AnTT
 
 The wavefront bounds, low-excess searches and sliding-word work draw
 on algorithms studied and checked in Rattle using AnTT. The relationship
