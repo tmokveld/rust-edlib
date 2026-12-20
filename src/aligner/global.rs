@@ -324,13 +324,7 @@ impl<'a> Core<'a> {
         // Many small verifications can share one partition. Don't repeat a
         // speculative tail classification in every local problem.
         if AUTO_PROBE && short.len() >= 256 && (gap == 0 || standalone && gap < short.len()) {
-            if first < 32 || gap != 0 {
-                checked?;
-            }
-            let limit = if checked.is_ok() { cutoff } else { usize::MAX };
-            if let Some(diagonal) = certified_diagonal::<false>(short, long, limit) {
-                return Ok(Some(diagonal.score));
-            }
+            return score_diagonal(short, long, first, cutoff, checked);
         }
         checked.map(|()| None)
     }
@@ -559,6 +553,27 @@ impl<'a> Core<'a> {
 struct Diagonal {
     score: usize,
     groups: usize,
+}
+
+// The original full proof is available on equal lengths even when
+// padded band arithmetic cannot fit. This exception must not admit a
+// prefix miss, an unmatched tail or a proof ignoring the first tag.
+fn score_diagonal(
+    q: &[u8],
+    t: &[u8],
+    first: usize,
+    cutoff: usize,
+    checked: Result<(), AlignError>,
+) -> Result<Option<usize>, AlignError> {
+    match checked {
+        Ok(()) => Ok(certified_diagonal::<false>(q, t, cutoff).map(|hit| hit.score)),
+        Err(error) if first >= 32 && q.len() == t.len() => {
+            certified_diagonal::<true>(q, t, usize::MAX)
+                .map(|hit| Some(hit.score))
+                .ok_or(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 // Certify an exact diagonal script or return cutoff+1 on a proven prefix

@@ -168,3 +168,43 @@ fn only_one_end_of_an_equal_length_proof_can_ignore_its_tags() {
     assert_eq!(scalar(b"aab", b"baaa"), 2);
     assert!(certified_diagonal::<false>(b"aab", b"baaa", 2).is_none());
 }
+
+#[test]
+fn only_the_original_complete_proof_can_bypass_a_dimension_error() {
+    // Exercise the 32-bit and 64-bit guard without allocating huge slices.
+    let n = isize::MAX as usize / 3 + 1;
+    let rejected = check_lengths(n, n);
+    assert_eq!(rejected, Err(AlignError::InputTooLong));
+    let mut q = [0; 256];
+    let mut t = [255; 256];
+    for k in [31, 32, 56, 57, 63, 64, usize::MAX] {
+        let result = score_diagonal(&q, &t, k, k, rejected);
+        if k >= 32 {
+            assert_eq!(result, Ok(Some(256)));
+        } else {
+            assert_eq!(result, Err(AlignError::InputTooLong));
+        }
+        assert_eq!(
+            score_diagonal(&q, &[255; 257], k, k, rejected),
+            Err(AlignError::InputTooLong)
+        );
+    }
+    // The new proof succeeds only after omitting the first pair.
+    q[0] = 255;
+    t[0] = 0;
+    assert_eq!(score_diagonal(&q, &t, 32, 32, Ok(())), Ok(Some(33)));
+    assert_eq!(
+        score_diagonal(&q, &t, 32, 32, rejected),
+        Err(AlignError::InputTooLong)
+    );
+    // A late conflict also defeats a complete proof despite a cheap miss.
+    q[0] = 0;
+    t[0] = 255;
+    q[255] = 255;
+    t[255] = 0;
+    assert_eq!(score_diagonal(&q, &t, 63, 63, Ok(())), Ok(Some(64)));
+    assert_eq!(
+        score_diagonal(&q, &t, 63, 63, rejected),
+        Err(AlignError::InputTooLong)
+    );
+}
