@@ -384,9 +384,15 @@ fn replace_left_boundary_without_leaving_a_stale_run_or_cost() {
     let mut index = Index::for_partition(MIN_LEN / 4).unwrap();
     let seeds = index.witnesses(&q, &t, 0..MIN_LEN / 4, MIN_LEN / 8).unwrap();
     assert_eq!(cut(&q, &t, seeds, (0, 0), TILE), Some((TILE, TILE)));
-    assert_eq!(solve(&q, &t, None), Some(1));
+    assert!(matches!(
+        solve(&q, &t, usize::MAX, None),
+        Some(Answer::Score(1))
+    ));
     let mut cuts = Vec::new();
-    assert_eq!(solve(&q, &t, Some(&mut cuts)), Some(1));
+    assert!(matches!(
+        solve(&q, &t, usize::MAX, Some(&mut cuts)),
+        Some(Answer::Score(1))
+    ));
     let ((first, _), _) = cuts[0];
     assert!(first >= 2 * TILE);
     assert_eq!(cuts.iter().map(|p| p.1).sum::<usize>(), 1);
@@ -415,7 +421,10 @@ fn successive_reopenings_replace_only_their_own_cuts() {
         t.insert(i + SEED, b'A');
     }
     let mut cuts = Vec::new();
-    assert_eq!(solve(&q, &t, Some(&mut cuts)), Some(2));
+    assert!(matches!(
+        solve(&q, &t, usize::MAX, Some(&mut cuts)),
+        Some(Answer::Score(2))
+    ));
     assert!(cuts.iter().all(|&((i, _), _)| i != TILE && i != 5 * TILE));
     assert_eq!(cuts.iter().filter(|(_, d)| *d == 1).count(), 2);
     check_replay(&q, &t, &replay(&q, &t, 2, cuts).unwrap(), 2);
@@ -430,7 +439,7 @@ fn duplicated_prefix_requires_repricing_several_cuts_together() {
     let q: Vec<_> = (0..MIN_LEN).map(|_| draw(&mut x) as u8).collect();
     let d = 3 * TILE + SEED * GROUP;
     let t = [&q[..d], &q].concat();
-    assert_eq!(solve(&q, &t, None), Some(d));
+    assert!(matches!(solve(&q, &t, usize::MAX, None), Some(Answer::Score(x)) if x == d));
     let Some(Answer::Path(hit)) = attempt(&q, &t, d, true) else {
         panic!("the duplicate prefix was not recertified");
     };
@@ -500,4 +509,44 @@ fn interrupted_index_is_not_an_exclusion() {
     let attainable = q.len().div_ceil(17) + 1;
     assert!(attempt(&q, &t, attainable, true).is_none());
     assert!(attempt(&q, &t, 0, false).is_none());
+}
+
+#[test]
+fn a_certified_prefix_can_exclude_a_limit_before_a_later_refusal() {
+    let q = bytes_without_ff();
+    let mut t = q.clone();
+    t[0] = 255;
+    t[8] = 255;
+    // This late obstruction prevents certification of the whole script.
+    // The first piece alone forces two edits in every competing path.
+    let at = q.len() - 2 * MAX_TILE;
+    t[at..at + MAX_TILE / 2].fill(255);
+    assert!(matches!(attempt(&q, &t, 1, false), Some(Answer::Miss)));
+    assert!(attempt(&q, &t, 2, false).is_none());
+    assert!(attempt(&q, &t, 1, true).is_none());
+}
+
+#[test]
+fn a_score_scan_retains_both_extreme_witness_diagonals() {
+    let q: Vec<_> = (0..160).collect();
+    let range = 40usize..104;
+    let mut index = Index::for_partition(range.len()).unwrap();
+    for shift in [-4isize, -3, 3, 4] {
+        let j = range.start.checked_add_signed(shift).unwrap();
+        let mut t = vec![255; q.len()];
+        t[j..j + range.len()].copy_from_slice(&q[range.clone()]);
+        for paired in [false, true] {
+            let seeds = if paired {
+                index.adjacent(&q, &t, range.clone(), 6)
+            } else {
+                index.witnesses(&q, &t, range.clone(), 6)
+            }
+            .unwrap();
+            let z = shift as i32;
+            assert_eq!(
+                supported(seeds, (0, 0), cone(q.len(), t.len(), 6)),
+                (z.abs() <= 3).then_some((z, z))
+            );
+        }
+    }
 }

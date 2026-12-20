@@ -154,7 +154,11 @@ fn solve(q: &[u8], t: &[u8], limit: usize, upper: usize, path: bool) -> Option<A
     if partition::repetitive(q) {
         return None;
     }
-    if let Some(hit) = pieces(q, t, limit, path) {
+    // In a score search a feasible script already bounds the optimum.
+    // A path retains the original scan and cut choices.
+    let ceiling = if path { limit } else { limit.min(upper) };
+    if let Some(hit) = pieces(q, t, ceiling, path) {
+        debug_assert!(ceiling == limit || !matches!(hit, Answer::Miss));
         return Some(hit);
     }
     // Below the usual corridor threshold, pay for only one speculative

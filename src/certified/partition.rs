@@ -193,10 +193,18 @@ fn binary_sample(q: &[u8]) -> bool {
 
 // A failed proof discards the entire candidate, including partial cuts.
 // In particular, it is not evidence that the caller's cutoff was missed.
-fn solve(q: &[u8], t: &[u8], mut cuts: Option<&mut Vec<(Cut, usize)>>) -> Option<usize> {
+fn solve(
+    q: &[u8],
+    t: &[u8],
+    ceiling: usize,
+    mut cuts: Option<&mut Vec<(Cut, usize)>>,
+) -> Option<Answer> {
     let n = q.len().min(t.len());
     let budget = n / SEED;
-    if n < MIN_LEN || q.len().max(t.len()) > MAX_LEN || q.len().abs_diff(t.len()) > budget {
+    // Keep the original query strip, including room for reopened cuts.
+    // The target envelope only needs to contain paths through the ceiling.
+    let horizon = budget.min(ceiling);
+    if n < MIN_LEN || q.len().max(t.len()) > MAX_LEN || q.len().abs_diff(t.len()) > horizon {
         return None;
     }
     // For adjacent exact pairs, assign each edit to one seed or to
@@ -215,9 +223,9 @@ fn solve(q: &[u8], t: &[u8], mut cuts: Option<&mut Vec<(Cut, usize)>>) -> Option
         let start = pos.0;
         let end = (start + 2 * budget).min(q.len());
         let seeds = if paired {
-            index.adjacent(q, t, start..end, budget)?
+            index.adjacent(q, t, start..end, horizon)?
         } else {
-            index.witnesses(q, t, start..end, budget)?
+            index.witnesses(q, t, start..end, horizon)?
         };
         // Scores need no cut vector. Retain only the recent boundaries of
         // this strip, with their cumulative (not per-piece) costs.
@@ -242,10 +250,11 @@ fn solve(q: &[u8], t: &[u8], mut cuts: Option<&mut Vec<(Cut, usize)>>) -> Option
                     recent[saved % LOOKBACK] = (pos, score);
                     saved += 1;
                     score += d;
-                    // Only a completed sum within the scan horizon proves
-                    // that every competitor we need to exclude was covered.
-                    if score > budget {
-                        return None;
+                    // Every path within the horizon owes at least this
+                    // much on the certified prefix alone. This excludes
+                    // the caller's budget only if the scan covered it.
+                    if score > horizon {
+                        return (horizon == ceiling).then_some(Answer::Miss);
                     }
                     if let Some(cuts) = &mut cuts {
                         cuts.try_reserve(1).ok()?;
@@ -286,7 +295,7 @@ fn solve(q: &[u8], t: &[u8], mut cuts: Option<&mut Vec<(Cut, usize)>>) -> Option
             }
         }
     }
-    Some(score)
+    Some(Answer::Score(score))
 }
 
 // The index is gone before any runs are allocated. Replay into a single
@@ -330,16 +339,14 @@ fn replay(q: &[u8], t: &[u8], score: usize, cuts: Vec<(Cut, usize)>) -> Option<R
 }
 
 // The caller chooses admission (slack, expected work and repetitiveness).
-// Only a fully certified optimum above the inclusive limit proves a miss.
+// A miss needs a certified lower bound exceeding the inclusive limit.
 pub(super) fn attempt(q: &[u8], t: &[u8], limit: usize, path: bool) -> Option<Answer> {
     let mut cuts = Vec::new();
-    let d = solve(q, t, path.then_some(&mut cuts))?;
-    if d > limit {
-        Some(Answer::Miss)
-    } else if path {
-        replay(q, t, d, cuts).map(Answer::Path)
-    } else {
-        Some(Answer::Score(d))
+    let ceiling = if path { usize::MAX } else { limit };
+    match solve(q, t, ceiling, path.then_some(&mut cuts))? {
+        Answer::Score(d) if d > limit => Some(Answer::Miss),
+        Answer::Score(d) if path => replay(q, t, d, cuts).map(Answer::Path),
+        result => Some(result),
     }
 }
 

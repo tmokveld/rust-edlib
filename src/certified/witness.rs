@@ -171,8 +171,8 @@ impl Index {
         Self::new(count, 2 * count, visits)
     }
 
-    // Partition proposals use the entire strip envelope. For pricing, index
-    // all whole rows, but accept only witnesses inside each row's own cone.
+    // Ordinary partition proposals use the entire strip envelope. For
+    // pricing and adjacent pairs, retain only hits in each row's own cone.
     // The last GROUP-1 rows cannot start a witness. Count collision visits
     // even for them, and never expose an interrupted strip as evidence.
     fn scan<const PRICE: bool, const PAIR: bool>(
@@ -250,7 +250,7 @@ impl Index {
                 link = seed.next;
                 let i = range.start + index * SEED;
                 let z = j as i32 - i as i32;
-                if PRICE && (i + GROUP * SEED > range.end || z < lo || z > hi) {
+                if (PRICE || PAIR) && (i + GROUP * SEED > range.end || z < lo || z > hi) {
                     continue;
                 }
                 if word != &q[i..i + length]
