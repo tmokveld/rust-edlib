@@ -195,6 +195,36 @@ fn failed_progress_allows_a_sparse_alphabet_to_use_the_script_price() {
 }
 
 #[test]
+fn a_long_shift_can_look_like_progress_on_a_binary_alphabet() {
+    let n = 8192;
+    let gap = 896;
+    let excess = 96;
+    let mut seed = 0x6649_4035_a031_8309u64;
+    let q: Vec<_> = (0..n)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 63) as u8
+        })
+        .collect();
+    let mut t = q.clone();
+    t[..excess - 1].fill(255);
+    t[n - 1] = 255;
+    t.splice(n / 2..n / 2, std::iter::repeat_n(254, gap));
+    // The first eight excess edits cannot repair the entire burst.
+    // The mandatory insertions can nevertheless match a long prefix.
+    let pilot = trial(&q, &t, gap + 8, t.len()).unwrap();
+    let done = n - (pilot.upper - (gap + 8));
+    assert!((n / 16..gap + gap / 2).contains(&done), "{done}");
+    let d = gap + excess;
+    let b = search(&q, &t, t.len()).unwrap();
+    assert_eq!((b.lower, b.upper), (gap + 9, d));
+    // Each 254 and 255 needs one edit and the construction attains d.
+    assert_eq!(crate::distance(&q, &t), Ok(d));
+    assert_eq!(crate::distance_at_most(&q, &t, d - 1), Ok(None));
+    assert_eq!(crate::distance_at_most(&t, &q, d), Ok(Some(d)));
+}
+
+#[test]
 fn a_short_sparse_burst_can_pay_even_beside_x86_strips() {
     let n = 16_384;
     let gap = 768;

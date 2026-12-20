@@ -121,7 +121,11 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
     // miss expensive. Compare gap × width reaches to gap × len/64 words.
     // Allow one eighth as many reaches for long extensions. On x86,
     // four or more independent word updates can share a strip.
-    if skew && done < len / 16 && next > sparse / 8 {
+    // On a binary alphabet the pilot can match about one query byte
+    // per skipped target byte without finding a sustained alignment.
+    // Require progress past that estimate with the same half-width
+    // margin as the extrapolation above. This affects scheduling only.
+    if skew && done < (len / 16).max(gap + gap / 2) && next > sparse / 8 {
         let words = if crate::kernel::x86_strips_available() {
             sparse / 4
         } else {
