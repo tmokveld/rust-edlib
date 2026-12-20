@@ -621,7 +621,7 @@ fn certified_diagonal<const COUNT_RUNS: bool>(
     }
     let paired = &target[..query.len()];
     while i < query.len() {
-        let (step, mut bits) = if i + 8 <= query.len() {
+        let (step, mut bits, a, b) = if i + 8 <= query.len() {
             let a = u64::from_le_bytes(*query[i..].first_chunk().unwrap());
             let b = u64::from_le_bytes(*paired[i..].first_chunk().unwrap());
             let diff = a ^ b;
@@ -635,18 +635,21 @@ fn certified_diagonal<const COUNT_RUNS: bool>(
                 }
                 continue;
             }
-            (8, changed_lanes(diff))
+            (8, changed_lanes(diff), a, b)
         } else if query[i] != paired[i] {
-            (1, 0x80)
+            (1, 0x80, u64::from(query[i]), u64::from(paired[i]))
         } else {
             i += 1;
             continue;
         };
         // Visit mismatches in byte order, preserving cutoff and run boundaries.
         while bits != 0 {
-            let at = i + (bits.trailing_zeros() / 8) as usize;
+            // The first marker is at 8*j + 7. Round down to extract the
+            // corresponding byte of each little-endian word, even for j=7.
+            let shift = bits.trailing_zeros() & !7;
+            let at = i + (shift / 8) as usize;
             bits &= bits - 1;
-            let (x, y) = (query[at], paired[at]);
+            let (x, y) = ((a >> shift) as u8, (b >> shift) as u8);
             if tags[x as usize] == TARGET || tags[y as usize] == SOURCE {
                 return None;
             }
