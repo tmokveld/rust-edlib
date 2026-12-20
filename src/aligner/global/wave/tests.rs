@@ -133,6 +133,14 @@ fn a_single_gap_can_tighten_myers_or_close_the_last_stack_layer() {
     assert_eq!(b.upper, d);
     assert_eq!(crate::distance(&q, &t), Ok(d));
 
+    // A cutoff can itself give a wide second cone, without a script.
+    // It is not an upper bound on the true distance.
+    let k = gap + n / 128;
+    let bounded = search(&q, &t, k).unwrap();
+    assert_eq!(bounded.lower, gap + 9);
+    assert!(bounded.upper > k);
+    assert_eq!(crate::distance_at_most(&q, &t, k), Ok(None));
+
     // Distributed changes let the pilot advance. A second trial can
     // prove the script optimal even one edit beyond the stack limit.
     let mut t = q.clone();

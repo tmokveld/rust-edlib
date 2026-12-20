@@ -82,23 +82,6 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
             if cost == before.lower || stop > limit + 1 {
                 return Some(before);
             }
-            // With little pilot progress, a full wave can still be cheap
-            // if most extensions fail at the first byte. Compare gap ×
-            // excess reaches to gap × len/64 words. Allow one eighth as
-            // many reaches for frequent matches and longer extensions.
-            // Even with cheap extensions, four or more independent words
-            // can share one x86 strip update. Discount the remaining work
-            // only on targets where these kernels are available.
-            if done < len / 16 && stop > sparse / 8 {
-                let words = if crate::kernel::x86_strips_available() {
-                    sparse / 4
-                } else {
-                    sparse
-                };
-                if stop > words || frequent_matches(q) {
-                    return Some(before);
-                }
-            }
             // At cost = gap + limit + 1 a miss through the stack
             // limit proves that the one-gap script itself is optimal.
             stop = stop.min(limit);
@@ -131,6 +114,22 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
     };
     if next <= first {
         return Some(before);
+    }
+    // Estimate the work of the next displaced cone whether its width
+    // comes from a feasible script, a cutoff or an extrapolated reach.
+    // A short pilot followed by frequent matches can make even a tight
+    // miss expensive. Compare gap × width reaches to gap × len/64 words.
+    // Allow one eighth as many reaches for long extensions. On x86,
+    // four or more independent word updates can share a strip.
+    if skew && done < len / 16 && next > sparse / 8 {
+        let words = if crate::kernel::x86_strips_available() {
+            sparse / 4
+        } else {
+            sparse
+        };
+        if next > words || frequent_matches(q) {
+            return Some(before);
+        }
     }
     let Some(after) = trial(q, t, gap + next, cap) else {
         return Some(before);
