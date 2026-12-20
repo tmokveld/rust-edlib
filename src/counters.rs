@@ -71,6 +71,24 @@ pub struct Counts {
     /// Byte positions inspected by direct traceback, including terminating
     /// mismatches and shifted probes, excluding chunk lookahead and rescans.
     pub direct_bytes: u64,
+    /// Narrow global wavefront trials, including retries.
+    pub wave_attempts: u64,
+    /// Exact scores returned from those trials.
+    pub wave_hits: u64,
+    /// Caller cutoffs rejected conclusively by the wavefront.
+    pub wave_misses: u64,
+    /// Inconclusive wavefront searches handed back to Myers.
+    pub wave_restarts: u64,
+    /// Total paid layers in narrow global wavefronts.
+    pub wave_layers: u64,
+    /// Diagonal reaches updated in narrow global wavefronts.
+    pub wave_cells: u64,
+    /// Largest active diagonal count in a paid layer.
+    pub max_wave_width: u64,
+    /// Nanoseconds in narrow wavefront trials.
+    pub wave_ns: u64,
+    /// Nanoseconds in narrow trials that did not settle the caller's request.
+    pub declined_wave_ns: u64,
     /// Attempts to certify an entire partition.
     pub partition_attempts: u64,
     /// Certified partition answers, including proven misses.

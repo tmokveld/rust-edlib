@@ -5,7 +5,7 @@
 mod corridor;
 mod partition;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod witness;
 
 use crate::RunAlignment;

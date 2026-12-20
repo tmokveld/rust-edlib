@@ -4,8 +4,10 @@ use super::{AlignError, EditOperation, EqualityPair, Run, RunAlignment, check_le
 use crate::certified::{self, Answer};
 use crate::kernel::{Fresh, Profile, Scratch, Sequence, Workspace};
 use crate::path::{self, Output};
-use crate::search::Budget;
+use crate::search::{Budget, ScorePlan};
 use crate::word;
+
+mod wave;
 
 /// Reusable probe for global Levenshtein alignment with literal byte equality.
 ///
@@ -192,7 +194,12 @@ pub(super) fn score_with_equalities(
     }
     let (short, long) = shorter_first(query, target);
     let (profile, text) = Profile::global_pair(Sequence::new(short), Sequence::new(long), pairs)?;
-    Ok(budget.score_global(&profile, text, None, None, None, &mut profile.scratch()?))
+    Ok(budget.score_global(
+        &profile,
+        text,
+        ScorePlan::default(),
+        &mut profile.scratch()?,
+    ))
 }
 
 pub(super) fn align_runs(
@@ -295,9 +302,6 @@ impl<'a> Core<'a> {
         }
         if short.len() <= word::WIDTH {
             return Ok(word::short_at_most(short, long, k));
-        }
-        if k <= word::BAND {
-            return Ok(attempt!(k, word::sliding(short, long, k)));
         }
         long_score(short, long, budget, None, work)
     }
@@ -602,8 +606,8 @@ fn certified_diagonal<const COUNT_RUNS: bool, const SPARSE: bool>(
     Some(Diagonal { score, groups })
 }
 
-// Literal multiword cores only. A restrictive cutoff through BAND has
-// already used sliding directly; a small hint can try it before any script.
+// Literal, trimmed multiword cores. Nested verifications and external
+// handoffs use Scratch to avoid another speculative wavefront or partition.
 fn long_score(
     short: &[u8],
     long: &[u8],
@@ -620,16 +624,38 @@ fn long_score(
         }
         hint = None;
     }
-    let script = sparse_bound(short, long, budget.cutoff);
-    if let Some(cost) = script {
-        if cost == budget.lower {
-            return Ok(Some(cost));
+    let mut script = if budget.ceiling() <= word::BAND {
+        None
+    } else {
+        sparse_bound(short, long, budget.cutoff)
+    };
+    if script == Some(budget.lower) {
+        return Ok(script);
+    }
+    let mut minimum = budget.lower;
+    let cap = script.unwrap_or(budget.ceiling());
+    if work.reusable().is_none()
+        && let Some(bounds) = wave::search(short, long, cap)
+    {
+        if bounds.lower > cap {
+            count!(wave_misses: 1);
+            return Ok(None);
         }
-        if cost <= word::BAND {
-            // A feasible script guarantees the sliding pass will finish.
-            // Its score, not the script cost, is the optimum.
-            return Ok(attempt!(cost, word::sliding(short, long, cost)));
+        if bounds.lower == bounds.upper {
+            count!(wave_hits: 1);
+            return Ok(Some(bounds.lower));
         }
+        count!(wave_restarts: 1);
+        minimum = bounds.lower;
+        // A loose script can cost a whole extra wide pass. Keep the ordinary
+        // widening heuristic unless the witness saves at least half the band.
+        if bounds.upper < cap && bounds.upper <= long.len() / 2 {
+            script = Some(bounds.upper);
+        }
+    }
+    let limit = script.unwrap_or(budget.ceiling());
+    if limit <= word::BAND {
+        return Ok(attempt!(limit, word::sliding(short, long, limit)));
     }
     // With no pilot, keep the ordinary profile and scratch out of the
     // certificate's lifetime. Bounded and hinted calls first get their
@@ -649,9 +675,12 @@ fn long_score(
         budget.score_global(
             profile,
             Sequence::new(long),
-            hint,
-            script,
-            after_pilot,
+            ScorePlan {
+                hint,
+                minimum,
+                script,
+                after_pilot,
+            },
             blocks,
         )
     })

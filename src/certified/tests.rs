@@ -23,7 +23,7 @@ fn row(q: &[u8], t: &[u8], free_start: bool) -> Vec<usize> {
 pub(super) fn scalar_row(q: &[u8], t: &[u8]) -> Vec<usize> {
     row(q, t, false)
 }
-pub(super) fn scalar(q: &[u8], t: &[u8]) -> usize {
+pub(crate) fn scalar(q: &[u8], t: &[u8]) -> usize {
     scalar_row(q, t)[t.len()]
 }
 pub(super) fn scalar_infix(q: &[u8], t: &[u8]) -> usize {

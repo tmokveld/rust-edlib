@@ -1,6 +1,18 @@
 //! Score bounds and exact-pass scheduling. Kernels see only one inclusive bound.
 
-use crate::kernel::{Block, Profile, Sequence, center_projection, distance_trial, retry_projection};
+use crate::kernel::{
+    Block, Profile, Sequence, center_projection, distance_trial, retry_projection,
+};
+
+/// Observations from a literal score search. The hint affects scheduling
+/// only. A complete trial can prove a minimum, and a script an upper bound.
+#[derive(Default)]
+pub(crate) struct ScorePlan<'a> {
+    pub hint: Option<usize>,
+    pub minimum: usize,
+    pub script: Option<usize>,
+    pub after_pilot: Option<(&'a [u8], &'a [u8])>,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
@@ -112,11 +124,15 @@ impl Budget {
         mut self,
         profile: &Profile,
         target: Sequence<'_>,
-        hint: Option<usize>,
-        script: Option<usize>,
-        literal: Option<(&[u8], &[u8])>,
+        plan: ScorePlan<'_>,
         blocks: &mut Vec<Block>,
     ) -> Option<usize> {
+        let ScorePlan {
+            hint,
+            minimum,
+            script,
+            after_pilot,
+        } = plan;
         // A feasible script can shrink the final bounded pass without
         // disabling a cheaper pilot selected for the original request.
         // Unbounded searches still widen towards the proven upper bound.
@@ -131,6 +147,7 @@ impl Budget {
         let mut pass = |k, reached: &mut usize| distance_trial(profile, target, k, blocks, reached);
         if let Some(requested) = requested
             && let Some(k) = self.pilot(profile, target, requested.min(self.upper))
+            && k >= minimum
             && k < self.ceiling()
             && let Some(score) = attempt!(k, pass(k, &mut 0))
         {
@@ -138,12 +155,18 @@ impl Budget {
         }
         // A cheap pilot retains priority even when a script capped a wide
         // request. Never repeat the pilot or script scan on proof refusal.
-        if let Some((q, t)) = literal
+        if let Some((q, t)) = after_pilot
             && let Some(result) = crate::certified::attempt(q, t, self.ceiling(), script, false)
         {
             return result.into_score();
         }
-        self.search_global(profile, target, hint, pass)
+        // Don't replay a bound already excluded by a complete wavefront.
+        let start = if self.global_start(hint) < minimum {
+            Some(minimum)
+        } else {
+            hint
+        };
+        self.search_global(profile, target, start, pass)
     }
 
     /// A very wide request can be expensive even on nearly equal inputs.

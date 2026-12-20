@@ -438,3 +438,52 @@ fn disjoint_mismatch_proof_gives_exact_scores_but_overlap_is_inconclusive() {
     assert_eq!(GlobalProbe::new(b"x", b"xx").diagonal_score(), None);
     assert_eq!(GlobalProbe::new(b"xx", b"xx").diagonal_score(), Some(0));
 }
+
+#[test]
+fn a_failed_narrow_cone_cannot_turn_the_cutoff_into_a_witness() {
+    // Every new 255 requires a paid edit. Substitutions plus the central
+    // insertion attain 706. Rejecting through 704 cannot certify 705.
+    let mut rng = common::Rng::new(common::SEED);
+    let q = rng
+        .bytes(4096)
+        .into_iter()
+        .map(|b| b % 251)
+        .collect::<Vec<_>>();
+    let mut t = q.clone();
+    for j in 0..194 {
+        t[4095 * j / 193] = 255;
+    }
+    t.splice(2048..2048, std::iter::repeat_n(255, 512));
+    check(&q, &t, 706);
+    for k in [519, 520, 521, 703, 704, 705, 706] {
+        assert_eq!(distance_at_most(&q, &t, k), Ok((k >= 706).then_some(706)));
+    }
+}
+
+#[test]
+fn a_complete_probe_is_separate_from_a_myers_handoff() {
+    let q: Vec<_> = (0..4097).map(|i| ((i * 17) % 251) as u8).collect();
+    let mut t = q.clone();
+    t.rotate_left(7);
+    // A rotation has to pass through an off-center diagonal. The first
+    // exact match needs at least seven gaps; returning costs seven more.
+    let d = 14;
+    #[cfg(edlib_counters)]
+    rust_edlib::counters::reset();
+    assert_eq!(distance_at_most(&q, &t, d), Ok(Some(d)));
+    #[cfg(edlib_counters)]
+    {
+        let work = rust_edlib::counters::snapshot();
+        assert_eq!(work.wave_hits, 1);
+        assert_eq!(work.words, 0);
+        assert_eq!(work.max_wave_width, d as u64 + 1);
+        rust_edlib::counters::reset();
+    }
+    let probe = GlobalProbe::new(&q, &t);
+    for k in [None, Some(d - 1), Some(d), Some(usize::MAX)] {
+        let expected = Ok((k.is_none_or(|v| v >= d)).then_some(d));
+        assert_eq!(probe.resume_distance(k, Some(0)), expected);
+    }
+    #[cfg(edlib_counters)]
+    assert_eq!(rust_edlib::counters::snapshot().wave_attempts, 0);
+}
