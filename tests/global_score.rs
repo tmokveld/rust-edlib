@@ -593,3 +593,34 @@ fn displaced_script_limits_keep_the_inclusive_cutoff() {
         }
     }
 }
+
+#[test]
+fn the_first_literal_edit_can_cross_later_mismatch_classes() {
+    let mut q = vec![0; 8192];
+    q[0] = 255;
+    let mut t = vec![0; q.len()];
+    for byte in t.iter_mut().skip(63).step_by(64) {
+        *byte = 255;
+    }
+    // If the initial 255 is matched instead of changed or deleted,
+    // reaching the first possible match costs 63 leading insertions.
+    let d = 129;
+    for (a, b) in [(&q, &t), (&t, &q)] {
+        assert_eq!(GlobalProbe::new(a, b).diagonal_score(), None);
+        #[cfg(edlib_counters)]
+        rust_edlib::counters::reset();
+        assert_eq!(distance(a, b), Ok(d));
+        assert_eq!(distance_at_most(a, b, d - 1), Ok(None));
+        assert_eq!(distance_at_most(a, b, d), Ok(Some(d)));
+        #[cfg(edlib_counters)]
+        {
+            let work = rust_edlib::counters::snapshot();
+            assert_eq!(work.wave_attempts + work.words, 0);
+        }
+        let equality = [rust_edlib::EqualityPair::new(0, 255)];
+        assert_eq!(
+            rust_edlib::score(a, b, AlignmentMode::Global, Some(0), &equality),
+            Ok(Some(0))
+        );
+    }
+}

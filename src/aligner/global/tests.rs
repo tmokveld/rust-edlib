@@ -150,3 +150,21 @@ fn a_completed_gap_scan_agrees_with_every_literal_split() {
     assert_eq!(single_gap_bound(b"ab", b"xabx", 2), Some(4));
     assert_eq!(scalar(b"ab", b"xabx"), 2);
 }
+
+#[test]
+fn only_one_end_of_an_equal_length_proof_can_ignore_its_tags() {
+    // First and later mismatch classes cross in both directions.
+    let q = [255, 0, 128];
+    let t = [128, 0, 255];
+    for k in 0..=3 {
+        let d = certified_diagonal::<false>(&q, &t, k).unwrap().score;
+        assert_eq!(d, 2.min(k + 1));
+    }
+    assert!(certified_diagonal::<true>(&q, &t, usize::MAX).is_none());
+    // Both endpoints cannot be ignored at once: a rotation costs two.
+    assert_eq!(scalar(b"abc", b"bca"), 2);
+    assert!(certified_diagonal::<false>(b"abc", b"bca", 2).is_none());
+    // With a longer target, an initial insertion needs no later deletion.
+    assert_eq!(scalar(b"aab", b"baaa"), 2);
+    assert!(certified_diagonal::<false>(b"aab", b"baaa", 2).is_none());
+}

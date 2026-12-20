@@ -581,8 +581,18 @@ fn certified_diagonal<const COUNT_RUNS: bool>(
     // alphabets, each changed source byte is surplus; one edit removes at most
     // one surplus byte, and the diagonal changes exactly that many bytes.
     let (mut from, mut to) = ([0u64; 4], [0u64; 4]);
-    let (mut score, mut groups, mut previous_end) = (0, 0, 0);
-    let mut i = 0;
+    // On equal-length prefixes a mismatching first pair forces one
+    // edit. If it consumes query[0], only the remaining query can
+    // supply the target class of later mismatches. If it inserts
+    // target[0], query[0] supplies at most one more such byte, offset
+    // by a required deletion. Thus later tags need not include the
+    // first pair. Distance is nondecreasing along the main diagonal.
+    let skip = !COUNT_RUNS && gap == 0 && query.first() != target.first();
+    let (mut score, mut groups, mut previous_end) = (usize::from(skip), 0, 0);
+    let mut i = score;
+    if score > cutoff {
+        return Some(Diagonal { score, groups });
+    }
     let paired = &target[..query.len()];
     while i < query.len() {
         let (x, y) = (query[i], paired[i]);
