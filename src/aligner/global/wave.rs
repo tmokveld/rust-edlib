@@ -36,6 +36,12 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
     // above the known gap separately: at most (gap + width) * (width + 1).
     let sparse = len / 64;
     let skew = gap > sparse / 2 && gap > 96;
+    // At this width a full displaced cone costs roughly as many scalar
+    // reaches as a single pruned Myers pass costs word updates. Prefer
+    // vector strips when this request can reach the ceiling in one pass.
+    if skew && slack <= STACK_SLACK && slack > len / 128 && crate::kernel::x86_strips_available() {
+        return None;
+    }
     let limit = if skew {
         STACK_SLACK
     } else {
@@ -50,7 +56,7 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
     } else {
         // Stay below the initial Myers slack. An early failure on dense
         // data then leaves its original retry schedule intact.
-        sparse.min(63).min(slack)
+        (sparse / 2).min(63).min(slack)
     };
     let k = gap + first;
     let before = trial(q, t, k, cap)?;
@@ -131,7 +137,7 @@ fn trial(q: &[u8], t: &[u8], k: usize, _cap: usize) -> Option<Bounds> {
     };
     // Short, frequent matches benefit from decoding eight bytes at a time.
     // A sparse alphabet usually needs only the first byte.
-    let packed = q.len() >= 65 && k >= 128 && (0..64).filter(|&i| q[i] == t[i + 1]).count() >= 8;
+    let packed = q.len() >= 65 && k >= 32 && (0..64).filter(|&i| q[i] == t[i + 1]).count() >= 8;
     count!(wave_attempts: 1);
     #[cfg(edlib_counters)]
     let start = std::time::Instant::now();

@@ -43,6 +43,20 @@ pub(crate) use avx512::signs as signs512;
 #[allow(unsafe_code)]
 mod neon;
 
+// Scheduling hint before a profile exists. The pass still chooses its
+// kernel through the regular geometry and feature checks.
+pub(crate) fn x86_strips_available() -> bool {
+    #[cfg(all(feature = "avx2", target_arch = "x86_64", target_pointer_width = "64"))]
+    if avx2::Kernel::detect().is_some() {
+        return true;
+    }
+    #[cfg(all(feature = "avx512", target_arch = "x86_64", target_pointer_width = "64"))]
+    if avx512::Kernel::detect().is_some() {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn buffer<T>(len: usize) -> Result<Vec<T>, AlignError> {
     let mut storage = Vec::new();
     storage

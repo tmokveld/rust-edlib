@@ -71,3 +71,14 @@ fn a_long_displacement_needs_only_the_excess_budget() {
         }
     }
 }
+
+#[test]
+fn a_tight_displaced_band_can_prefer_vector_strips() {
+    let q = vec![0; 8192];
+    let t = vec![255; q.len() + 512];
+    let tight = search(&q, &t, 512 + 128);
+    assert_eq!(tight.is_none(), crate::kernel::x86_strips_available());
+    let wide = search(&q, &t, 512 + STACK_SLACK + 1).unwrap();
+    assert!(wide.upper >= t.len());
+    assert!(wide.lower <= t.len());
+}
