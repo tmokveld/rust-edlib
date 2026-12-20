@@ -137,10 +137,10 @@ pub(crate) fn attempt(
     let n = q.len().min(t.len());
     let gap = q.len().abs_diff(t.len());
     let width = crossover(q.len(), t.len(), path);
-    // A mandatory gap is already paid for. Don't infer high dispersion
-    // from it. Charge a failed proof more heavily when two passes and a
-    // refill are likely to dominate the remaining work.
-    if script.is_none() && (gap < width || n <= 32 * width) && quiet_end(q, t, path)? {
+    // A mandatory gap is already paid for. A cheap anchored sample
+    // can keep scores on a narrow pass even when the gap exceeds the
+    // crossover. Keep the original admission for recovering a path.
+    if script.is_none() && (!path || gap < width || n <= 32 * width) && quiet_end(q, t, path)? {
         return None;
     }
     if n <= 32 * width && sparse_interior(q, t) {

@@ -372,3 +372,21 @@ fn a_moderate_score_band_pays_for_only_the_partition() {
     assert!(attempt(&q, &t, d, None, false).is_none());
     assert_eq!(distance_at_most(&q, &t, d), Ok(None));
 }
+
+#[test]
+fn a_mandatory_gap_alone_does_not_justify_a_wide_score_trial() {
+    let q = sample(LONG);
+    let mut t = q.clone();
+    t[0] = 255;
+    t[LONG - 1] = 255;
+    t.splice(LONG / 2..LONG / 2, [255; 2048]);
+    assert_eq!(quiet_end(&q, &t, false), Some(true));
+    #[cfg(edlib_counters)]
+    crate::counters::reset();
+    assert!(attempt(&q, &t, t.len(), None, false).is_none());
+    #[cfg(edlib_counters)]
+    {
+        let counts = crate::counters::snapshot();
+        assert_eq!(counts.partition_attempts + counts.corridor_attempts, 0);
+    }
+}

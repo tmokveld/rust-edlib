@@ -79,7 +79,9 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
         stop
     } else if done >= len / 24 {
         let estimate = len.saturating_mul(first + first / 2) / done;
-        if !skew && estimate > limit {
+        // A long mandatory gap makes a failed full-width trial costly.
+        // Keep the original Myers route if even the forecast exceeds it.
+        if estimate > limit {
             return Some(before);
         }
         // Leave headroom for nonuniform progress near the stack limit.

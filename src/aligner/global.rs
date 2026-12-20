@@ -701,9 +701,14 @@ fn long_score<const AUTO_PROBE: bool>(
         }
         count!(wave_restarts: 1);
         minimum = bounds.lower;
-        // A loose script can cost a whole extra wide pass. Keep the ordinary
-        // widening heuristic unless the witness saves at least half the band.
-        if bounds.upper < cap && bounds.upper <= long.len() / 2 {
+        // A loose witness can suppress the anchored pilot and buy a
+        // much wider corridor than the length gap warrants. For a new
+        // displaced script, stay within twice the first Myers slack.
+        let seed = crate::search::initial_slack(budget.lower, short.len());
+        if bounds.upper < cap
+            && bounds.upper <= long.len() / 2
+            && (budget.lower == 0 || script.is_some() || bounds.upper - budget.lower <= 2 * seed)
+        {
             script = Some(bounds.upper);
         }
     }

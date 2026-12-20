@@ -82,3 +82,28 @@ fn a_tight_displaced_band_can_prefer_vector_strips() {
     assert!(wide.upper >= t.len());
     assert!(wide.lower <= t.len());
 }
+
+#[test]
+fn a_wide_displacement_forecast_stops_after_a_single_failed_trial() {
+    let q: Vec<_> = (0..16384).map(|i| (i % 251) as u8).collect();
+    let gap = 512;
+    let mut t = [vec![255; gap], q.clone()].concat();
+    // The ninth mismatch follows a relatively quiet prefix. Charging the
+    // known gap still leaves a forecast wider than the stack trial.
+    for j in 0..=8 {
+        t[gap + j * 112] = 255;
+    }
+    t[gap + q.len() - 300..].fill(255);
+    let d = gap + 9 + 300;
+    let b = search(&q, &t, t.len()).unwrap();
+    assert_eq!(b.lower, gap + 9);
+    assert!(b.upper >= d);
+    // Each 255 needs its own edit, and our script attains the sum.
+    assert_eq!(crate::distance(&q, &t), Ok(d));
+    for k in [d - 1, d, 2 * d] {
+        assert_eq!(
+            crate::distance_at_most(&q, &t, k),
+            Ok((d <= k).then_some(d))
+        );
+    }
+}
