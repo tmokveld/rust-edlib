@@ -47,17 +47,18 @@ fn worthwhile(n: usize, m: usize, ceiling: usize, path: bool) -> bool {
     let slack = ceiling.saturating_sub(gap);
     // A narrow script already funds a single-band search. Compact and
     // long indexes have different break-even points, especially on runs.
-    slack >= crossover(shorter, path)
+    slack >= crossover(n, m, path)
 }
 
-fn score_partition(shorter: usize, path: bool) -> bool {
-    !path && (LONG..=partition::MAX_LEN).contains(&shorter)
+fn partition_geometry(n: usize, m: usize) -> bool {
+    n.min(m) >= LONG && n.max(m) <= partition::MAX_LEN && n.abs_diff(m) <= n.min(m) / witness::SEED
 }
 
-fn crossover(shorter: usize, path: bool) -> usize {
+fn crossover(n: usize, m: usize, path: bool) -> usize {
+    let shorter = n.min(m);
     let base = if path {
         2304
-    } else if score_partition(shorter, path) {
+    } else if !path && partition_geometry(n, m) {
         1536
     } else {
         3072
@@ -109,7 +110,7 @@ fn sparse_interior(q: &[u8], t: &[u8]) -> bool {
 // A quiet end is a scheduling signal only: skip speculation, not the DP.
 fn quiet_end(q: &[u8], t: &[u8], path: bool) -> Option<bool> {
     const SPAN: usize = 1024;
-    let k = (SPAN * crossover(q.len().min(t.len()), path)).div_ceil(q.len().min(t.len()));
+    let k = (SPAN * crossover(q.len(), t.len(), path)).div_ceil(q.len().min(t.len()));
     let len = SPAN + k;
     Some(
         crate::prefix_distance_at_most(&q[..SPAN], &t[..len], k)
@@ -135,7 +136,7 @@ pub(crate) fn attempt(
     }
     let n = q.len().min(t.len());
     let gap = q.len().abs_diff(t.len());
-    let width = crossover(n, path);
+    let width = crossover(q.len(), t.len(), path);
     // A mandatory gap is already paid for. Don't infer high dispersion
     // from it. Charge a failed proof more heavily when two passes and a
     // refill are likely to dominate the remaining work.
@@ -158,19 +159,16 @@ fn solve(q: &[u8], t: &[u8], limit: usize, upper: usize, path: bool) -> Option<A
     }
     // Below the usual corridor threshold, pay for only one speculative
     // proof. A failed partition still has the ordinary Myers fallback.
-    let n = q.len().min(t.len());
-    let slack = upper.min(limit).saturating_sub(q.len().abs_diff(t.len()));
-    if score_partition(n, path) && slack < 2 * crossover(n, path) {
+    let (n, m) = (q.len(), t.len());
+    let slack = upper.min(limit).saturating_sub(n.abs_diff(m));
+    if !path && partition_geometry(n, m) && slack < 2 * crossover(n, m, path) {
         return None;
     }
     region(q, t, limit, path, upper)
 }
 
 fn pieces(q: &[u8], t: &[u8], limit: usize, path: bool) -> Option<Answer> {
-    if q.len().min(t.len()) < LONG
-        || q.len().max(t.len()) > partition::MAX_LEN
-        || q.len().abs_diff(t.len()) > q.len().min(t.len()) / witness::SEED
-    {
+    if !partition_geometry(q.len(), t.len()) {
         return None;
     }
     count!(partition_attempts: 1);

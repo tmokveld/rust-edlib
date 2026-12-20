@@ -124,13 +124,25 @@ fn work_and_geometry_boundaries() {
     assert!(!worthwhile(LONG - 1, LONG, 8192, true));
     for path in [false, true] {
         for n in [MIN_LEN, LONG, LONG + 1] {
-            let k = crossover(n, path);
+            let k = crossover(n, n, path);
             assert!(!worthwhile(n, n + 17, k + 16, path));
             assert!(worthwhile(n, n + 17, k + 17, path));
             assert!(worthwhile(n, n + 17, k + 18, path));
         }
         assert!(worthwhile(LONG, LONG + LONG / 12, LONG, path));
         assert!(!worthwhile(LONG, LONG + LONG / 12 + 1, LONG, path));
+    }
+}
+
+#[test]
+fn a_longer_target_can_exceed_the_partition_limit() {
+    let n = partition::MAX_LEN;
+    let k = crossover(n, n, false);
+    assert!(worthwhile(n, n, k, false));
+    for (a, b) in [(n, n + 1), (n + 1, n)] {
+        assert_eq!(crossover(a, b, false), 2 * k);
+        assert!(!worthwhile(a, b, k + 1, false));
+        assert!(worthwhile(a, b, 2 * k + 1, false));
     }
 }
 
@@ -341,7 +353,7 @@ fn a_moderate_score_band_pays_for_only_the_partition() {
         d += 1;
     }
     // Every 255 requires an edit. No 64-byte interior can match.
-    let band = crossover(LONG, false);
+    let band = crossover(LONG, LONG, false);
     assert!(band < d && d < 2 * band);
     assert!(matches!(
         attempt(&q, &t, d, Some(d), false),
