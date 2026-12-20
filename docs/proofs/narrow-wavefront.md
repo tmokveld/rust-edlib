@@ -212,6 +212,38 @@ cannot reach the threshold of sixteen. No estimate changes the proved
 bounds. The sample stays within the slice because each of the eight
 intervals has at least 64 bytes.
 
+### When the fallback band is wide
+
+A loose ceiling can make the next Myers pass much more expensive than
+its initial unbounded band. In [the displaced search](../../src/aligner/global/wave.rs),
+let `c` be the active ceiling, `L = 192` and `t` the longer length.
+Suppose the remaining ceiling above `g` still exceeds `L` after the
+pilot and any placement scan. A second trial can stop at `L` even if
+the padded forecast exceeds it, under all of the following conditions.
+
+* `c < t` and `g + L ≤ floor(c/4)`. This compares the trial depth
+  with the band budget, allowing for four words per vector strip.
+* `L < w`. A layer with at most `L + 1` reaches then fits within
+  the shorter length in words, rounded down.
+* `r ≥ ceil(m/24)`. The unpadded forecast `8m/r` fits through `L`
+  since `L/8 = 24`. Integer division avoids evaluating `8m`.
+
+In this case the width comparison alone cannot veto the trial on x86.
+The frequent-match check still applies to a short pilot above `w/8`.
+The guard uses `c/4` to avoid multiplying by four. Adding `L` is safe
+because `g + L` is below the current ceiling. The stack array already
+holds `L+3` entries, including sentinels.
+
+This is a work estimate. For example, long matching runs can precede
+a dense suffix. A miss through `g+L` proves only that the distance is
+at least `g+L+1`. A feasible upper bound survives, and the complete
+search resolves the remaining interval. The
+[boundary test](../../src/aligner/global/wave/tests.rs) exercises both
+sides of the fourfold threshold, both input orders and a failed retry.
+See [the paired measurements](measurements.md#loose-cutoffs-on-apple-silicon).
+
+### Short progress on repetitive inputs
+
 In the [binary shift regression](../../src/aligner/global/wave/tests.rs),
 `m = 8,192` and `g = 896`. A pilot through `g+8` advances 934 query
 bytes. This exceeds `floor(m/16) = 512` but falls short of

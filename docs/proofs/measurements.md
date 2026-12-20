@@ -221,6 +221,38 @@ in the SIMD build. The other 160 periodic controls improved on both
 builds, often because the forced first edit allowed a simple
 [literal certificate](literal-certificates.md).
 
+## Loose cutoffs on Apple silicon
+
+A local comparison on an Apple M5 Pro used Rust 1.91.1 and two rounds
+in opposite orders. It compared the [prior scheduler](https://github.com/tmokveld/rust-edlib/commit/06b79ae5f90227f4ce43e5f877a1cadc49c2e459)
+with the [capped forecast](https://github.com/tmokveld/rust-edlib/commit/efdc062b97208d39951a1936c6cba67304b6f382).
+Each time is the median of the two seven-batch medians. The first
+row uses portable rust-edlib. The second calls the same Bitfront
+revision with all runtime backends enabled and only rust-edlib changed.
+
+| 480 bounded calls | Wins / losses / ties | Median ratio | Ratio of sums | P95 | Worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Portable | 271 / 208 / 1 | 0.999 | 0.776 | 1.070 | 1.245 |
+| Via Bitfront | 228 / 250 / 2 | 1.000 | 0.776 | 1.083 | 1.302 |
+
+Lengths, displacements, symbol frequencies and edit positions vary.
+In each build 98 calls made another trial. It found 48 optima and
+handed 50 calls back to the complete solver. Late clusters and dense
+tails increased the portable time sums by 2.4% and 3.8%. The worst
+case on both builds was a miss at lengths 16,387 and 16,899. The
+benefit came mainly from distributed errors and scores at the stack
+limit. The policy trades additional work on a failed forecast for
+less work on a wide band.
+
+On a separate holdout of lengths 45,270 and 44,677 with distance 743
+and limit 6,327, the portable call fell from 4.396 ms to 149 µs. The
+delegated call fell from 3.882 ms to 148 µs. Both went from four heap
+requests with a peak of 1,486,560 live bytes to zero. The trial still
+uses stack storage. These results do not measure the x86 strip
+comparison. In particular the 2,945 cutoff in the
+[earlier experiment](narrow-wavefront.md) is below the fourfold
+threshold of 3,840 and remains outside this change.
+
 ## Checking the answers
 
 Separate correctness runs compared against scalar dynamic programming

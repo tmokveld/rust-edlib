@@ -7,7 +7,9 @@
 - Literal global scores can use a narrow wavefront when most of the
   edit budget is already required by the length difference. A completed
   trial either settles the score or supplies bounds for another exact
-  search. Callers finishing a search with `GlobalProbe` avoid repeating
+  search. Before a wide bounded Myers pass, progress in a short trial
+  can justify a second search within the existing stack storage.
+  Callers finishing a search with `GlobalProbe` avoid repeating
   the automatic wavefront probe.
 - Byte counts, a greedy embedding and a scan for one movable gap can
   settle or narrow more bounded searches. A single sliding Myers word
@@ -29,6 +31,11 @@ runtime SIMD on an EPYC 9V74. A second trial can still be expensive.
 In a separate panel of split insertions one SIMD request took 3.47
 times as long. The [measurements](docs/proofs/measurements.md)
 include the request counts, memory effects and backend usage.
+
+On a separate [Apple M5 Pro comparison](docs/proofs/measurements.md#loose-cutoffs-on-apple-silicon),
+the bounded retry reduced total time by 22% over 480 portable calls.
+The median changed by less than 1%. A failed forecast on a dense tail
+cost up to 25% more than the previous scheduler.
 
 ### Relationship to Rattle and AnTT
 
