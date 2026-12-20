@@ -714,6 +714,11 @@ fn long_score<const AUTO_PROBE: bool>(
             && bounds.upper <= long.len() / 2
             && (budget.lower == 0 || script.is_some() || bounds.upper - budget.lower <= 2 * seed)
         {
+            // Reducing the ceiling would also shrink the first retry.
+            // Try a newly certified narrow displacement in one pass.
+            if budget.lower != 0 && script.is_none() && budget.cutoff.is_none() && hint.is_none() {
+                hint = Some(bounds.upper);
+            }
             script = Some(bounds.upper);
         }
     }
@@ -748,6 +753,26 @@ fn long_score<const AUTO_PROBE: bool>(
             blocks,
         )
     })
+}
+
+// Among scripts inserting the length gap at one position, track the
+// minimum number of substitutions. At each prefix either put the gap
+// at the new end, or extend the best previous placement by one pair.
+// Both costs are nondecreasing. Only a completed scan gives an upper
+// bound, and an even cheaper script can use several gaps.
+fn single_gap_bound(q: &[u8], t: &[u8], limit: usize) -> Option<usize> {
+    count!(single_gap_attempts: 1);
+    let gap = t.len() - q.len();
+    let (mut prefix, mut best) = (0, 0);
+    for (i, &b) in q.iter().enumerate() {
+        prefix += usize::from(b != t[i]);
+        best = prefix.min(best + usize::from(b != t[gap + i]));
+        if best > limit {
+            return None;
+        }
+    }
+    count!(single_gap_bounds: 1);
+    Some(gap + best)
 }
 
 // Build a feasible script across the *whole* trimmed core instead of

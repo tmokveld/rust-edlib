@@ -565,3 +565,31 @@ fn a_probe_can_finish_a_displacement_without_another_wavefront() {
         assert_eq!(rust_edlib::counters::snapshot().wave_attempts, 0);
     }
 }
+
+#[test]
+fn displaced_script_limits_keep_the_inclusive_cutoff() {
+    let mut rng = common::Rng::new(common::SEED);
+    let q: Vec<_> = rng.bytes(16384).into_iter().map(|b| b % 251).collect();
+    let gap = 512;
+    for extra in [255, 256, 257] {
+        let mut t = q.clone();
+        for i in 0..extra {
+            t[(q.len() - 1) * i / (extra - 1)] = 255;
+        }
+        t.splice(q.len() / 3..q.len() / 3, [255; 512]);
+        // Each absent 255 costs one edit, including the inserted run.
+        let d = gap + extra;
+        assert_eq!(distance(&q, &t), Ok(d));
+        assert_eq!(distance_at_most(&q, &t, d - 1), Ok(None));
+        assert_eq!(distance_at_most(&q, &t, d), Ok(Some(d)));
+        #[cfg(edlib_counters)]
+        rust_edlib::counters::reset();
+        assert_eq!(distance_at_most(&t, &q, 2 * d), Ok(Some(d)));
+        #[cfg(edlib_counters)]
+        {
+            let work = rust_edlib::counters::snapshot();
+            assert_eq!(work.single_gap_attempts, 1);
+            assert_eq!(work.single_gap_bounds, u64::from(extra <= 256));
+        }
+    }
+}

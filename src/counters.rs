@@ -79,6 +79,10 @@ pub struct Counts {
     pub tail_attempts: u64,
     /// Unequal-length diagonal answers, including proven misses.
     pub tail_hits: u64,
+    /// Single-displacement placement scans after a wavefront refusal.
+    pub single_gap_attempts: u64,
+    /// Completed single-displacement scans tightening a score bound.
+    pub single_gap_bounds: u64,
     /// Narrow global wavefront trials, including retries.
     pub wave_attempts: u64,
     /// Exact scores returned from those trials.

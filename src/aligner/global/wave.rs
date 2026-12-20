@@ -59,7 +59,7 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
         (sparse / 2).min(63).min(slack)
     };
     let k = gap + first;
-    let before = trial(q, t, k, cap)?;
+    let mut before = trial(q, t, k, cap)?;
     if before.lower == before.upper || k == cap {
         return Some(before);
     }
@@ -68,6 +68,22 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
     // observed progress only to decide whether another probe is worthwhile.
     let done = len - (before.upper - k);
     let mut stop = cap.min(before.upper) - gap;
+    if skew {
+        // Only scan when neither a stack trial nor the first two
+        // ordinary bands cover the current ceiling. A successful split
+        // either fits on the stack or supplies a narrow Myers bound.
+        let seed = crate::search::initial_slack(gap, len);
+        if stop > limit.max(2 * seed)
+            && let Some(cost) = super::single_gap_bound(q, t, 2 * seed)
+        {
+            debug_assert!((before.lower..cap).contains(&cost));
+            before.upper = cost;
+            stop = cost - gap;
+            if cost == before.lower || stop > limit {
+                return Some(before);
+            }
+        }
+    }
     if stop > limit && gap == 0 && len >= 16384 {
         // Clusters can spoil progress estimates. A diagonal walk can still
         // give a cheap complete budget even when its score isn't optimal.

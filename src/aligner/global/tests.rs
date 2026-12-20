@@ -118,3 +118,35 @@ fn one_through_seven_row_slides_cover_the_extreme_diagonals() {
         }
     }
 }
+
+#[test]
+fn a_completed_gap_scan_agrees_with_every_literal_split() {
+    let words = tiny_words();
+    for q in &words {
+        for t in &words {
+            if t.len() <= q.len() {
+                continue;
+            }
+            let gap = t.len() - q.len();
+            let extra = (0..=q.len())
+                .map(|split| {
+                    q.iter()
+                        .enumerate()
+                        .filter(|&(i, b)| *b != t[if i < split { i } else { i + gap }])
+                        .count()
+                })
+                .min()
+                .unwrap();
+            assert!(scalar(q, t) <= gap + extra);
+            for limit in 0..=q.len() {
+                assert_eq!(
+                    single_gap_bound(q, t, limit),
+                    (extra <= limit).then_some(gap + extra)
+                );
+            }
+        }
+    }
+    // Two separate insertions beat every single split.
+    assert_eq!(single_gap_bound(b"ab", b"xabx", 2), Some(4));
+    assert_eq!(scalar(b"ab", b"xabx"), 2);
+}
