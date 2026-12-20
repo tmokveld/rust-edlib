@@ -82,7 +82,7 @@ fn a_single_extra_edit_is_a_substitution_anywhere() {
 
 #[test]
 fn an_equal_run_can_end_in_any_lane_after_a_dense_prefix() {
-    for n in [31, 32, 33, 255, 256, 257] {
+    for n in [31, 32, 33, 255, 256, 257, 560, 561, 562, 1080] {
         let q = vec![0; n];
         let mut t = q.clone();
         t[..16].fill(255);

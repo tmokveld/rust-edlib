@@ -641,6 +641,11 @@ fn equal_words(q: &[u8], t: &[u8]) -> usize {
             return n + (diff.trailing_zeros() / 8) as usize;
         }
         n += 8;
+        // After a full matching chunk, use the same bulk comparison
+        // as flank trimming. Short runs keep the word-sized lookahead.
+        if n == 32 {
+            return n + common_end::<false>(&q[n..], &t[n..]);
+        }
     }
     n
 }
