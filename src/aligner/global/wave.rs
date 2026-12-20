@@ -1,9 +1,9 @@
 //! Literal global scores with a small budget above the length difference.
 //! A wider trial starts over. Only proved prices survive a discarded frontier.
 //!
-//! Adapted from rattle-alignment's kernel/src/{hybrid,wave}.rt (3792f32).
-//! The proof establishes that search's bounds. This implementation uses
-//! native Rust indexing, a different schedule and the existing Myers fallback.
+//! A miss through k proves a lower bound k+1. Completing the endpoint
+//! diagonal by substitutions gives a feasible upper bound. Use both to
+//! schedule the next trial or the ordinary Myers search.
 
 use super::common_end;
 use crate::word;

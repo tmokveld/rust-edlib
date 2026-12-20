@@ -27,7 +27,7 @@ impl<'a> GlobalProbe<'a> {
         let core = Core::new(query, target);
         Self {
             core,
-            diagonal: certified_diagonal::<true, false>(core.query, core.target, usize::MAX),
+            diagonal: certified_diagonal::<true>(core.query, core.target, usize::MAX),
         }
     }
 
@@ -310,7 +310,6 @@ impl<'a> Core<'a> {
         long_score(short, long, budget, None, work)
     }
 
-    // A hint selects the traversal, never the point at which we can reject.
     // Preserve the old dimension check: only a complete certificate at the
     // original threshold may bypass an otherwise unrepresentable band.
     fn checked_diagonal<const AUTO_PROBE: bool>(
@@ -325,14 +324,11 @@ impl<'a> Core<'a> {
         // Many small verifications can share one partition. Don't repeat a
         // speculative tail classification in every local problem.
         if AUTO_PROBE && short.len() >= 256 && (gap == 0 || standalone && gap < short.len()) {
-            let proof = if first < 32 || gap != 0 {
+            if first < 32 || gap != 0 {
                 checked?;
-                certified_diagonal::<false, true>(short, long, cutoff)
-            } else {
-                let limit = if checked.is_ok() { cutoff } else { usize::MAX };
-                certified_diagonal::<false, false>(self.query, self.target, limit)
-            };
-            if let Some(diagonal) = proof {
+            }
+            let limit = if checked.is_ok() { cutoff } else { usize::MAX };
+            if let Some(diagonal) = certified_diagonal::<false>(short, long, limit) {
                 return Ok(Some(diagonal.score));
             }
         }
@@ -390,8 +386,7 @@ impl<'a> Core<'a> {
         if AUTO_PROBE
             && m >= 256
             && budget.ceiling() >= 32
-            && let Some(diagonal) =
-                certified_diagonal::<true, false>(self.query, self.target, usize::MAX)
+            && let Some(diagonal) = certified_diagonal::<true>(self.query, self.target, usize::MAX)
         {
             return self.finish_diagonal(diagonal, limit);
         }
@@ -567,10 +562,9 @@ struct Diagonal {
 }
 
 // Certify an exact diagonal script or return cutoff+1 on a proven prefix
-// miss. As in rattle-alignment's kernel/src/alphabet.rt we can price an
-// unmatched tail. Here a crossing argument extends early rejection to
-// unequal lengths as well. Probes and traces request the full proof.
-fn certified_diagonal<const COUNT_RUNS: bool, const SPARSE: bool>(
+// miss. A target-prefix crossing suffices even for unequal lengths.
+// Probes and traces request the full proof.
+fn certified_diagonal<const COUNT_RUNS: bool>(
     query: &[u8],
     target: &[u8],
     cutoff: usize,
@@ -588,9 +582,15 @@ fn certified_diagonal<const COUNT_RUNS: bool, const SPARSE: bool>(
     // one surplus byte, and the diagonal changes exactly that many bytes.
     let (mut from, mut to) = ([0u64; 4], [0u64; 4]);
     let (mut score, mut groups, mut previous_end) = (0, 0, 0);
-    let mut bytes = query.iter().zip(target).enumerate();
-    while let Some((i, (&x, &y))) = bytes.next() {
+    let mut i = 0;
+    let paired = &target[..query.len()];
+    while i < query.len() {
+        let (x, y) = (query[i], paired[i]);
         if x == y {
+            i += 1;
+            if !COUNT_RUNS {
+                i += equal_words(&query[i..], &paired[i..]);
+            }
             continue;
         }
         let (xi, yi) = (usize::from(x / 64), usize::from(y / 64));
@@ -613,13 +613,7 @@ fn certified_diagonal<const COUNT_RUNS: bool, const SPARSE: bool>(
             count!(tail_hits: gap != 0);
             return Some(Diagonal { score, groups });
         }
-        if SPARSE && query.get(i + 1) == target.get(i + 1) {
-            // A late conflict must not add a bytewise scan of long equal runs.
-            let matches = common_end::<false>(&query[i + 1..], &target[i + 1..]);
-            if matches != 0 {
-                bytes.nth(matches - 1);
-            }
-        }
+        i += 1;
     }
     // A target-only tail needs one edit per byte on our script. Charge
     // those bytes to the same potential only if no source tag conflicts.
@@ -633,6 +627,22 @@ fn certified_diagonal<const COUNT_RUNS: bool, const SPARSE: bool>(
         score: score + gap,
         groups,
     })
+}
+
+// Skip complete matching words and the matching bytes before the first
+// difference. The caller handles any final short word. A dense prefix
+// does not predict how many equal bytes follow it.
+#[inline]
+fn equal_words(q: &[u8], t: &[u8]) -> usize {
+    let mut n = 0;
+    for (&x, &y) in q.as_chunks::<8>().0.iter().zip(t.as_chunks::<8>().0) {
+        let diff = u64::from_le_bytes(x) ^ u64::from_le_bytes(y);
+        if diff != 0 {
+            return n + (diff.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    n
 }
 
 // Literal, trimmed multiword cores. Nested verifications and external
@@ -798,8 +808,7 @@ fn sparse_bound(mut a: &[u8], mut b: &[u8], cutoff: Option<usize>) -> Option<usi
     None
 }
 
-// As in rattle-alignment's kernel/src/skew.rt, after paying the length
-// gap a skipped long byte is free, a substitution
+// After paying the length gap a skipped long byte is free, a substitution
 // costs one, and a skipped short byte costs two. Track the longest prefixes
 // embeddable at zero and one extra cost. On each long byte the second
 // frontier can match or spend its substitution at the old free frontier.

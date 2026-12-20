@@ -28,7 +28,7 @@ fn mismatch_classes_prove_only_complete_scores_or_misses() {
             }
             let d = scalar(q, t);
             for k in 0..=t.len() {
-                if let Some(hit) = certified_diagonal::<false, true>(q, t, k) {
+                if let Some(hit) = certified_diagonal::<false>(q, t, k) {
                     // A prefix proof can rule out k without proving an exact score.
                     assert_eq!(
                         hit.score.min(k + 1),
@@ -52,7 +52,7 @@ fn an_unequal_tail_must_respect_every_source_tag_word() {
     t.extend([1, 2, 3]);
     let d = changed.len() + 3;
     assert_eq!(
-        certified_diagonal::<false, true>(&q, &t, usize::MAX)
+        certified_diagonal::<false>(&q, &t, usize::MAX)
             .unwrap()
             .score,
         d
@@ -60,8 +60,8 @@ fn an_unequal_tail_must_respect_every_source_tag_word() {
     assert_eq!(scalar(&q, &t), d);
     for byte in changed {
         t[513] = byte;
-        assert!(certified_diagonal::<false, true>(&q, &t, usize::MAX).is_none());
-        let miss = certified_diagonal::<false, true>(&q, &t, 6).unwrap();
+        assert!(certified_diagonal::<false>(&q, &t, usize::MAX).is_none());
+        let miss = certified_diagonal::<false>(&q, &t, 6).unwrap();
         assert_eq!(miss.score, 7);
         assert!(scalar(&q, &t) > 6);
     }
@@ -76,6 +76,24 @@ fn a_single_extra_edit_is_a_substitution_anywhere() {
                 let gap = t.len() - q.len();
                 assert_eq!(one_more(q, t), scalar(q, t) <= gap + 1, "q={q:?}, t={t:?}");
             }
+        }
+    }
+}
+
+#[test]
+fn an_equal_run_can_end_in_any_lane_after_a_dense_prefix() {
+    for n in [31, 32, 33, 255, 256, 257] {
+        let q = vec![0; n];
+        let mut t = q.clone();
+        t[..16].fill(255);
+        for i in 16..n {
+            t[i] = 128;
+            let hit = certified_diagonal::<false>(&q, &t, usize::MAX).unwrap();
+            assert_eq!(hit.score, 17);
+            let runs = certified_diagonal::<true>(&q, &t, usize::MAX).unwrap();
+            assert_eq!(runs.score, hit.score);
+            assert_eq!(runs.groups, 1 + usize::from(i != 16));
+            t[i] = 0;
         }
     }
 }
