@@ -514,3 +514,29 @@ fn skew_can_spend_one_substitution_before_the_first_missing_byte() {
     check(&q, &t, gap + 2);
     assert_eq!(distance_at_most(&q, &t, gap + 1), Ok(None));
 }
+
+#[test]
+fn a_full_first_word_can_slide_by_one_row_at_the_cutoff() {
+    // Matching target prefix [1,0,2] takes at least two edits from every
+    // query row. Each following 255 needs a separate edit.
+    let q: Vec<_> = (0..257).map(|i| (i % 251) as u8).collect();
+    for d in 57..=64 {
+        let mut t = q.clone();
+        t.swap(0, 1);
+        t[q.len() - d + 2..].fill(255);
+        assert_eq!(scalar(&q, &t), d);
+        for (a, b) in [(&q, &t), (&t, &q)] {
+            for k in [d - 1, d, d + 1] {
+                #[cfg(edlib_counters)]
+                rust_edlib::counters::reset();
+                assert_eq!(distance_at_most(a, b, k), Ok((d <= k).then_some(d)));
+                #[cfg(edlib_counters)]
+                if d <= k && k <= 63 {
+                    let counts = rust_edlib::counters::snapshot();
+                    assert_eq!(counts.words, q.len() as u64);
+                    assert_eq!(counts.profiles, 1);
+                }
+            }
+        }
+    }
+}

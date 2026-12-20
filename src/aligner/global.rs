@@ -676,7 +676,7 @@ fn long_score(
         }
         hint = None;
     }
-    let mut script = if budget.ceiling() <= word::BAND {
+    let mut script = if budget.ceiling() <= word::SCORE_BAND {
         None
     } else {
         sparse_bound(short, long, budget.cutoff)
@@ -706,7 +706,7 @@ fn long_score(
         }
     }
     let limit = script.unwrap_or(budget.ceiling());
-    if limit <= word::BAND {
+    if limit <= word::SCORE_BAND {
         return Ok(attempt!(limit, word::sliding(short, long, limit)));
     }
     // With no pilot, keep the ordinary profile and scratch out of the

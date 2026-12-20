@@ -97,3 +97,24 @@ fn an_equal_run_can_end_in_any_lane_after_a_dense_prefix() {
         }
     }
 }
+
+#[test]
+fn one_through_seven_row_slides_cover_the_extreme_diagonals() {
+    for n in [65, 130, 193] {
+        let q: Vec<_> = (0..n).map(|i| ((i * 197) % 251) as u8).collect();
+        for k in word::BAND + 1..=word::SCORE_BAND {
+            for gap in 0..=k {
+                let below = (k - gap) / 2;
+                let above = gap + below;
+                let pad = vec![255; above];
+                for t in [
+                    [&q[below..], &pad].concat(),
+                    [&pad[..], &q[..n - below]].concat(),
+                ] {
+                    let d = scalar(&q, &t);
+                    assert_eq!(word::sliding(&q, &t, k), (d <= k).then_some(d));
+                }
+            }
+        }
+    }
+}

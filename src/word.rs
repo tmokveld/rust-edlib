@@ -3,7 +3,8 @@
 use crate::kernel::{advance_single, horizontal};
 
 pub(super) const WIDTH: usize = u64::BITS as usize;
-pub(super) const BAND: usize = WIDTH - 8; // Advance at least eight rows per full tile.
+pub(super) const BAND: usize = WIDTH - 8; // Minimum stride of eight for hints and traces.
+pub(super) const SCORE_BAND: usize = WIDTH - 1; // A score tile can advance just one row.
 
 struct Column {
     positive: u64,
@@ -173,15 +174,18 @@ fn scan(
 ) -> Option<usize> {
     debug_assert!(query.len() > WIDTH && query.len() <= target.len());
     let gap = target.len() - query.len();
-    debug_assert!(gap <= k && (1..=BAND).contains(&k));
+    debug_assert!(gap <= k && (1..=SCORE_BAND).contains(&k));
     let mut masks = masks(&query[..WIDTH]);
     let mut col = Column::INITIAL;
     // Finish each tile when the lowest viable diagonal reaches its bottom
     // row. After the slide, its top boundary is above every viable row of
     // the next column. No path costing <= k needs the discarded rows.
-    // Keep a fixed stride for the mask rotation even at tighter cutoffs.
-    let below = (BAND - gap) / 2;
-    let step = WIDTH - BAND;
+    // At the tile end the highest viable row is at least WIDTH-span
+    // rows below its old top. Preserve the usual eight-row stride
+    // through BAND and allow smaller positive shifts up to price 63.
+    let span = BAND.max(k);
+    let below = (span - gap) / 2;
+    let step = WIDTH - span;
     let (mut base, mut start, mut top) = (0, 0, 0);
     loop {
         let remaining = query.len() - base;
