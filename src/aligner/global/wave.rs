@@ -134,12 +134,20 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
 // Estimate the chance of a match away from the main diagonal. A burst
 // in the target can hide an otherwise repetitive alphabet. Compare pairs
 // from the source alone, at two offsets to include alternating bytes.
+// Sample across the core so a short repeat cannot hide a sparse tail.
 // This changes only which complete search consumes the price bound.
 fn frequent_matches(q: &[u8]) -> bool {
     let mut repeats = 0;
-    for window in q[..66].windows(3) {
-        repeats += usize::from(window[0] == window[1]);
-        repeats += usize::from(window[0] == window[2]);
+    let stride = q.len() / 8;
+    for i in 0..8 {
+        let start = i * stride + stride / 2;
+        let mut local = 0;
+        for window in q[start..start + 10].windows(3) {
+            local += usize::from(window[0] == window[1]);
+            local += usize::from(window[0] == window[2]);
+        }
+        // One homogeneous block cannot settle a mixed sample.
+        repeats += local.min(8);
     }
     repeats >= 16
 }

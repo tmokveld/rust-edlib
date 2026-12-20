@@ -162,6 +162,11 @@ fn failed_progress_allows_a_sparse_alphabet_to_use_the_script_price() {
             })
             .collect();
         assert_eq!(frequent_matches(&q), modulus == 2);
+        let mut mixed = q.clone();
+        for (i, b) in mixed[..128].iter_mut().enumerate() {
+            *b = if modulus == 2 { i as u8 } else { 0 };
+        }
+        assert_eq!(frequent_matches(&mixed), modulus == 2);
         let mut t = q.clone();
         t[..STACK_SLACK - 1].fill(255);
         t[n - 1] = 255;
