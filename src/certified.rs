@@ -31,8 +31,8 @@ const LONG: usize = 1 << 16;
 const MAX_LEN: usize = 1 << 21;
 
 // These are work estimates, not edit bounds. A narrow feasible script is a
-// reason to keep Myers even on a million bytes. Charging a larger minimum
-// to scores reflects the absence of reverse/replay work on that route.
+// reason to keep Myers even on a million bytes. Score-only cuts can pay
+// for themselves before a full corridor or a trace would.
 fn worthwhile(n: usize, m: usize, ceiling: usize, path: bool) -> bool {
     let shorter = n.min(m);
     let longer = n.max(m);
@@ -50,8 +50,18 @@ fn worthwhile(n: usize, m: usize, ceiling: usize, path: bool) -> bool {
     slack >= crossover(shorter, path)
 }
 
+fn score_partition(shorter: usize, path: bool) -> bool {
+    !path && (LONG..=partition::MAX_LEN).contains(&shorter)
+}
+
 fn crossover(shorter: usize, path: bool) -> usize {
-    let base = if path { 2304 } else { 3072 };
+    let base = if path {
+        2304
+    } else if score_partition(shorter, path) {
+        1536
+    } else {
+        3072
+    };
     // Price the preparation in units of an ordinary 64-bit band. On x86
     // vector strips reduce the cost of that band much more than the cost of
     // the index, pilot and refill. No assumed discount on runtime fallback.
@@ -143,12 +153,22 @@ fn solve(q: &[u8], t: &[u8], limit: usize, upper: usize, path: bool) -> Option<A
     if partition::repetitive(q) {
         return None;
     }
-    pieces(q, t, limit, path).or_else(|| region(q, t, limit, path, upper))
+    if let Some(hit) = pieces(q, t, limit, path) {
+        return Some(hit);
+    }
+    // Below the usual corridor threshold, pay for only one speculative
+    // proof. A failed partition still has the ordinary Myers fallback.
+    let n = q.len().min(t.len());
+    let slack = upper.min(limit).saturating_sub(q.len().abs_diff(t.len()));
+    if score_partition(n, path) && slack < 2 * crossover(n, path) {
+        return None;
+    }
+    region(q, t, limit, path, upper)
 }
 
 fn pieces(q: &[u8], t: &[u8], limit: usize, path: bool) -> Option<Answer> {
     if q.len().min(t.len()) < LONG
-        || q.len().max(t.len()) > 1 << 20
+        || q.len().max(t.len()) > partition::MAX_LEN
         || q.len().abs_diff(t.len()) > q.len().min(t.len()) / witness::SEED
     {
         return None;

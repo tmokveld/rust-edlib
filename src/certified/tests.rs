@@ -330,3 +330,33 @@ fn no_evidence_survives_a_failed_speculation() {
         )
     );
 }
+
+#[test]
+fn a_moderate_score_band_pays_for_only_the_partition() {
+    let q = sample(LONG);
+    let mut t = q.clone();
+    let mut d = 0;
+    for x in t.iter_mut().step_by(24) {
+        *x = 255;
+        d += 1;
+    }
+    // Every 255 requires an edit. No 64-byte interior can match.
+    let band = crossover(LONG, false);
+    assert!(band < d && d < 2 * band);
+    assert!(matches!(
+        attempt(&q, &t, d, Some(d), false),
+        Some(Answer::Score(x)) if x == d
+    ));
+    assert!(matches!(
+        attempt(&q, &t, d - 1, Some(d), false),
+        Some(Answer::Miss)
+    ));
+
+    // With no exact interior cut, decline the speculative proof. The
+    // public score then rejects by its ordinary complete solver.
+    t.fill(255);
+    t[..2].copy_from_slice(&q[..2]);
+    t[..2].reverse();
+    assert!(attempt(&q, &t, d, None, false).is_none());
+    assert_eq!(distance_at_most(&q, &t, d), Ok(None));
+}

@@ -11,7 +11,7 @@ use crate::path::{Output, Recovery};
 use crate::{AlignError, EditOperation, RunAlignment};
 
 const MIN_LEN: usize = 64 * 1024;
-const MAX_LEN: usize = 1 << 20;
+pub(super) const MAX_LEN: usize = 1 << 20;
 const TILE: usize = 256;
 const MAX_TILE: usize = 8192;
 const _: () = {
