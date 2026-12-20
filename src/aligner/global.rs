@@ -627,9 +627,11 @@ fn certified_diagonal<const COUNT_RUNS: bool>(
             let diff = a ^ b;
             if diff == 0 {
                 i += 8;
-                if i + 32 <= query.len() && query[i..i + 32] == paired[i..i + 32] {
-                    i += 32;
-                    i += common_end::<false>(&query[i..], &paired[i..]);
+                // After a mixed word, three equal words complete a 32-byte
+                // chunk. Only then switch to bulk equality.
+                if i + 16 <= query.len() && query[i..i + 16] == paired[i..i + 16] {
+                    i += 16;
+                    i += matching_words(&query[i..], &paired[i..]);
                 }
                 continue;
             }
@@ -678,6 +680,18 @@ fn certified_diagonal<const COUNT_RUNS: bool>(
         score: score + gap,
         groups,
     })
+}
+
+// As in common_end, skip whole matching chunks. Leave the first
+// mixed chunk to the classifier so its equal prefix does not need
+// a separate byte-at-a-time scan.
+#[inline]
+fn matching_words(mut q: &[u8], mut t: &[u8]) -> usize {
+    let len = q.len();
+    #[cfg(target_arch = "x86_64")]
+    skip_equal::<false, 512>(&mut q, &mut t);
+    skip_equal::<false, 32>(&mut q, &mut t);
+    len - q.len()
 }
 
 // Only standalone literal scores should try a wavefront. A GlobalProbe

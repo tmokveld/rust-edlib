@@ -265,3 +265,30 @@ fn tag_conflicts_cross_words_even_after_a_long_equal_run() {
         }
     }
 }
+
+#[test]
+fn dense_and_sparse_regions_share_tags_and_run_boundaries() {
+    // The second difference can land on either side of the first
+    // full word. Change density twice before the final group.
+    for next in 1..=16 {
+        for tail in [7, 8, 31, 32, 33, 511, 512, 513] {
+            let mut q = [0; 768];
+            let mut t = q;
+            t[0] = 128;
+            t[next..next + 17].fill(255);
+            t[99..137].fill(255);
+            let end = 137 + tail;
+            t[end] = 128;
+            let full = certified_diagonal::<true>(&q, &t, usize::MAX).unwrap();
+            assert_eq!(full.score, 57);
+            assert_eq!(full.groups, 3 + usize::from(next != 1));
+            for k in [0, 1, 16, 17, 18, 55, 56, 57] {
+                let hit = certified_diagonal::<false>(&q, &t, k).unwrap();
+                assert_eq!(hit.score, (k + 1).min(57));
+            }
+            q[end] = 255;
+            assert!(certified_diagonal::<true>(&q, &t, usize::MAX).is_none());
+            assert!(certified_diagonal::<false>(&q, &t, usize::MAX).is_none());
+        }
+    }
+}
