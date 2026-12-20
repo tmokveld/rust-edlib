@@ -516,6 +516,44 @@ fn skew_can_spend_one_substitution_before_the_first_missing_byte() {
 }
 
 #[test]
+fn a_skipped_short_byte_costs_two_extra_edits_at_either_end() {
+    // The initial 255 is absent. Replacing it would lose the only 254.
+    // Skipping it lets all other bytes match, attaining gap + 2.
+    let mut q = [&[255, 254][..], &[1; 127]].concat();
+    let mut t = [&q[1..], &[0; 130]].concat();
+    let gap = t.len() - q.len();
+    for _ in 0..2 {
+        assert_eq!(scalar(&q, &t), gap + 2);
+        check(&q, &t, gap + 2);
+        #[cfg(edlib_counters)]
+        {
+            rust_edlib::counters::reset();
+            assert_eq!(distance_at_most(&q, &t, gap + 2), Ok(Some(gap + 2)));
+            let counts = rust_edlib::counters::snapshot();
+            assert_eq!(counts.extra_hits, 1);
+            assert_eq!(counts.words, 0);
+        }
+        q.reverse();
+        t.reverse();
+    }
+}
+
+#[test]
+fn the_first_finished_skew_frontier_can_be_more_expensive() {
+    let q = [&[255][..], &[1; 127], &[254]].concat();
+    // Two substitutions finish at the first 0 after the run. Waiting for
+    // the final 254 avoids the second substitution. The 255 is absent.
+    let mut t = [&[0][..], &[1; 127], &[0; 128], &[254, 0]].concat();
+    let gap = t.len() - q.len();
+    check(&q, &t, gap + 1);
+    t[1] = 0;
+    check(&q, &t, gap + 2);
+    t[2] = 0;
+    check(&q, &t, gap + 3);
+    assert_eq!(distance_at_most(&q, &t, gap + 2), Ok(None));
+}
+
+#[test]
 fn a_full_first_word_can_slide_by_one_row_at_the_cutoff() {
     // Matching target prefix [1,0,2] takes at least two edits from every
     // query row. Each following 255 needs a separate edit.

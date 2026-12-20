@@ -68,13 +68,25 @@ fn an_unequal_tail_must_respect_every_source_tag_word() {
 }
 
 #[test]
-fn a_single_extra_edit_is_a_substitution_anywhere() {
+fn the_first_two_excesses_include_substitutions_and_a_skip() {
     let words = tiny_words();
     for q in &words {
         for t in &words {
             if q.len() <= t.len() {
                 let gap = t.len() - q.len();
-                assert_eq!(one_more(q, t), scalar(q, t) <= gap + 1, "q={q:?}, t={t:?}");
+                let d = scalar(q, t);
+                // The caller first excludes a zero excess by embedding.
+                let extra = (d - gap).max(1);
+                assert_eq!(
+                    small_excess::<false>(q, t),
+                    (d <= gap + 1).then_some(1),
+                    "q={q:?}, t={t:?}"
+                );
+                assert_eq!(
+                    small_excess::<true>(q, t),
+                    (d <= gap + 2).then_some(extra),
+                    "q={q:?}, t={t:?}"
+                );
             }
         }
     }

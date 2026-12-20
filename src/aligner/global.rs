@@ -686,18 +686,23 @@ fn long_score<const AUTO_PROBE: bool>(
     work: &mut impl Workspace,
 ) -> Result<Option<usize>, AlignError> {
     // A large mandatory gap makes even a narrow-slack Myers pass wide.
-    // Keep the greedy embedding first. Only its failure makes g+1 exact.
+    // Keep the greedy embedding first. Only then can an extra cost be exact.
     if budget.lower >= short.len() {
         if subsequence_blocks(short, long, |_, _| {}).is_some() {
             return Ok(Some(budget.lower));
         }
         if work.reusable().is_none() {
             count!(extra_attempts: 1);
-            let price = budget.lower + 1;
-            let hit = one_more(short, long);
-            if hit || budget.cutoff == Some(price) {
+            let slack = budget.ceiling() - budget.lower;
+            debug_assert!(slack > 0);
+            let extra = if slack == 1 {
+                small_excess::<false>(short, long)
+            } else {
+                small_excess::<true>(short, long)
+            };
+            if extra.is_some() || slack <= 2 {
                 count!(extra_hits: 1);
-                return Ok(hit.then_some(price));
+                return Ok(extra.map(|d| budget.lower + d));
             }
         }
     }
@@ -870,21 +875,30 @@ fn sparse_bound(mut a: &[u8], mut b: &[u8], cutoff: Option<usize>) -> Option<usi
     None
 }
 
-// After paying the length gap a skipped long byte is free, a substitution
-// costs one, and a skipped short byte costs two. Track the longest prefixes
-// embeddable at zero and one extra cost. On each long byte the second
-// frontier can match or spend its substitution at the old free frontier.
-fn one_more(short: &[u8], long: &[u8]) -> bool {
-    let (mut free, mut paid) = (0, 0);
+// At (i,j), subtract j-i from the price. Skipping a long byte is now
+// free, substituting costs one and skipping a short byte costs two.
+// Track the longest short prefix affordable at each excess for column j.
+// Matching from a smaller prefix cannot beat skipping the current long
+// byte at that frontier. A substitution uses the previous
+// column's cheaper frontier. Skipping a short byte uses the current
+// column's free frontier, including the initial skip at column zero.
+fn small_excess<const TWO: bool>(short: &[u8], long: &[u8]) -> Option<usize> {
+    let (mut free, mut one, mut two) = (0, 0, 1);
     for &byte in long {
-        debug_assert!(free <= paid && paid < short.len());
-        paid = (paid + usize::from(short[paid] == byte)).max(free + 1);
-        if paid == short.len() {
-            return true;
+        debug_assert!(free <= one && one < short.len());
+        let old_one = one;
+        one = (one + usize::from(short[one] == byte)).max(free + 1);
+        if one == short.len() {
+            return Some(1);
         }
         free += usize::from(short[free] == byte);
+        // Reaching the end at two does not rule out reaching it later at one.
+        if TWO && two < short.len() {
+            two = (two + usize::from(short[two] == byte)).max(old_one.max(free) + 1);
+        }
+        debug_assert!(!TWO || one <= two && two <= short.len());
     }
-    false
+    (TWO && two == short.len()).then_some(2)
 }
 
 // Earliest matches leave the most room for all remaining bytes. In a nonempty
