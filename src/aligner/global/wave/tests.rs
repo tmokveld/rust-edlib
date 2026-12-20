@@ -178,9 +178,39 @@ fn failed_progress_allows_a_sparse_alphabet_to_use_the_script_price() {
         assert_eq!(bounds.upper, d);
         // Alternating bytes can realign on an earlier diagonal and
         // make good pilot progress even before the inserted run.
-        let declined = modulus == 2 && !periodic;
+        let declined = !periodic && (modulus == 2 || crate::kernel::x86_strips_available());
         assert_eq!(bounds.lower, if declined { gap + 9 } else { d });
         assert_eq!(crate::distance(&t, &q), Ok(d));
+        assert_eq!(crate::distance_at_most(&q, &t, d - 1), Ok(None));
+        assert_eq!(crate::distance_at_most(&t, &q, d), Ok(Some(d)));
+    }
+}
+
+#[test]
+fn a_short_sparse_burst_can_pay_even_beside_x86_strips() {
+    let n = 16_384;
+    let gap = 768;
+    let mut seed = 0x6649_4035_a031_8309u64;
+    let q: Vec<_> = (0..n)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) % 193) as u8
+        })
+        .collect();
+    // Compare price bounds either side of one reach per four words.
+    for excess in [n / 256, n / 256 + 1] {
+        let mut t = q.clone();
+        t[..excess - 1].fill(255);
+        t[n - 1] = 255;
+        t.splice(n / 2..n / 2, std::iter::repeat_n(254, gap));
+        let d = gap + excess;
+        let pilot = trial(&q, &t, gap + 8, t.len()).unwrap();
+        assert!(n - (pilot.upper - (gap + 8)) < n / 16);
+        let b = search(&q, &t, t.len()).unwrap();
+        let defer = crate::kernel::x86_strips_available() && excess > n / 256;
+        assert_eq!(b.lower, if defer { gap + 9 } else { d });
+        assert_eq!(b.upper, d);
+        assert_eq!(crate::distance(&q, &t), Ok(d));
         assert_eq!(crate::distance_at_most(&q, &t, d - 1), Ok(None));
         assert_eq!(crate::distance_at_most(&t, &q, d), Ok(Some(d)));
     }

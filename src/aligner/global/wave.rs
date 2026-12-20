@@ -86,8 +86,18 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
             // if most extensions fail at the first byte. Compare gap ×
             // excess reaches to gap × len/64 words. Allow one eighth as
             // many reaches for frequent matches and longer extensions.
-            if done < len / 16 && stop > sparse / 8 && (stop > sparse || frequent_matches(q)) {
-                return Some(before);
+            // Even with cheap extensions, four or more independent words
+            // can share one x86 strip update. Discount the remaining work
+            // only on targets where these kernels are available.
+            if done < len / 16 && stop > sparse / 8 {
+                let words = if crate::kernel::x86_strips_available() {
+                    sparse / 4
+                } else {
+                    sparse
+                };
+                if stop > words || frequent_matches(q) {
+                    return Some(before);
+                }
             }
             // At cost = gap + limit + 1 a miss through the stack
             // limit proves that the one-gap script itself is optimal.
