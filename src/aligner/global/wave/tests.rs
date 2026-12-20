@@ -145,3 +145,38 @@ fn a_single_gap_can_tighten_myers_or_close_the_last_stack_layer() {
     assert_eq!(crate::distance_at_most(&q, &t, d), Ok(None));
     assert_eq!(crate::distance_at_most(&q, &t, d + 1), Ok(Some(d + 1)));
 }
+
+#[test]
+fn failed_progress_allows_a_sparse_alphabet_to_use_the_script_price() {
+    let n = 16_384;
+    let gap = 768;
+    for (modulus, periodic) in [(2, false), (2, true), (193, false)] {
+        let mut seed = 0x5851_f42d_4c95_7f2d_u64;
+        let q: Vec<_> = (0..n)
+            .map(|i| {
+                seed ^= seed << 7;
+                seed ^= seed >> 17;
+                seed ^= seed << 39;
+                let value = if periodic { i } else { (seed >> 24) as usize };
+                (value % modulus) as u8
+            })
+            .collect();
+        assert_eq!(frequent_matches(&q), modulus == 2);
+        let mut t = q.clone();
+        t[..STACK_SLACK - 1].fill(255);
+        t[n - 1] = 255;
+        t.splice(n / 2..n / 2, std::iter::repeat_n(254, gap));
+        // Every 254 and 255 is absent from q. The script attains the
+        // independent lower bound for both extension schedules.
+        let d = gap + STACK_SLACK;
+        let bounds = search(&q, &t, t.len()).unwrap();
+        assert_eq!(bounds.upper, d);
+        // Alternating bytes can realign on an earlier diagonal and
+        // make good pilot progress even before the inserted run.
+        let declined = modulus == 2 && !periodic;
+        assert_eq!(bounds.lower, if declined { gap + 9 } else { d });
+        assert_eq!(crate::distance(&t, &q), Ok(d));
+        assert_eq!(crate::distance_at_most(&q, &t, d - 1), Ok(None));
+        assert_eq!(crate::distance_at_most(&t, &q, d), Ok(Some(d)));
+    }
+}

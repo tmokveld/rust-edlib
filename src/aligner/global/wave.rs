@@ -79,12 +79,14 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
             debug_assert!((before.lower..cap).contains(&cost));
             before.upper = cost;
             stop = cost - gap;
-            // An excess of len / 512 spends roughly a quarter of a
-            // pruned Myers pass's word count on scalar reaches. Above
-            // that, require the same progress as the forecast below
-            // (8 * 1.5 / 192 = 1/16). A dense prefix can make each
-            // displaced reach more expensive than a whole word.
-            if cost == before.lower || stop > limit + 1 || (stop > sparse / 8 && done < len / 16) {
+            if cost == before.lower || stop > limit + 1 {
+                return Some(before);
+            }
+            // With little pilot progress, a full wave can still be cheap
+            // if most extensions fail at the first byte. Compare gap ×
+            // excess reaches to gap × len/64 words. Allow one eighth as
+            // many reaches for frequent matches and longer extensions.
+            if done < len / 16 && stop > sparse / 8 && (stop > sparse || frequent_matches(q)) {
                 return Some(before);
             }
             // At cost = gap + limit + 1 a miss through the stack
@@ -127,6 +129,19 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
         lower: after.lower,
         upper: before.upper.min(after.upper),
     })
+}
+
+// Estimate the chance of a match away from the main diagonal. A burst
+// in the target can hide an otherwise repetitive alphabet. Compare pairs
+// from the source alone, at two offsets to include alternating bytes.
+// This changes only which complete search consumes the price bound.
+fn frequent_matches(q: &[u8]) -> bool {
+    let mut repeats = 0;
+    for window in q[..66].windows(3) {
+        repeats += usize::from(window[0] == window[1]);
+        repeats += usize::from(window[0] == window[2]);
+    }
+    repeats >= 16
 }
 
 fn mismatches(q: &[u8], t: &[u8], limit: usize) -> Option<usize> {
