@@ -253,3 +253,47 @@ fn a_short_sparse_burst_can_pay_even_beside_x86_strips() {
         assert_eq!(crate::distance_at_most(&t, &q, d), Ok(Some(d)));
     }
 }
+
+#[test]
+fn loose_cutoff_can_pay_for_a_capped_displacement_forecast() {
+    let n = 32768;
+    let gap = 512;
+    let q: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+    let mut t = q.clone();
+    let excess = 161;
+    for i in 0..excess {
+        t[i * (n - 1) / (excess - 1)] = 255;
+    }
+    for at in [2 * n / 3, n / 3] {
+        t.splice(at..at, std::iter::repeat_n(254, gap / 2));
+    }
+    // Every 254 and 255 needs its own edit. This script attains the sum.
+    let d = gap + excess;
+    let k = 4 * (gap + STACK_SLACK);
+    let pilot = trial(&q, &t, gap + 8, k).unwrap();
+    let done = n - (pilot.upper - (gap + 8));
+    assert!((n.div_ceil(24)..n / 16).contains(&done), "{done}");
+    assert_eq!(search(&q, &t, k - 1).unwrap().lower, gap + 9);
+    let b = search(&q, &t, k).unwrap();
+    assert_eq!((b.lower, b.upper), (d, d));
+
+    // The same early progress can precede a dense tail. The speculative
+    // miss can raise the lower bound but cannot reject the full request.
+    let mut burst = t.clone();
+    let middle = n / 2;
+    burst[middle..middle + 512].fill(255);
+    let price = burst.iter().filter(|&&x| x >= 254).count();
+    let b = search(&q, &burst, k).unwrap();
+    assert_eq!(b.lower, gap + STACK_SLACK + 1);
+    assert!(b.upper >= price);
+    for (target, score) in [(&t, d), (&burst, price)] {
+        for (a, b) in [(&q, target), (target, &q)] {
+            for cutoff in [score - 1, score, k - 1, k, usize::MAX] {
+                assert_eq!(
+                    crate::distance_at_most(a, b, cutoff),
+                    Ok((cutoff >= score).then_some(score))
+                );
+            }
+        }
+    }
+}

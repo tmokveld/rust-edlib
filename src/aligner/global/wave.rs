@@ -94,13 +94,25 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
             stop = d;
         }
     }
+    // A restrictive but loose cap can buy a much wider Myers band than
+    // unbounded widening would start with. If the unpadded extrapolation
+    // fits on the stack (8 * len / done <= 192), allow the safety margin
+    // to stop at its edge. Charge at most len/64 reaches per layer and
+    // require a cap at least four times the trial depth to account for
+    // four Myers words sharing a vector strip. This is a cost estimate.
+    let wide_band = skew
+        && stop > limit
+        && cap < t.len()
+        && gap + limit <= cap / 4
+        && limit < sparse
+        && done >= len.div_ceil(STACK_SLACK / 8);
     let next = if stop <= limit && (cap > word::BAND || done >= len / 8) {
         stop
     } else if done >= len / 24 {
         let estimate = len.saturating_mul(first + first / 2) / done;
         // A long mandatory gap makes a failed full-width trial costly.
         // Keep the original Myers route if even the forecast exceeds it.
-        if estimate > limit {
+        if estimate > limit && !wide_band {
             return Some(before);
         }
         // Leave headroom for nonuniform progress near the stack limit.
@@ -131,7 +143,7 @@ pub(super) fn search(q: &[u8], t: &[u8], cap: usize) -> Option<Bounds> {
         } else {
             sparse
         };
-        if next > words || frequent_matches(q) {
+        if (next > words && !wide_band) || frequent_matches(q) {
             return Some(before);
         }
     }
