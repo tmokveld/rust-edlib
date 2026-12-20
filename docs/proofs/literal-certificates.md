@@ -49,10 +49,9 @@ sum sets the high bit exactly when a low bit of that byte was nonzero.
 The OR also marks a difference in the high bit itself. The final mask
 therefore leaves bit `8j+7` set exactly when byte `j` differs.
 
-For nonzero markers, count trailing zero bits and round down to a
-multiple of eight. The result `8j` is between 0 and 56. Right-shifting
-each original word by this amount and keeping its low byte recovers
-the differing pair at index `i+j` in a word starting at `i`. Clearing
+For nonzero markers, divide the trailing zero count by eight. The
+result `j` is between 0 and 7. Both slices have at least eight bytes
+starting at `i`, so the differing pair at `i+j` is in bounds. Clearing
 the lowest set bit visits each mismatch once, in input order. This
 preserves the first conflict, the first prefix exceeding a cutoff
 and the exact run boundaries, including a run spanning two words.
