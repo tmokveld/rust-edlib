@@ -220,3 +220,48 @@ fn only_the_original_complete_proof_can_bypass_a_dimension_error() {
         Err(AlignError::InputTooLong)
     );
 }
+
+#[test]
+fn classify_every_mismatch_lane_and_group_boundary() {
+    // Every nonzero target byte needs an edit. Exercise carries in both
+    // directions at byte boundaries, including the high bit alone.
+    let q = [0; 49];
+    for n in [8, 9, 15, 16, 17, 39, 40, 41, 47, 48, 49] {
+        for mask in 0..=255 {
+            let mut t = [0u8; 49];
+            for (i, byte) in t[..n].iter_mut().enumerate() {
+                if mask & (1 << (i % 8)) != 0 {
+                    *byte = [1, 127, 128, 255][(i + i / 8) % 4];
+                }
+            }
+            let (q, t) = (&q[..n], &t[..n]);
+            let d = t.iter().filter(|&&b| b != 0).count();
+            let groups = t.split(|&b| b == 0).filter(|s| !s.is_empty()).count();
+            let hit = certified_diagonal::<true>(q, t, usize::MAX).unwrap();
+            assert_eq!((hit.score, hit.groups), (d, groups));
+            for k in [0, d / 2, d.saturating_sub(1), d] {
+                let hit = certified_diagonal::<false>(q, t, k).unwrap();
+                assert_eq!(hit.score, d.min(k + 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn tag_conflicts_cross_words_even_after_a_long_equal_run() {
+    for changed in [0, 1, 63, 64, 127, 128, 191, 192, 254, 255] {
+        for i in 56..80 {
+            let mut q = [97u8; 80];
+            let mut t = q;
+            q[1] = changed;
+            t[1] = changed ^ 1;
+            q[i] = changed ^ 1;
+            t[i] = changed;
+            for (a, b) in [(&q, &t), (&t, &q)] {
+                assert!(certified_diagonal::<false>(a, b, usize::MAX).is_none());
+                assert!(certified_diagonal::<true>(a, b, usize::MAX).is_none());
+                assert_eq!(certified_diagonal::<false>(a, b, 0).unwrap().score, 1);
+            }
+        }
+    }
+}

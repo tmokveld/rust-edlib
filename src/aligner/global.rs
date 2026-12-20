@@ -576,6 +576,15 @@ fn score_diagonal(
     }
 }
 
+// One high bit per nonzero byte of an XOR. Adding 127 to a byte's low
+// seven bits cannot carry into its neighbor. The high bit of the sum
+// detects any nonzero low bit, and the OR preserves the original high bit.
+#[inline]
+pub(crate) fn changed_lanes(x: u64) -> u64 {
+    let low = 0x7f7f_7f7f_7f7f_7f7f;
+    (((x & low) + low) | x) & !low
+}
+
 // Certify an exact diagonal script or return cutoff+1 on a proven prefix
 // miss. A target-prefix crossing suffices even for unequal lengths.
 // Probes and traces request the full proof.
@@ -595,7 +604,9 @@ fn certified_diagonal<const COUNT_RUNS: bool>(
     // Matched positions cancel from the byte counts. With disjoint mismatch
     // alphabets, each changed source byte is surplus; one edit removes at most
     // one surplus byte, and the diagonal changes exactly that many bytes.
-    let (mut from, mut to) = ([0u64; 4], [0u64; 4]);
+    const SOURCE: u8 = 1;
+    const TARGET: u8 = 2;
+    let mut tags = [0; 256];
     // On equal-length prefixes a mismatching first pair forces one
     // edit. If it consumes query[0], only the remaining query can
     // supply the target class of later mismatches. If it inserts
@@ -610,40 +621,55 @@ fn certified_diagonal<const COUNT_RUNS: bool>(
     }
     let paired = &target[..query.len()];
     while i < query.len() {
-        let (x, y) = (query[i], paired[i]);
-        if x == y {
-            i += 1;
-            if !COUNT_RUNS {
-                i += equal_words(&query[i..], &paired[i..]);
+        let (step, mut bits) = if i + 8 <= query.len() {
+            let a = u64::from_le_bytes(*query[i..].first_chunk().unwrap());
+            let b = u64::from_le_bytes(*paired[i..].first_chunk().unwrap());
+            let diff = a ^ b;
+            if diff == 0 {
+                i += 8;
+                if i + 32 <= query.len() && query[i..i + 32] == paired[i..i + 32] {
+                    i += 32;
+                    i += common_end::<false>(&query[i..], &paired[i..]);
+                }
+                continue;
             }
+            (8, changed_lanes(diff))
+        } else if query[i] != paired[i] {
+            (1, 0x80)
+        } else {
+            i += 1;
             continue;
+        };
+        // Visit mismatches in byte order, preserving cutoff and run boundaries.
+        while bits != 0 {
+            let at = i + (bits.trailing_zeros() / 8) as usize;
+            bits &= bits - 1;
+            let (x, y) = (query[at], paired[at]);
+            if tags[x as usize] == TARGET || tags[y as usize] == SOURCE {
+                return None;
+            }
+            tags[x as usize] = SOURCE;
+            tags[y as usize] = TARGET;
+            if COUNT_RUNS {
+                groups += usize::from(score == 0 || at != previous_end);
+                previous_end = at + 1;
+            }
+            score += 1;
+            // Stop a competing path after this target byte. If its query
+            // prefix is no longer, the target-class excess forces at least
+            // score edits. Consuming r extra can supply at most r more such
+            // bytes, but then the remaining target is longer by gap+r.
+            if score > cutoff {
+                count!(tail_hits: gap != 0);
+                return Some(Diagonal { score, groups });
+            }
         }
-        let (xi, yi) = (usize::from(x / 64), usize::from(y / 64));
-        let (xb, yb) = (1u64 << (x % 64), 1u64 << (y % 64));
-        if to[xi] & xb != 0 || from[yi] & yb != 0 {
-            return None;
-        }
-        from[xi] |= xb;
-        to[yi] |= yb;
-        if COUNT_RUNS {
-            groups += usize::from(score == 0 || i != previous_end);
-            previous_end = i + 1;
-        }
-        score += 1;
-        // Stop any competing path at target prefix i+1. If it consumed
-        // at most i+1 query bytes, the target-class excess forces at least
-        // score edits. Consuming r extra can supply at most r more such
-        // bytes, but then the remaining target is longer by gap+r.
-        if score > cutoff {
-            count!(tail_hits: gap != 0);
-            return Some(Diagonal { score, groups });
-        }
-        i += 1;
+        i += step;
     }
     // A target-only tail needs one edit per byte on our script. Charge
     // those bytes to the same potential only if no source tag conflicts.
     for &b in &target[query.len()..] {
-        if from[usize::from(b / 64)] & (1u64 << (b % 64)) != 0 {
+        if tags[b as usize] == SOURCE {
             return None;
         }
     }
@@ -652,27 +678,6 @@ fn certified_diagonal<const COUNT_RUNS: bool>(
         score: score + gap,
         groups,
     })
-}
-
-// Skip complete matching words and the matching bytes before the first
-// difference. The caller handles any final short word. A dense prefix
-// does not predict how many equal bytes follow it.
-#[inline]
-fn equal_words(q: &[u8], t: &[u8]) -> usize {
-    let mut n = 0;
-    for (&x, &y) in q.as_chunks::<8>().0.iter().zip(t.as_chunks::<8>().0) {
-        let diff = u64::from_le_bytes(x) ^ u64::from_le_bytes(y);
-        if diff != 0 {
-            return n + (diff.trailing_zeros() / 8) as usize;
-        }
-        n += 8;
-        // After a full matching chunk, use the same bulk comparison
-        // as flank trimming. Short runs keep the word-sized lookahead.
-        if n == 32 {
-            return n + common_end::<false>(&q[n..], &t[n..]);
-        }
-    }
-    n
 }
 
 // Only standalone literal scores should try a wavefront. A GlobalProbe

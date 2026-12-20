@@ -51,8 +51,7 @@ fn possible(q: &[u8], t: &[u8]) -> Result<bool, AlignError> {
 
 #[inline]
 fn changed(x: u64) -> u32 {
-    let low = 0x7f7f_7f7f_7f7f_7f7f;
-    (((x & low) + low | x) & !low).count_ones()
+    crate::aligner::global::changed_lanes(x).count_ones()
 }
 
 #[inline]
