@@ -25,22 +25,50 @@ For example, `Q = abca` and `T = abdad` yield `A = {c}` and `B = {d}`.
 The two occurrences of `d` force two edits. If the last byte were `c`
 instead, the tail test would fail. A conflict simply withdraws the proof.
 
-[`certified_diagonal`](../../src/aligner/global.rs) tests both directions
-of disjointness at every mismatch. Each of the 256 byte values has one
-tag, initially unseen. Writing the source tag fails on a target tag and
-vice versa. The two bytes in a mismatch are distinct, so checking both
-before either write is equivalent to updating the sets in sequence.
-A tail byte only needs testing against the completed source set.
+[`certified_diagonal`](../../src/aligner/global.rs) uses a table with
+one tag per byte value. A zero tag means unseen. On a mismatch `x,y`,
+reject the proof if `x` already has a target tag or `y` a source tag.
+Otherwise give `x` a source tag and `y` a target tag. These writes cannot
+conflict because `x ≠ y`. Thus the table represents disjoint sets after
+each accepted mismatch. The final tail only needs testing against the
+completed source set. The table occupies 256 bytes and needs no heap
+storage.
 
-For a block of eight pairs, let `x` be their little-endian XOR and `L`
-the word with 127 in each lane. Then `(((x & L) + L) | x) & !L` sets
-one high bit per differing byte. Each addition is at most 254, so there
-is no carry between bytes. The sum detects a nonzero low seven bits
-and the OR restores any original high bit. Taking the trailing-zero
-count divided by eight and clearing the lowest set bit visits exactly
-the mismatches in order. This preserves prefix cutoff checks and
-mismatch runs even across word boundaries. A partial final word uses
-only the remaining real bytes.
+### Finding the mismatches in a word
+
+Take two full eight-byte words in little-endian order and call their
+XOR `X`. Let `L` have value 127 in every byte. The marker word is
+
+```text
+(((X & L) + L) | X) & !L
+```
+
+Each byte contributes at most `127 + 127 = 254` to the addition.
+There is no carry between bytes and no overflow of the word. The
+sum sets the high bit exactly when a low bit of that byte was nonzero.
+The OR also marks a difference in the high bit itself. The final mask
+therefore leaves bit `8j+7` set exactly when byte `j` differs.
+
+For nonzero markers, count trailing zero bits and round down to a
+multiple of eight. The result `8j` is between 0 and 56. Right-shifting
+each original word by this amount and keeping its low byte recovers
+the differing pair at index `i+j` in a word starting at `i`. Clearing
+the lowest set bit visits each mismatch once, in input order. This
+preserves the first conflict, the first prefix exceeding a cutoff
+and the exact run boundaries, including a run spanning two words.
+Fewer than eight remaining pairs are checked individually. A mismatch
+then uses the same rule with a single marker at bit seven.
+
+After one equal word, a successful 16-byte comparison proves two
+more words equal. A mixed word followed by these three equal words
+occupies one 32-byte chunk. [`matching_words`](../../src/aligner/global.rs)
+can now skip whole equal chunks of 512 bytes on x86-64, then 32 bytes
+on all targets. Failed comparisons consume no bytes. The first mixed
+chunk remains available to the word scan. This avoids a separate
+byte-by-byte rescan of a partial match. The scan always advances by
+at least one byte and never reads past the shorter input. Skipping
+equal pairs preserves both the counts and the absolute indices used
+to identify runs.
 
 ### Stopping at a prefix
 
