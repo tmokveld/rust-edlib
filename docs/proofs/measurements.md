@@ -112,10 +112,26 @@ entering each backend on the original and structural panels combined
 | SIMD | EPYC 9V74 | 0.3980 | 0.3074 | 0.2911 | 162 → 80 | 221 → 98 |
 | AVX2 | EPYC 7763 | 0.4780 | 0.2886 | 0.2871 | 303 → 138 | 0 → 0 |
 | AVX-512 build, portable fallback | EPYC 7763 | 0.3864 | 0.2460 | 0.2397 | 0 → 0 | 0 → 0 |
+| AVX-512 build, active AVX-512F | EPYC 9V45 | 0.3756 | 0.2962 | 0.2639 | 0 → 0 | 328 → 149 |
 
 The EPYC 7763 did not expose AVX-512F. Its AVX-512-only build used
 the portable backend. The combined build on the EPYC 9V74 exercised
-both x86 backends.
+both x86 backends. A separate 9V74 runner did not expose AVX-512F.
+These counts come from the kernels that executed on each host.
+
+The active AVX-512F repeat measured 288 wins and 160 losses on the
+original requests, with a median ratio of 0.856, P95 of 1.078 and a
+maximum of 1.200. On the challenges 71 of 116 requests slowed down,
+although the summed time fell to 0.3305 of the original. On the split
+panel the largest slowdown was 3.152 at lengths 4,096 and 4,336.
+
+Two further jobs each compared all four feature sets on the same
+EPYC 7763 runner within the job. The portable summed ratios on the
+original panel were 0.3855 and 0.3847. With all features enabled
+they were 0.4811 and 0.4809. The latter builds used AVX2 on 138 of
+496 requests, down from 303. Comparing the two new builds directly,
+the combined build took 0.9332 and 0.9366 of the portable time,
+although its median ratios were 1.002 and 1.003.
 
 The portable build made 325 wavefront trials, including retries.
 The scheduler returned 89 exact scores and 28 misses from these trials,
@@ -126,6 +142,25 @@ The timers in the counter build attributed 3.40 ms portable and
 5.28 ms SIMD to inconclusive trials below the current ceiling. These
 figures include counter overhead and cannot be subtracted from the
 public timings. A trial can still leave a useful bound.
+
+### Apple Silicon
+
+A separate local run used the same two-round protocol on an Apple
+M5 Pro running macOS 26.6.2 with Rust 1.91.1. These measurements
+are native arm64. The NEON builds entered a NEON kernel for 121
+of the 496 controls before the changes and 61 after them.
+
+| Build against its 0.12.0 counterpart | Faster / slower / tied, original | Median | P95 | Worst | Original sum | Structural sum | Independent sum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Portable | 324 / 120 / 4 | 0.8081 | 1.030 | 1.115 | 0.4102 | 0.2552 | 0.2546 |
+| NEON | 341 / 105 / 2 | 0.8414 | 1.019 | 1.123 | 0.4342 | 0.2812 | 0.2658 |
+
+On the later revision the NEON build took 0.9465 of the portable
+time on the original requests and 0.8223 on the structural panel.
+The original requests split evenly at 223 wins, 223 losses and two
+ties. Workloads that finish on the frontier may do no vector work.
+The [separate native feature workflow](https://github.com/tmokveld/rust-edlib/actions/runs/50615437625)
+also tested the NEON path on macOS and both x86 backends on Linux.
 
 ### Working storage
 
