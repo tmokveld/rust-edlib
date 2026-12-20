@@ -26,10 +26,21 @@ The two occurrences of `d` force two edits. If the last byte were `c`
 instead, the tail test would fail. A conflict simply withdraws the proof.
 
 [`certified_diagonal`](../../src/aligner/global.rs) tests both directions
-of disjointness at every mismatch. A tail byte only needs testing against
-the completed source set. A byte value selects one of four 64-bit words
-and one bit by quotient and remainder. Comparing a packed word for equality
-skips only a literal matching prefix. There is no alphabet restriction.
+of disjointness at every mismatch. Each of the 256 byte values has one
+tag, initially unseen. Writing the source tag fails on a target tag and
+vice versa. The two bytes in a mismatch are distinct, so checking both
+before either write is equivalent to updating the sets in sequence.
+A tail byte only needs testing against the completed source set.
+
+For a block of eight pairs, let `x` be their little-endian XOR and `L`
+the word with 127 in each lane. Then `(((x & L) + L) | x) & !L` sets
+one high bit per differing byte. Each addition is at most 254, so there
+is no carry between bytes. The sum detects a nonzero low seven bits
+and the OR restores any original high bit. Taking the trailing-zero
+count divided by eight and clearing the lowest set bit visits exactly
+the mismatches in order. This preserves prefix cutoff checks and
+mismatch runs even across word boundaries. A partial final word uses
+only the remaining real bytes.
 
 ### Stopping at a prefix
 
