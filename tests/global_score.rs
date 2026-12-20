@@ -540,3 +540,28 @@ fn a_full_first_word_can_slide_by_one_row_at_the_cutoff() {
         }
     }
 }
+
+#[test]
+fn a_probe_can_finish_a_displacement_without_another_wavefront() {
+    let q: Vec<_> = (0..8192).map(|i| (i % 251) as u8).collect();
+    let mut t = q.clone();
+    t[0] = 255;
+    t[8191] = 255;
+    t.splice(4096..4096, [255; 512]);
+    // Every 255 needs one edit and the displayed script costs 514.
+    let d = 514;
+    for (a, b) in [(&q, &t), (&t, &q)] {
+        let probe = GlobalProbe::new(a, b);
+        assert_eq!(probe.diagonal_score(), None);
+        #[cfg(edlib_counters)]
+        rust_edlib::counters::reset();
+        // An unrestricted cutoff also exercises Core::distance.
+        for k in [d - 1, d, d + 1, usize::MAX] {
+            let expected = Ok((k >= d).then_some(d));
+            assert_eq!(probe.distance_at_most(k), expected);
+            assert_eq!(probe.resume_distance(Some(k), None), expected);
+        }
+        #[cfg(edlib_counters)]
+        assert_eq!(rust_edlib::counters::snapshot().wave_attempts, 0);
+    }
+}

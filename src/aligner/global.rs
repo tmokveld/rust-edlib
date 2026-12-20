@@ -268,7 +268,7 @@ impl<'a> Core<'a> {
         if short.len() <= word::WIDTH {
             return Ok(word::short(short, long));
         }
-        Ok(long_score(short, long, budget, hint, work)?
+        Ok(long_score::<AUTO_PROBE>(short, long, budget, hint, work)?
             .expect("the maximum bound admits every alignment"))
     }
 
@@ -307,7 +307,7 @@ impl<'a> Core<'a> {
         if short.len() <= word::WIDTH {
             return Ok(word::short_at_most(short, long, k));
         }
-        long_score(short, long, budget, None, work)
+        long_score::<AUTO_PROBE>(short, long, budget, None, work)
     }
 
     // Preserve the old dimension check: only a complete certificate at the
@@ -645,9 +645,10 @@ fn equal_words(q: &[u8], t: &[u8]) -> usize {
     n
 }
 
-// Literal, trimmed multiword cores. Nested verifications and external
-// handoffs use Scratch to avoid another speculative wavefront or partition.
-fn long_score(
+// Only standalone literal scores should try a wavefront. A GlobalProbe
+// caller can already have tried one, but can still use a fresh partition.
+// Scratch identifies nested verifications and committed restarts.
+fn long_score<const AUTO_PROBE: bool>(
     short: &[u8],
     long: &[u8],
     budget: Budget,
@@ -686,7 +687,8 @@ fn long_score(
     }
     let mut minimum = budget.lower;
     let cap = script.unwrap_or(budget.ceiling());
-    if work.reusable().is_none()
+    if AUTO_PROBE
+        && work.reusable().is_none()
         && let Some(bounds) = wave::search(short, long, cap)
     {
         if bounds.lower > cap {
