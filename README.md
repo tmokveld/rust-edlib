@@ -8,7 +8,7 @@
 
 rust-edlib is a native Rust library for pairwise sequence alignment and approximate string matching on byte slices. It computes exact Levenshtein edit distance: each insertion, deletion or substitution costs one edit. You can set an inclusive edit limit in all four modes: global, prefix, suffix and infix.
 
-[Rust API](#rust-api) · [Python](#python) · [C and C++](#c-and-c) · [Benchmarks](#benchmark-results) · [Related projects](#related-projects)
+[Rust API](#rust-api) · [Python](#python) · [C and C++](#c-and-c) · [Alignment proofs](docs/proofs/README.md) · [Benchmarks](#benchmark-results) · [Related projects](#related-projects)
 
 ## Common use cases
 
@@ -319,6 +319,8 @@ With the read as the query, `Insert` (`I`) consumes one read byte and `Delete` (
 `RunAlignment::stats()` counts operations and gap runs without expanding the path. `Alignment::stats()` returns the same counts for the first path, or `None` when no path was computed. Identity includes gap columns. For target coverage, pass the **full** target length, not just the aligned span. Ratios with a zero denominator return `None`.
 
 ## Exact global alignment on long inputs
+
+For long, similar inputs, a literal global score can use a [narrow wavefront](docs/proofs/narrow-wavefront.md). If the strings differ in length by 1,000 bytes and the limit is 1,003, only four diagonals per layer can still reach the end within budget. A short trial may find the answer or give Myers tighter bounds. A failed prediction leaves the exact search available.
 
 For literal byte equality, rust-edlib can try a partition or a narrow Myers corridor before running the ordinary banded search. Matches suggest where to split or where to search. They do not force the alignment through those positions. A partition must rule out cheaper placements of every piece. A corridor must rule out a better path leaving its boundaries, even if that path returns later.
 
