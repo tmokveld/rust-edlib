@@ -71,6 +71,10 @@ pub struct Counts {
     /// Byte positions inspected by direct traceback, including terminating
     /// mismatches and shifted probes, excluding chunk lookahead and rescans.
     pub direct_bytes: u64,
+    /// Skew probes allowing one substitution after an embedding failed.
+    pub extra_attempts: u64,
+    /// Definitive scores or cutoff rejections from those probes.
+    pub extra_hits: u64,
     /// Unequal-length diagonal classification attempts.
     pub tail_attempts: u64,
     /// Unequal-length diagonal answers, including proven misses.

@@ -644,8 +644,21 @@ fn long_score(
     mut hint: Option<usize>,
     work: &mut impl Workspace,
 ) -> Result<Option<usize>, AlignError> {
-    if embedded(short, long) {
-        return Ok(Some(budget.lower));
+    // A large mandatory gap makes even a narrow-slack Myers pass wide.
+    // Keep the greedy embedding first. Only its failure makes g+1 exact.
+    if budget.lower >= short.len() {
+        if subsequence_blocks(short, long, |_, _| {}).is_some() {
+            return Ok(Some(budget.lower));
+        }
+        if work.reusable().is_none() {
+            count!(extra_attempts: 1);
+            let price = budget.lower + 1;
+            let hit = one_more(short, long);
+            if hit || budget.cutoff == Some(price) {
+                count!(extra_hits: 1);
+                return Ok(hit.then_some(price));
+            }
+        }
     }
     if hint.is_some_and(|h| h.max(budget.lower) <= word::BAND) {
         if let Some(d) = attempt!(word::BAND, word::sliding(short, long, word::BAND)) {
@@ -785,10 +798,22 @@ fn sparse_bound(mut a: &[u8], mut b: &[u8], cutoff: Option<usize>) -> Option<usi
     None
 }
 
-// A large mandatory gap makes even a narrow-slack Myers pass wide. Try
-// the linear proof only on skewed multiword cores. Failure is inconclusive.
-fn embedded(short: &[u8], long: &[u8]) -> bool {
-    long.len() - short.len() >= short.len() && subsequence_blocks(short, long, |_, _| {}).is_some()
+// As in rattle-alignment's kernel/src/skew.rt, after paying the length
+// gap a skipped long byte is free, a substitution
+// costs one, and a skipped short byte costs two. Track the longest prefixes
+// embeddable at zero and one extra cost. On each long byte the second
+// frontier can match or spend its substitution at the old free frontier.
+fn one_more(short: &[u8], long: &[u8]) -> bool {
+    let (mut free, mut paid) = (0, 0);
+    for &byte in long {
+        debug_assert!(free <= paid && paid < short.len());
+        paid = (paid + usize::from(short[paid] == byte)).max(free + 1);
+        if paid == short.len() {
+            return true;
+        }
+        free += usize::from(short[free] == byte);
+    }
+    false
 }
 
 // Earliest matches leave the most room for all remaining bytes. In a nonempty

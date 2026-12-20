@@ -66,3 +66,16 @@ fn an_unequal_tail_must_respect_every_source_tag_word() {
         assert!(scalar(&q, &t) > 6);
     }
 }
+
+#[test]
+fn a_single_extra_edit_is_a_substitution_anywhere() {
+    let words = tiny_words();
+    for q in &words {
+        for t in &words {
+            if q.len() <= t.len() {
+                let gap = t.len() - q.len();
+                assert_eq!(one_more(q, t), scalar(q, t) <= gap + 1, "q={q:?}, t={t:?}");
+            }
+        }
+    }
+}

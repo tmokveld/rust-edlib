@@ -501,3 +501,16 @@ fn a_target_only_tail_can_cancel_a_mismatch_tag() {
     assert_eq!(GlobalProbe::new(&q, &t).diagonal_score(), None);
     assert_eq!(GlobalProbe::new(&t, &q).diagonal_score(), None);
 }
+
+#[test]
+fn skew_can_spend_one_substitution_before_the_first_missing_byte() {
+    let q = [&[1, 2][..], &[3; 128]].concat();
+    // Matching the first 1 greedily loses the earlier 2. A substitution
+    // before the long matching run still achieves the one-extra bound.
+    let mut t = [&[0, 2][..], &[3; 128], &[1; 256]].concat();
+    let gap = t.len() - q.len();
+    check(&q, &t, gap + 1);
+    t[1] = 0;
+    check(&q, &t, gap + 2);
+    assert_eq!(distance_at_most(&q, &t, gap + 1), Ok(None));
+}
