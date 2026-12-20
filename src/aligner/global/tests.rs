@@ -1,0 +1,68 @@
+use super::*;
+use crate::certified::tests::scalar;
+
+fn tiny_words() -> Vec<Vec<u8>> {
+    let bytes = [0, 127, 255];
+    (1..=5)
+        .flat_map(|n| {
+            (0..3usize.pow(n)).map(move |mut bits| {
+                (0..n)
+                    .map(|_| {
+                        let b = bytes[bits % bytes.len()];
+                        bits /= bytes.len();
+                        b
+                    })
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn mismatch_classes_prove_only_complete_scores_or_misses() {
+    let words = tiny_words();
+    for q in &words {
+        for t in &words {
+            if q.len() > t.len() {
+                continue;
+            }
+            let d = scalar(q, t);
+            for k in 0..=t.len() {
+                if let Some(hit) = certified_diagonal::<false, true>(q, t, k) {
+                    // A prefix proof can rule out k without proving an exact score.
+                    assert_eq!(
+                        hit.score.min(k + 1),
+                        d.min(k + 1),
+                        "q={q:?}, t={t:?}, k={k}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unequal_tail_must_respect_every_source_tag_word() {
+    let q: Vec<_> = (0..512).map(|i| i as u8).collect();
+    let changed = [0u8, 63, 64, 127, 128, 191, 192, 255];
+    let mut t = q.clone();
+    for byte in changed {
+        t[byte as usize] = 1;
+    }
+    t.extend([1, 2, 3]);
+    let d = changed.len() + 3;
+    assert_eq!(
+        certified_diagonal::<false, true>(&q, &t, usize::MAX)
+            .unwrap()
+            .score,
+        d
+    );
+    assert_eq!(scalar(&q, &t), d);
+    for byte in changed {
+        t[513] = byte;
+        assert!(certified_diagonal::<false, true>(&q, &t, usize::MAX).is_none());
+        let miss = certified_diagonal::<false, true>(&q, &t, 6).unwrap();
+        assert_eq!(miss.score, 7);
+        assert!(scalar(&q, &t) > 6);
+    }
+}

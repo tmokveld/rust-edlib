@@ -7,6 +7,8 @@ use crate::path::{self, Output};
 use crate::search::{Budget, ScorePlan};
 use crate::word;
 
+#[cfg(test)]
+mod tests;
 mod wave;
 
 /// Reusable probe for global Levenshtein alignment with literal byte equality.
@@ -256,9 +258,11 @@ impl<'a> Core<'a> {
         }
 
         let budget = Budget::global(short.len(), long.len(), None);
-        if let Some(d) =
-            self.checked_diagonal::<AUTO_PROBE>(budget.global_start(hint), usize::MAX)?
-        {
+        if let Some(d) = self.checked_diagonal::<AUTO_PROBE>(
+            budget.global_start(hint),
+            usize::MAX,
+            work.reusable().is_none(),
+        )? {
             return Ok(d);
         }
         if short.len() <= word::WIDTH {
@@ -297,7 +301,7 @@ impl<'a> Core<'a> {
                 (gap != 0 && subsequence_blocks(short, long, |_, _| {}).is_some()).then_some(gap),
             );
         }
-        if let Some(d) = self.checked_diagonal::<AUTO_PROBE>(k, k)? {
+        if let Some(d) = self.checked_diagonal::<AUTO_PROBE>(k, k, work.reusable().is_none())? {
             return Ok((d <= k).then_some(d));
         }
         if short.len() <= word::WIDTH {
@@ -313,12 +317,17 @@ impl<'a> Core<'a> {
         self,
         first: usize,
         cutoff: usize,
+        standalone: bool,
     ) -> Result<Option<usize>, AlignError> {
         let checked = check_lengths(self.query.len(), self.target.len());
-        if AUTO_PROBE && self.query.len() >= 256 {
-            let proof = if first < 32 {
+        let (short, long) = shorter_first(self.query, self.target);
+        let gap = long.len() - short.len();
+        // Many small verifications can share one partition. Don't repeat a
+        // speculative tail classification in every local problem.
+        if AUTO_PROBE && short.len() >= 256 && (gap == 0 || standalone && gap < short.len()) {
+            let proof = if first < 32 || gap != 0 {
                 checked?;
-                certified_diagonal::<false, true>(self.query, self.target, cutoff)
+                certified_diagonal::<false, true>(short, long, cutoff)
             } else {
                 let limit = if checked.is_ok() { cutoff } else { usize::MAX };
                 certified_diagonal::<false, false>(self.query, self.target, limit)
@@ -557,16 +566,23 @@ struct Diagonal {
     groups: usize,
 }
 
-// Certify min(distance, cutoff + 1). Probes and traces always request the
-// complete certificate; only bounded scores can stop with a proven miss.
+// Certify an exact diagonal script or return cutoff+1 on a proven prefix
+// miss. As in rattle-alignment's kernel/src/alphabet.rt we can price an
+// unmatched tail. Here a crossing argument extends early rejection to
+// unequal lengths as well. Probes and traces request the full proof.
 fn certified_diagonal<const COUNT_RUNS: bool, const SPARSE: bool>(
     query: &[u8],
     target: &[u8],
     cutoff: usize,
 ) -> Option<Diagonal> {
-    if query.len() != target.len() {
+    // Unequal lengths are score-only. GlobalProbe's public diagonal and
+    // the direct trace continue to require two equally long inputs.
+    if COUNT_RUNS && query.len() != target.len() {
         return None;
     }
+    debug_assert!(query.len() <= target.len());
+    let gap = target.len() - query.len();
+    count!(tail_attempts: gap != 0);
     // Matched positions cancel from the byte counts. With disjoint mismatch
     // alphabets, each changed source byte is surplus; one edit removes at most
     // one surplus byte, and the diagonal changes exactly that many bytes.
@@ -589,13 +605,15 @@ fn certified_diagonal<const COUNT_RUNS: bool, const SPARSE: bool>(
             previous_end = i + 1;
         }
         score += 1;
-        // Equal-length prefix distances cannot decrease along the diagonal:
-        // the two off-diagonal predecessors cost at least D[i,i] - 1, and
-        // taking either adds one. The prefix alone can therefore rule out k.
+        // Stop any competing path at target prefix i+1. If it consumed
+        // at most i+1 query bytes, the target-class excess forces at least
+        // score edits. Consuming r extra can supply at most r more such
+        // bytes, but then the remaining target is longer by gap+r.
         if score > cutoff {
-            break;
+            count!(tail_hits: gap != 0);
+            return Some(Diagonal { score, groups });
         }
-        if SPARSE {
+        if SPARSE && query.get(i + 1) == target.get(i + 1) {
             // A late conflict must not add a bytewise scan of long equal runs.
             let matches = common_end::<false>(&query[i + 1..], &target[i + 1..]);
             if matches != 0 {
@@ -603,7 +621,18 @@ fn certified_diagonal<const COUNT_RUNS: bool, const SPARSE: bool>(
             }
         }
     }
-    Some(Diagonal { score, groups })
+    // A target-only tail needs one edit per byte on our script. Charge
+    // those bytes to the same potential only if no source tag conflicts.
+    for &b in &target[query.len()..] {
+        if from[usize::from(b / 64)] & (1u64 << (b % 64)) != 0 {
+            return None;
+        }
+    }
+    count!(tail_hits: gap != 0);
+    Some(Diagonal {
+        score: score + gap,
+        groups,
+    })
 }
 
 // Literal, trimmed multiword cores. Nested verifications and external

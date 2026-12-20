@@ -71,6 +71,10 @@ pub struct Counts {
     /// Byte positions inspected by direct traceback, including terminating
     /// mismatches and shifted probes, excluding chunk lookahead and rescans.
     pub direct_bytes: u64,
+    /// Unequal-length diagonal classification attempts.
+    pub tail_attempts: u64,
+    /// Unequal-length diagonal answers, including proven misses.
+    pub tail_hits: u64,
     /// Narrow global wavefront trials, including retries.
     pub wave_attempts: u64,
     /// Exact scores returned from those trials.

@@ -487,3 +487,17 @@ fn a_complete_probe_is_separate_from_a_myers_handoff() {
     #[cfg(edlib_counters)]
     assert_eq!(rust_edlib::counters::snapshot().wave_attempts, 0);
 }
+
+#[test]
+fn a_target_only_tail_can_cancel_a_mismatch_tag() {
+    let q = [0; 1024];
+    // A single target-only byte at either end suffices. Charging the
+    // diagonal mismatch as well would return the incorrect score three.
+    let t = [&[255][..], &q, &[255]].concat();
+    check(&q, &t, 2);
+    let mut t = t;
+    t[1024] = 255;
+    check(&q, &t, 3);
+    assert_eq!(GlobalProbe::new(&q, &t).diagonal_score(), None);
+    assert_eq!(GlobalProbe::new(&t, &q).diagonal_score(), None);
+}
