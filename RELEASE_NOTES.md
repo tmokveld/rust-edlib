@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.13.0 (unreleased)
 
 ### Global distance
 
