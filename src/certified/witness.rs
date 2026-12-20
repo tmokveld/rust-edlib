@@ -86,9 +86,19 @@ fn every_last_byte_and_shift_of_a_witness_continuation() {
     }
 }
 
+const HASH: u64 = 0x9e37_79b9_7f4a_7c15;
+
 pub(super) fn bucket(word: &[u8], shift: u32) -> usize {
     let x = u64::from_le_bytes(*word.first_chunk().unwrap());
-    (x.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize
+    (x.wrapping_mul(HASH) >> shift) as usize
+}
+
+fn pair_bucket(word: &[u8], shift: u32) -> usize {
+    let x = u64::from_le_bytes(*word.first_chunk().unwrap());
+    let y = u64::from_le_bytes(*word[SEED..].first_chunk().unwrap());
+    // Offset the second seed by a non-byte rotation so that equal bit
+    // positions of a two-symbol alphabet need not cancel.
+    ((x ^ y.rotate_left(17)).wrapping_mul(HASH) >> shift) as usize
 }
 
 // Bits 1 and 2 distinguish A,C,G,T. Pack adjacent pairs into nibbles,
@@ -143,7 +153,17 @@ impl Index {
         range: Range<usize>,
         budget: usize,
     ) -> Option<&[Seed]> {
-        self.scan::<false>(q, t, range, budget).ok()?
+        self.scan::<false, false>(q, t, range, budget).ok()?
+    }
+
+    pub(super) fn adjacent(
+        &mut self,
+        q: &[u8],
+        t: &[u8],
+        range: Range<usize>,
+        budget: usize,
+    ) -> Option<&[Seed]> {
+        self.scan::<false, true>(q, t, range, budget).ok()?
     }
 
     pub(super) fn for_prices(strip: usize, visits: usize) -> Option<Self> {
@@ -155,7 +175,7 @@ impl Index {
     // all whole rows, but accept only witnesses inside each row's own cone.
     // The last GROUP-1 rows cannot start a witness. Count collision visits
     // even for them, and never expose an interrupted strip as evidence.
-    fn scan<const PRICE: bool>(
+    fn scan<const PRICE: bool, const PAIR: bool>(
         &mut self,
         q: &[u8],
         t: &[u8],
@@ -180,13 +200,17 @@ impl Index {
         let heads = &mut self.heads[..width];
         let shift = 64 - heads.len().ilog2();
         // Sampling only chooses the hash, never the comparison alphabet.
-        let direct = shift == 48
+        let length = if PAIR { 2 * SEED } else { SEED };
+        let direct = !PAIR
+            && shift == 48
             && q[range.clone()]
                 .iter()
                 .take(64)
                 .all(|v| matches!(v, b'A' | b'C' | b'G' | b'T'));
         let hash = |word: &[u8]| {
-            if direct {
+            if PAIR {
+                pair_bucket(word, shift)
+            } else if direct {
                 address(word)
             } else {
                 bucket(word, shift)
@@ -194,7 +218,15 @@ impl Index {
         };
         heads.fill(0);
         self.rows.clear();
+        // Both partition scans omit the final GROUP-1 start rows,
+        // leaving room for the second seed of each exact pair.
         for (i, word) in q[range.clone()].chunks_exact(SEED).take(count).enumerate() {
+            let word = if PAIR {
+                let start = range.start + i * SEED;
+                &q[start..start + length]
+            } else {
+                word
+            };
             let head = &mut heads[hash(word)];
             self.rows.push(Seed {
                 next: *head,
@@ -204,7 +236,7 @@ impl Index {
             *head = i as u16 + 1;
         }
         let mut complete = true;
-        'scan: for (offset, word) in t[left..right].windows(SEED).enumerate() {
+        'scan: for (offset, word) in t[left..right].windows(length).enumerate() {
             let j = left + offset;
             let mut link = heads[hash(word)];
             while link != 0 {
@@ -221,8 +253,8 @@ impl Index {
                 if PRICE && (i + GROUP * SEED > range.end || z < lo || z > hi) {
                     continue;
                 }
-                if word != &q[i..i + SEED]
-                    || !possible(&q[i + SEED..i + SEED * GROUP], &t[j + SEED..])?
+                if word != &q[i..i + length]
+                    || !PAIR && !possible(&q[i + SEED..i + SEED * GROUP], &t[j + SEED..])?
                 {
                     continue;
                 }
@@ -242,6 +274,6 @@ impl Index {
         range: Range<usize>,
         limit: usize,
     ) -> Result<Option<&[Seed]>, AlignError> {
-        self.scan::<true>(q, t, range, limit)
+        self.scan::<true, false>(q, t, range, limit)
     }
 }

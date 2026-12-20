@@ -44,7 +44,7 @@ fn ranges(piece: &[u8], target: &[u8], i: usize, n: usize, budget: usize, k: usi
         -(((budget + n - m) / 2) as i32),
         ((budget + m - n) / 2) as i32,
     );
-    let support = supported(seeds, k, cone);
+    let support = supported(seeds, (k, k), cone);
     let mut count = 0;
     for a in 0..=m - (piece.len() - k) {
         let stop = m.min(a + piece.len() + k);
@@ -118,18 +118,18 @@ fn support_does_not_confuse_row_extrema_with_occurrences() {
     let mut index = Index::for_partition(q.len()).unwrap();
     let rows = index.witnesses(&full, &t, 72..168, 150).unwrap();
     assert_eq!((rows[0].lo, rows[0].hi), (-72, 136));
-    assert_eq!(supported(rows, 0, (-75, 75)), Some((0, 0)));
-    assert_eq!(cheaper(&q, &t, rows, 72, 0, full.len(), &mut work), Ok(Some(true)));
+    assert_eq!(supported(rows, (0, 0), (-75, 75)), Some((0, 0)));
+    assert_eq!(cheaper(&q, &t, rows, 72, (0, 0), full.len(), &mut work), Ok(Some(true)));
 
     // L=1 at the last possible start, with negative diagonal and tied
     // inclusive boundaries. A missing earlier row isn't a reason to prune.
     let make = |lo, hi| Seed { next: 0, lo, hi };
     let empty = || make(i32::MAX, i32::MIN);
     let last = [empty(), empty(), make(-4, -4)];
-    assert_eq!(supported(&last, 2, (-4, 4)), Some((-6, -2)));
-    assert_eq!(supported(&last, 2, (-3, 4)), None);
+    assert_eq!(supported(&last, (2, 2), (-4, 4)), Some((-6, -2)));
+    assert_eq!(supported(&last, (2, 2), (-3, 4)), None);
     let tied = [make(-2, -2), make(0, 0), empty()];
-    assert_eq!(supported(&tied, 1, (-2, 0)), Some((-1, -1)));
+    assert_eq!(supported(&tied, (1, 1), (-2, 0)), Some((-1, -1)));
 
     // An arbitrarily wide set of ties must decline, never select one copy.
     let copies = [&q[..], &[0xff; 128], &q].concat();
@@ -139,7 +139,7 @@ fn support_does_not_confuse_row_extrema_with_occurrences() {
     let mut text = vec![255; n];
     text[..copies.len()].copy_from_slice(&copies);
     let seeds = index.witnesses(&global, &text, 112..208, n / 8).unwrap();
-    assert_eq!(cheaper(&q, &text, seeds, 112, 0, n, &mut work), Ok(None));
+    assert_eq!(cheaper(&q, &text, seeds, 112, (0, 0), n, &mut work), Ok(None));
 }
 
 fn draw(state: &mut u32) -> usize {
@@ -175,7 +175,7 @@ fn witness_windows_include_every_competitive_infix() {
             let seeds = index.witnesses(&q, &t, 0..n, 2 * n).unwrap();
             for k in 0..=cap {
                 assert_eq!(
-                    cheaper(&q, &t, seeds, 0, k, n, &mut work),
+                    cheaper(&q, &t, seeds, 0, (k, k), n, &mut work),
                     Ok(Some(d <= k)),
                     "n={n}, d={d}, k={k}"
                 );
@@ -247,7 +247,7 @@ fn cheaper_shifted_piece_at_the_witness_threshold() {
         let seeds = index.witnesses(&a, &t, 128..384, 128).unwrap();
         for k in [27, 28] {
             assert_eq!(
-                cheaper(&a[128..384], &t, seeds, 128, k, a.len(), &mut work),
+                cheaper(&a[128..384], &t, seeds, 128, (k, k), a.len(), &mut work),
                 Ok(Some(k == 28))
             );
         }
@@ -266,7 +266,7 @@ fn literal_collisions_and_strip_edges() {
     t[..8].copy_from_slice(&collision);
     let mut index = Index::for_partition(32).unwrap();
     let seeds = index.witnesses(&q, &t, 0..32, 4).unwrap();
-    assert_eq!(supported(seeds, 0, (-2, 2)), None);
+    assert_eq!(supported(seeds, (0, 0), (-2, 2)), None);
 
     // j=s-4; both directions of the global cone, including its endpoints.
     let q: Vec<u8> = (0..80).collect();
@@ -292,9 +292,9 @@ fn literal_collisions_and_strip_edges() {
             hi: 0,
         })
         .collect();
-    assert_eq!(supported(&rows, 0, (-1, 1)), Some((0, 0)));
+    assert_eq!(supported(&rows, (0, 0), (-1, 1)), Some((0, 0)));
     rows.last_mut().unwrap().lo = 1;
-    assert!(supported(&rows, 0, (-1, 1)).is_none());
+    assert!(supported(&rows, (0, 0), (-1, 1)).is_none());
 }
 
 #[test]
@@ -312,7 +312,7 @@ fn interrupted_strip_then_small_colliding_tail_rebuilds_every_chain() {
     t[..8].copy_from_slice(&collision);
     for (target, hit) in [(&q, true), (&t, false), (&q, true)] {
         let rows = index.witnesses(&q, target, 0..32, 0).unwrap();
-        assert_eq!(supported(rows, 0, (0, 0)), hit.then_some((0, 0)));
+        assert_eq!(supported(rows, (0, 0), (0, 0)), hit.then_some((0, 0)));
     }
 }
 
@@ -325,10 +325,10 @@ fn failed_profile_growth_is_not_a_cheaper_placement_exclusion() {
     assert_eq!(work.infix(&q[..65], &q, 1), Ok(Some(0)));
     work.fail_growth = true;
     assert_eq!(
-        cheaper(&q, &q, rows, 0, 1, q.len(), &mut work),
+        cheaper(&q, &q, rows, 0, (1, 1), q.len(), &mut work),
         Err(AlignError::InputTooLong)
     );
-    assert_eq!(cheaper(&q, &q, rows, 0, 1, q.len(), &mut work), Ok(Some(true)));
+    assert_eq!(cheaper(&q, &q, rows, 0, (1, 1), q.len(), &mut work), Ok(Some(true)));
 }
 
 #[test]

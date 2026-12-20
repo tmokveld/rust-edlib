@@ -66,12 +66,16 @@ fn cut(q: &[u8], t: &[u8], seeds: &[Seed], (i, j): Cut, span: usize) -> Option<C
     alternative
 }
 
-// Each endpoint lies in at least seeds.len() - k distinct row hulls
+// Each endpoint lies in at least seeds.len() - lost distinct row hulls
 // expanded by k. Clip before expansion, then take the Lth smallest left
 // and Lth largest right. Ties count; holes only add false positives.
 #[inline(never)]
-fn supported(seeds: &[Seed], k: usize, (left, right): (i32, i32)) -> Option<(i32, i32)> {
-    let need = seeds.len() - k;
+fn supported(
+    seeds: &[Seed],
+    (k, lost): (usize, usize),
+    (left, right): (i32, i32),
+) -> Option<(i32, i32)> {
+    let need = seeds.len() - lost;
     let mut rows = [(0, 0); (MAX_TILE + TILE) / SEED];
     let mut count = 0;
     for seed in seeds {
@@ -100,11 +104,11 @@ fn cheaper(
     t: &[u8],
     seeds: &[Seed],
     i: usize,
-    k: usize,
+    (k, lost): (usize, usize),
     n: usize,
     work: &mut Scratch,
 ) -> Result<Option<bool>, AlignError> {
-    debug_assert!(k + GROUP <= q.len() / SEED);
+    debug_assert!(k <= lost && lost + GROUP <= q.len() / SEED);
     let (mut lo, mut hi) = (i32::MAX, i32::MIN);
     for seed in seeds {
         lo = lo.min(seed.lo);
@@ -119,7 +123,7 @@ fn cheaper(
         .min(t.len());
     if end - start > 2 * q.len() {
         let budget = n.min(t.len()) / SEED;
-        let Some((a, b)) = supported(seeds, k, cone(n, t.len(), budget)) else {
+        let Some((a, b)) = supported(seeds, (k, lost), cone(n, t.len(), budget)) else {
             return Ok(Some(false));
         };
         start = i.saturating_add_signed(a as isize);
@@ -138,6 +142,7 @@ fn piece(
     (i, j): Cut,
     (x, y): Cut,
     work: &mut Scratch,
+    losses_per_edit: usize,
 ) -> Result<Option<usize>, AlignError> {
     count!(partition_pieces: 1);
     let (a, b) = (&q[i..x], &t[j..y]);
@@ -147,7 +152,9 @@ fn piece(
     let cap = if i == 0 || x == q.len() {
         a.len() / 4
     } else {
-        count
+        // To disprove a price d we need to cover only prices through
+        // d-1. Require at least one surviving indexed start at that price.
+        count.div_ceil(losses_per_edit)
     };
     let Some(d) = work.global(a, b, cap)? else {
         return Ok(None);
@@ -160,9 +167,28 @@ fn piece(
     } else if x == q.len() {
         work.anchored::<true>(a, t, k)?.is_none()
     } else {
-        cheaper(a, t, &seeds[..count], i, k, q.len(), work)? == Some(false)
+        cheaper(
+            a,
+            t,
+            &seeds[..count],
+            i,
+            (k, k * losses_per_edit),
+            q.len(),
+            work,
+        )? == Some(false)
     };
     Ok(excluded.then_some(d))
+}
+
+// Short literal seeds collide often on low-entropy text. This sample
+// selects only the index. Every hit must match the actual input bytes.
+fn binary_sample(q: &[u8]) -> bool {
+    let sample = &q[..128];
+    let x = sample[0];
+    let Some(&y) = sample.iter().find(|&&c| c != x) else {
+        return false;
+    };
+    sample.iter().all(|&c| c == x || c == y)
 }
 
 // A failed proof discards the entire candidate, including partial cuts.
@@ -173,6 +199,13 @@ fn solve(q: &[u8], t: &[u8], mut cuts: Option<&mut Vec<(Cut, usize)>>) -> Option
     if n < MIN_LEN || q.len().max(t.len()) > MAX_LEN || q.len().abs_diff(t.len()) > budget {
         return None;
     }
+    // For adjacent exact pairs, assign each edit to one seed or to
+    // the partial tail. An edit disrupts at most two indexed pairs.
+    // Any two adjacent zero-cost seeds occur contiguously. Thus at
+    // price k, at least count-2k distinct starting rows survive, even
+    // when their literal seed values repeat.
+    let paired = cuts.is_none() && binary_sample(q);
+    let losses_per_edit = if paired { 2 } else { 1 };
     let mut score = 0;
     let mut pos = (0, 0);
     let mut joins = 64usize;
@@ -181,7 +214,11 @@ fn solve(q: &[u8], t: &[u8], mut cuts: Option<&mut Vec<(Cut, usize)>>) -> Option
     while pos.0 < q.len() {
         let start = pos.0;
         let end = (start + 2 * budget).min(q.len());
-        let seeds = index.witnesses(q, t, start..end, budget)?;
+        let seeds = if paired {
+            index.adjacent(q, t, start..end, budget)?
+        } else {
+            index.witnesses(q, t, start..end, budget)?
+        };
         // Scores need no cut vector. Retain only the recent boundaries of
         // this strip, with their cumulative (not per-piece) costs.
         const LOOKBACK: usize = 8;
@@ -196,7 +233,8 @@ fn solve(q: &[u8], t: &[u8], mut cuts: Option<&mut Vec<(Cut, usize)>>) -> Option
                 let window = &seeds[(pos.0 - start) / SEED..];
                 let next = cut(q, t, window, pos, span);
                 if let Some(next) = next
-                    && let Some(d) = piece(q, t, window, pos, next, &mut work).ok()?
+                    && let Some(d) =
+                        piece(q, t, window, pos, next, &mut work, losses_per_edit).ok()?
                 {
                     if reopened != 0 {
                         saved = 0;
@@ -305,5 +343,7 @@ pub(super) fn attempt(q: &[u8], t: &[u8], limit: usize, path: bool) -> Option<An
     }
 }
 
+#[cfg(test)]
+mod pair_tests;
 #[cfg(test)]
 mod tests;
