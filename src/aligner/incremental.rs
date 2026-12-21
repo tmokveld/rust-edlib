@@ -345,15 +345,7 @@ impl IncrementalGlobalState<'_> {
     /// new target length would exceed `usize::MAX`.
     #[inline]
     pub fn push(&mut self, byte: u8) -> Result<(), AlignError> {
-        let next = self.len.checked_add(1).ok_or(AlignError::InputTooLong)?;
-        let profile = self.profile.get();
-        if self.active == profile.queries.len() && !next.is_multiple_of(CHECKPOINT) {
-            profile.advance(&mut self.data, byte);
-            self.len = next;
-            return Ok(());
-        }
-        self.append(std::slice::from_ref(&byte), next);
-        Ok(())
+        self.extend(std::slice::from_ref(&byte))
     }
 
     /// Append all bytes in order, as if by repeated [`Self::push`].
@@ -361,16 +353,28 @@ impl IncrementalGlobalState<'_> {
     /// # Errors
     /// Returns [`AlignError::InputTooLong`] without appending any bytes if the
     /// new target length would exceed `usize::MAX`.
+    #[inline]
     pub fn extend(&mut self, bytes: &[u8]) -> Result<(), AlignError> {
         let end = self
             .len
             .checked_add(bytes.len())
             .ok_or(AlignError::InputTooLong)?;
-        self.append(bytes, end);
+        let profile = self.profile.get();
+        // A dense extension ending before the next checkpoint needs no
+        // scheduling. This also keeps push on the ordinary column path.
+        if self.active == profile.queries.len() && bytes.len() < CHECKPOINT - self.len % CHECKPOINT
+        {
+            for &byte in bytes {
+                profile.advance(&mut self.data, byte);
+            }
+        } else {
+            self.append(bytes);
+        }
+        self.len = end;
         Ok(())
     }
 
-    fn append(&mut self, bytes: &[u8], end: usize) {
+    fn append(&mut self, bytes: &[u8]) {
         let profile = self.profile.get();
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -410,7 +414,6 @@ impl IncrementalGlobalState<'_> {
                     .count();
             }
         }
-        self.len = end;
     }
 }
 

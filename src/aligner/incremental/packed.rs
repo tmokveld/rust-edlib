@@ -6,18 +6,19 @@ use super::{BITS, CHECKPOINT, IncrementalGlobal};
 pub(super) fn capacity(profile: &IncrementalGlobal, active: usize, bytes: usize) -> Option<usize> {
     // Amortize the gather over at least one block and several visits per
     // symbol row. The caller has at least one unresolved query.
-    if !profile.short || bytes < CHECKPOINT || bytes < 4 * (profile.masks.len() / profile.width) {
+    if !profile.short || bytes < CHECKPOINT {
         return None;
     }
-    match profile.field {
+    let count = match profile.field {
         8 | 16 if BITS / profile.field >= 4 && active >= BITS / profile.field => {
-            Some(2 * BITS / profile.field)
+            2 * BITS / profile.field
         }
         // Keep independent chains in flight when only part of a wider
         // group survives. A dense group already has a vectorized loop.
-        0 if active < profile.width && active >= 3 => Some(4),
-        _ => None,
-    }
+        0 if active < profile.width && active >= 3 => 4,
+        _ => return None,
+    };
+    (bytes >= 4 * (profile.masks.len() / profile.width)).then_some(count)
 }
 
 pub(super) fn extend(
