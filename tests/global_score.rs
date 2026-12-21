@@ -39,6 +39,39 @@ fn short_optimum_can_cross_the_middle_at_either_query_edge() {
 }
 
 #[test]
+fn short_embeddings_can_finish_on_either_side_of_the_probe() {
+    for m in [3usize, 16, 33, 64] {
+        let mut query = vec![0; m];
+        query[m - 1] = 1;
+        let threshold = 256.max(8 * m);
+        for n in [threshold - 1, threshold, threshold + 3] {
+            let limit = (n / 4).max(6 * m);
+            for end in [limit, limit + 1, n - 1] {
+                let mut target = vec![255; n];
+                // Both end bytes occur early, in the wrong order. The
+                // final symbol must come from the end of the later copy.
+                target[1] = query[m - 1];
+                target[2] = query[0];
+                target[end - m..end].copy_from_slice(&query);
+                #[cfg(edlib_counters)]
+                rust_edlib::counters::reset();
+                assert_eq!(distance(&query, &target), Ok(n - m));
+                #[cfg(edlib_counters)]
+                assert_eq!(
+                    rust_edlib::counters::snapshot().profiles == 0,
+                    n >= threshold && end == limit
+                );
+                check(&query, &target, n - m);
+                // A colliding byte passes the sample but cannot be matched.
+                let mut changed = query.clone();
+                changed[m - 2] = 64;
+                check(&changed, &target, scalar(&changed, &target));
+            }
+        }
+    }
+}
+
+#[test]
 fn tight_cutoffs_reject_short_misses_but_accept_late_matches() {
     let query = [0xff; 64];
     let miss = [0; 64];

@@ -266,6 +266,9 @@ impl<'a> Core<'a> {
             return Ok(d);
         }
         if short.len() <= word::WIDTH {
+            if AUTO_PROBE && early_embedding(short, long) {
+                return Ok(long.len() - short.len());
+            }
             return Ok(word::short(short, long));
         }
         Ok(long_score::<AUTO_PROBE>(short, long, budget, hint, work)?
@@ -920,9 +923,32 @@ fn small_excess<const TWO: bool>(short: &[u8], long: &[u8]) -> Option<usize> {
     (TWO && two == short.len()).then_some(2)
 }
 
-// Earliest matches leave the most room for all remaining bytes. In a nonempty
-// trimmed core, a successful pass alternates skips and match blocks, then has
-// a trailing skip because the last bytes disagree.
+// A complete embedding in any prefix attains the length bound for the
+// entire core. On failure, leave the original single-word pass untouched.
+fn early_embedding(short: &[u8], long: &[u8]) -> bool {
+    let m = short.len();
+    let n = long.len();
+    debug_assert!((2..=word::WIDTH).contains(&m));
+    if n < 256 || n < 8 * m {
+        return false;
+    }
+    // Estimate whether the prefix is worth scanning. Collisions can
+    // admit extra trials, but the embedding itself compares literal bytes.
+    let mask = |s: &[u8]| {
+        s.iter()
+            .fold(0u64, |bits, &b| bits | 1u64.rotate_left(b.into()))
+    };
+    let sample = mask(&long[..32]);
+    if (n < 32 * m && sample.count_ones() > 8) || mask(short) & !sample != 0 {
+        return false;
+    }
+    let limit = (n / 4).max(6 * m);
+    subsequence_blocks(short, &long[..limit], |_, _| {}).is_some()
+}
+
+// Earliest matches leave the most room for all remaining bytes. The trailing
+// skip is positive for a full nonempty trimmed core but can be zero when
+// probing just a prefix of the longer input.
 fn subsequence_blocks(
     mut short: &[u8],
     mut long: &[u8],

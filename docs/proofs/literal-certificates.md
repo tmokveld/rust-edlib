@@ -197,7 +197,20 @@ for the rest as any other choice. This proves the greedy test in
 `subsequence_blocks`, including failure when too few bytes remain.
 Empty cores have already been settled by length.
 
-After a failed embedding, `small_excess` can decide excess one or two
+For an unrestricted standalone score on a trimmed core with
+`2 ≤ m ≤ 64`, `n ≥ 256` and `n ≥ 8m`, sample the first 32 longer
+bytes. Allow a probe when the low six bits of every shorter byte occur
+in the sample. Below `32m`, require at most eight distinct sample
+codes. The scan compares literal bytes through at most
+`max(⌊n/4⌋, 6m)` positions, at most three quarters of the longer core.
+These checks estimate work. A successful embedding
+through position `j` costs `j − m`. Inserting all `n − j` remaining
+bytes attains the length bound `n − m`. A failed prefix probe cannot
+exclude a later embedding. Run the original single-word solver on
+the entire trimmed core in that case. A restrictive cutoff and an
+explicit probe handoff keep their own routes.
+
+After a failed **full** embedding, `small_excess` can decide excess one or two
 using only three prefix lengths. At column `j` let `F[e]` be the
 longest short prefix attainable at excess at most `e`. Initially the
 three lengths are `0,0,1` on a nonempty short string. The last value
