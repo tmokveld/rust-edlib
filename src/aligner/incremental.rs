@@ -5,6 +5,10 @@ use crate::kernel::{ProfileLayout, Sequence, buffer};
 use std::sync::Arc;
 
 mod lanes;
+mod packed;
+
+// Test the length bound at block boundaries, not in the column loop.
+const CHECKPOINT: usize = 64;
 
 const BITS: usize = usize::BITS as usize;
 
@@ -40,6 +44,7 @@ pub struct IncrementalGlobal {
     queries: Vec<Query>,
     groups: Vec<Group>,
     short: bool,
+    field: usize,
     advance: lanes::Advance,
 }
 
@@ -134,7 +139,8 @@ impl IncrementalGlobal {
             len: q.len(),
         }));
         let (limit, mut advance) = lanes::select(queries.len());
-        let short = order.iter().all(|q| q.len <= BITS);
+        let longest = order.iter().map(|q| q.len).max().unwrap_or(0);
+        let short = longest <= BITS;
         let mut groups = buffer(if short { 1 } else { order.len() })?;
         if short {
             // Even empty lanes can participate: all their rows are padding.
@@ -193,6 +199,11 @@ impl IncrementalGlobal {
             queries: order,
             groups,
             short,
+            field: match longest {
+                1..=8 => 8,
+                9..=16 => 16,
+                _ => 0,
+            },
             advance,
         })
     }
@@ -206,6 +217,7 @@ impl IncrementalGlobal {
             profile: Profile::Borrowed(self),
             data: self.initial_data()?,
             len: 0,
+            active: self.queries.len(),
         })
     }
 
@@ -222,6 +234,7 @@ impl IncrementalGlobal {
             profile: Profile::Shared(Arc::clone(self)),
             data: self.initial_data()?,
             len: 0,
+            active: self.queries.len(),
         })
     }
 
@@ -289,6 +302,9 @@ pub struct IncrementalGlobalState<'a> {
     profile: Profile<'a>,
     data: Vec<usize>,
     len: usize,
+    // Count at the last checkpoint. Scores identify the individual lanes,
+    // so cloning a branch needs no separate list or mutable profile.
+    active: usize,
 }
 
 impl Clone for IncrementalGlobalState<'_> {
@@ -297,6 +313,7 @@ impl Clone for IncrementalGlobalState<'_> {
             profile: self.profile.clone(),
             data: self.data.clone(),
             len: self.len,
+            active: self.active,
         }
     }
 
@@ -309,6 +326,7 @@ impl Clone for IncrementalGlobalState<'_> {
             self.profile = source.profile.clone();
         }
         self.len = source.len;
+        self.active = source.active;
     }
 }
 
@@ -327,8 +345,14 @@ impl IncrementalGlobalState<'_> {
     /// new target length would exceed `usize::MAX`.
     #[inline]
     pub fn push(&mut self, byte: u8) -> Result<(), AlignError> {
-        self.len = self.len.checked_add(1).ok_or(AlignError::InputTooLong)?;
-        self.profile.get().advance(&mut self.data, byte);
+        let next = self.len.checked_add(1).ok_or(AlignError::InputTooLong)?;
+        let profile = self.profile.get();
+        if self.active == profile.queries.len() && !next.is_multiple_of(CHECKPOINT) {
+            profile.advance(&mut self.data, byte);
+            self.len = next;
+            return Ok(());
+        }
+        self.append(std::slice::from_ref(&byte), next);
         Ok(())
     }
 
@@ -338,14 +362,88 @@ impl IncrementalGlobalState<'_> {
     /// Returns [`AlignError::InputTooLong`] without appending any bytes if the
     /// new target length would exceed `usize::MAX`.
     pub fn extend(&mut self, bytes: &[u8]) -> Result<(), AlignError> {
-        self.len = self
+        let end = self
             .len
             .checked_add(bytes.len())
             .ok_or(AlignError::InputTooLong)?;
-        let profile = self.profile.get();
-        for &byte in bytes {
-            profile.advance(&mut self.data, byte);
-        }
+        self.append(bytes, end);
         Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8], end: usize) {
+        let profile = self.profile.get();
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if self.active == 0 {
+                for score in &mut self.data[..profile.queries.len()] {
+                    *score += rest.len();
+                }
+                break;
+            }
+            if let Some(capacity) = packed::capacity(profile, self.active, rest.len()) {
+                // With several packets, compact once more after the first
+                // checkpoint so stragglers can share the same registers.
+                let split = rest.len() == bytes.len()
+                    && self.active > capacity
+                    && rest.len() >= 2 * CHECKPOINT;
+                let n = if split { CHECKPOINT } else { rest.len() };
+                self.active = packed::extend(profile, &mut self.data, self.len, &rest[..n]);
+                self.len += n;
+                rest = &rest[n..];
+                continue;
+            }
+            if self.active < profile.queries.len() {
+                self.active = lanes::remaining(profile, &mut self.data, self.len, rest);
+                break;
+            }
+            let n = rest.len().min(CHECKPOINT - self.len % CHECKPOINT);
+            for &byte in &rest[..n] {
+                profile.advance(&mut self.data, byte);
+            }
+            self.len += n;
+            rest = &rest[n..];
+            if self.len.is_multiple_of(CHECKPOINT) {
+                self.active = profile
+                    .queries
+                    .iter()
+                    .filter(|q| self.len.checked_sub(q.len) != Some(self.data[q.index]))
+                    .count();
+            }
+        }
+        self.len = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn length_limit_is_atomic_for_live_and_retired_queries() {
+        // Repeating an absent byte beyond the longest query leaves both
+        // gradients unchanged and every score equal to the target length.
+        let queries = [b"abcdefgh".as_slice(); 16];
+        let profile = IncrementalGlobal::new(&queries).unwrap();
+        for (prefix, expected) in [
+            (&[0; 64][..], usize::MAX),
+            (&b"abcdefgh".repeat(8)[..], usize::MAX - 8),
+        ] {
+            let mut state = profile.start().unwrap();
+            state.extend(prefix).unwrap();
+            let extra = usize::MAX - 64 - state.len;
+            state.len += extra;
+            for score in &mut state.data[..queries.len()] {
+                *score += extra;
+            }
+            assert!(matches!(
+                state.extend(&[0; 65]),
+                Err(AlignError::InputTooLong)
+            ));
+            state.extend(&[0; 64]).unwrap();
+            assert_eq!(state.distances(), &[expected; 16]);
+            assert!(matches!(state.push(0), Err(AlignError::InputTooLong)));
+            state.extend(&[]).unwrap();
+            assert_eq!(state.distances(), &[expected; 16]);
+        }
     }
 }

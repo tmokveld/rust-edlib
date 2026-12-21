@@ -158,27 +158,13 @@ fn advance<const N: usize>(
     let mut minus = [0usize; N];
     for ([p, m], eq) in blocks.iter_mut().zip(masks) {
         for lane in 0..N {
-            let (v, w, e) = (p[lane], m[lane], eq[lane]);
-            let x = e | w;
-            // Carry out of P + (P & Eq) is Mh's high bit. The sum XOR
-            // both addends gives the carry *into* every bit: shifted Mh,
-            // including the previous word's outgoing negative delta.
-            let (local, generated) = v.overflowing_add(v & e);
-            let (sum, propagated) = local.overflowing_add(minus[lane]);
-            let ph = w | !(sum | v | e);
-            let shifted = (ph << 1) | plus[lane];
-            p[lane] = (sum ^ (v & !e)) | !(x | shifted);
-            m[lane] = x & shifted;
-            plus[lane] = ph >> (BITS - 1);
-            // Scalar machines expose the carry flag directly. Wider groups
-            // use the same bit identity as kernel::horizontal instead.
-            minus[lane] = if N == 1 {
-                usize::from(generated | propagated)
-            } else if N == 2 && cfg!(target_arch = "aarch64") {
-                usize::from(generated) | (usize::from(local == usize::MAX) & minus[lane])
-            } else {
-                (v & (e | !sum)) >> (BITS - 1)
-            };
+            (plus[lane], minus[lane]) = word::<N>(
+                &mut p[lane],
+                &mut m[lane],
+                eq[lane],
+                plus[lane],
+                minus[lane],
+            );
         }
     }
     for lane in 0..N {
@@ -186,4 +172,85 @@ fn advance<const N: usize>(
         *score += plus[lane];
         *score -= minus[lane];
     }
+}
+
+#[inline(always)]
+fn word<const N: usize>(
+    p: &mut usize,
+    m: &mut usize,
+    e: usize,
+    plus: usize,
+    minus: usize,
+) -> (usize, usize) {
+    let v = *p;
+    let x = e | *m;
+    // Carry out of P + (P & Eq) is Mh's high bit. The sum XOR both
+    // addends gives the incoming carries, including the previous word's.
+    let (local, generated) = v.overflowing_add(v & e);
+    let (sum, propagated) = local.overflowing_add(minus);
+    let ph = *m | !(sum | v | e);
+    let shifted = (ph << 1) | plus;
+    *p = (sum ^ (v & !e)) | !(x | shifted);
+    *m = x & shifted;
+    let carry = if N == 1 {
+        usize::from(generated | propagated)
+    } else if N == 2 && cfg!(target_arch = "aarch64") {
+        usize::from(generated) | (usize::from(local == usize::MAX) & minus)
+    } else {
+        (v & (e | !sum)) >> (BITS - 1)
+    };
+    (ph >> (BITS - 1), carry)
+}
+
+// A partially retired group need not have a vector-sized live subset.
+// Follow each remaining carry chain in its original strided storage.
+pub(super) fn remaining(
+    profile: &IncrementalGlobal,
+    data: &mut [usize],
+    start: usize,
+    bytes: &[u8],
+) -> usize {
+    let (scores, vectors) = data.split_at_mut(profile.queries.len());
+    let mut queries = &profile.queries[..];
+    let mut offset = 0;
+    let mut active = 0;
+    for group in &profile.groups {
+        let (current, rest) = queries.split_at(group.lanes);
+        queries = rest;
+        for (lane, q) in current.iter().enumerate() {
+            let score = &mut scores[q.index];
+            let mut n = start;
+            for chunk in bytes.chunks(super::CHECKPOINT) {
+                if n.checked_sub(q.len) == Some(*score) {
+                    break;
+                }
+                for &byte in chunk {
+                    let row = profile.indices[byte as usize] as usize * profile.width;
+                    let mut plus = 1;
+                    let mut minus = 0;
+                    for i in 0..group.words {
+                        let k = offset + i * group.lanes;
+                        let pos = 2 * k + lane;
+                        let (p, m) = vectors[pos..].split_at_mut(group.lanes);
+                        (plus, minus) = word::<1>(
+                            &mut p[0],
+                            &mut m[0],
+                            profile.masks[row + k + lane],
+                            plus,
+                            minus,
+                        );
+                    }
+                    *score += plus;
+                    *score -= minus;
+                }
+                n += chunk.len();
+            }
+            // A tight score can grow only by one per byte: append a gap
+            // for the upper bound, and use the new length difference below.
+            active += usize::from(n.checked_sub(q.len) != Some(*score));
+            *score += start + bytes.len() - n;
+        }
+        offset += group.lanes * group.words;
+    }
+    active
 }

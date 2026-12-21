@@ -242,6 +242,59 @@ fn shared_forks_outlive_the_preparation_and_change_query_sets_on_reuse() {
 }
 
 #[test]
+fn compacted_queries_resume_across_packets_and_forks() {
+    for width in [8, 16, 32, 64, 65, 129] {
+        // Interleaved completion, duplicates, a partial final packet, and
+        // lanes that cannot settle until the second or third symbol appears.
+        let input: Vec<Vec<u8>> = (0..37)
+            .map(|i| {
+                let n = if i % 7 == 0 { width } else { i * 13 % width };
+                vec![[0, 255, 7][i % 3]; n]
+            })
+            .collect();
+        let queries: Vec<_> = input.iter().map(Vec::as_slice).collect();
+        let profile = std::sync::Arc::new(IncrementalGlobal::new(&queries).unwrap());
+        let mut state = profile.start_shared().unwrap();
+        let mut single = state.clone();
+        let mut oracle = Oracle::new(&queries);
+        for chunk in [
+            &[0; 17][..],
+            &[0; 192],
+            &[255; 63],
+            &[7; 1],
+            &[255; 257],
+            &[7; 256],
+            &[0; 65],
+        ] {
+            let mut before = state.clone();
+            state.extend(chunk).unwrap();
+            oracle.walk(&mut single, chunk);
+            oracle.check(&state);
+            before.clone_from(&state);
+            before.push(7).unwrap();
+            let mut other = single.clone();
+            oracle.clone().walk(&mut other, &[7]);
+            assert_eq!(before.distances(), other.distances());
+            oracle.check(&state);
+        }
+    }
+}
+
+#[test]
+fn ragged_fields_mix_all_bytes_and_alternate_chunk_sizes() {
+    let mut rng = Rng::new(SEED);
+    for width in [8, 16] {
+        let input: Vec<_> = (0..41).map(|i| rng.bytes(width - i % width)).collect();
+        let queries: Vec<_> = input.iter().map(Vec::as_slice).collect();
+        let mut target = rng.bytes(2049);
+        target.extend(input.iter().flatten());
+        target.extend([0xff; 1024]);
+        compare(&queries, &target, 63);
+        compare(&queries, &target, 2049);
+    }
+}
+
+#[test]
 fn randomized_mixed_queries_and_forks_match_every_prefix() {
     let mut rng = Rng::new(SEED);
     for case in 0..64 {
