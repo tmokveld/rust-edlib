@@ -281,6 +281,50 @@ fn compacted_queries_resume_across_packets_and_forks() {
 }
 
 #[test]
+fn settled_queries_survive_every_change_of_schedule() {
+    // Settled lanes stop moving in one schedule and advance in another. Vary
+    // the live count around the limits, then alternate the call sizes.
+    let unit = b"ACGTTGCA";
+    let target: Vec<_> = unit.iter().copied().cycle().take(832).collect();
+    for (m, count) in [(8, 40), (16, 33), (32, 64), (64, 9), (129, 32), (400, 17)] {
+        for live in [0, 1, 2, 3, count / 8, count / 4, count / 2, count - 1, count] {
+            let input: Vec<_> = (0..count)
+                .map(|i| {
+                    // Leave one empty query, which never has a live word.
+                    let len = if i == 5 { 0 } else { m - i % 3 };
+                    let mut q = target[..len].to_vec();
+                    if (i + 1) * live / count != i * live / count
+                        && let Some(last) = q.last_mut()
+                    {
+                        *last = b'N';
+                    }
+                    q
+                })
+                .collect();
+            let queries: Vec<_> = input.iter().map(Vec::as_slice).collect();
+            let profile = IncrementalGlobal::new(&queries).unwrap();
+            let mut state = profile.start().unwrap();
+            let mut pushed = profile.start().unwrap();
+            let mut oracle = Oracle::new(&queries);
+            let mut rest = &target[..];
+            for n in [448, 1, 5, 40, 17, 1, 64, 3, 130, 1, 62] {
+                let (chunk, tail) = rest.split_at(n);
+                rest = tail;
+                state.extend(chunk).unwrap();
+                oracle.walk(&mut pushed, chunk);
+                oracle.check(&state);
+            }
+            // The missing byte settles the remaining queries.
+            for chunk in [b"N".as_slice(), b"A", &target[..70], b"C"] {
+                state.extend(chunk).unwrap();
+                oracle.walk(&mut pushed, chunk);
+                oracle.check(&state);
+            }
+        }
+    }
+}
+
+#[test]
 fn ragged_fields_mix_all_bytes_and_alternate_chunk_sizes() {
     let mut rng = Rng::new(SEED);
     for width in [8, 16] {

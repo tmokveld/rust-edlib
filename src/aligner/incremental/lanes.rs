@@ -14,18 +14,31 @@ mod neon;
 
 pub(super) type Advance = fn(&IncrementalGlobal, &mut [usize], &[usize]);
 
+pub(super) struct Kernel {
+    /// Most queries in one group.
+    pub lanes: usize,
+    /// Assumed cost of a scalar word relative to one in the column. Err on
+    /// the high side: staying in the column costs no more than a dense group.
+    pub speedup: usize,
+    pub advance: Advance,
+}
+
 // Cache the choice in the immutable profile. Even the portable loop uses
 // independent lanes: LLVM can issue baseline vector instructions for them.
-pub(super) fn select(_count: usize) -> (usize, Advance) {
+pub(super) fn select(_count: usize) -> Kernel {
     #[cfg(all(
         target_arch = "x86_64",
         target_pointer_width = "64",
         any(feature = "avx2", feature = "avx512")
     ))]
     if let Some(kernel) = x86::detect(_count) {
-        return (16, kernel);
+        return kernel;
     }
-    (8, column::<0>)
+    Kernel {
+        lanes: 8,
+        speedup: 4,
+        advance: column::<0>,
+    }
 }
 
 #[cfg(all(
@@ -37,7 +50,7 @@ pub(super) fn select(_count: usize) -> (usize, Advance) {
 mod x86 {
     use super::*;
 
-    pub(super) fn detect(count: usize) -> Option<Advance> {
+    pub(super) fn detect(count: usize) -> Option<Kernel> {
         #[cfg(feature = "avx512")]
         if count >= 8 && is_x86_feature_detected!("avx512f") {
             #[target_feature(enable = "avx512f")]
@@ -46,7 +59,11 @@ mod x86 {
             }
             // SAFETY: this closure is only constructed after checking CPU
             // and OS support for AVX-512F. All memory accesses are safe Rust.
-            return Some(|p, d, r| unsafe { wide(p, d, r) });
+            return Some(Kernel {
+                lanes: 16,
+                speedup: 16,
+                advance: |p, d, r| unsafe { wide(p, d, r) },
+            });
         }
         #[cfg(feature = "avx2")]
         if count >= 4 && is_x86_feature_detected!("avx2") {
@@ -55,7 +72,11 @@ mod x86 {
                 column::<4>(profile, data, row);
             }
             // SAFETY: as above, with the corresponding AVX2 check.
-            return Some(|p, d, r| unsafe { narrow(p, d, r) });
+            return Some(Kernel {
+                lanes: 16,
+                speedup: 8,
+                advance: |p, d, r| unsafe { narrow(p, d, r) },
+            });
         }
         None
     }
@@ -247,7 +268,9 @@ pub(super) fn remaining(
             }
             // A tight score can grow only by one per byte: append a gap
             // for the upper bound, and use the new length difference below.
-            active += usize::from(n.checked_sub(q.len) != Some(*score));
+            if n.checked_sub(q.len) != Some(*score) {
+                active += q.words();
+            }
             *score += start + bytes.len() - n;
         }
         offset += group.lanes * group.words;

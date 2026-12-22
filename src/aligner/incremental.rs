@@ -45,6 +45,10 @@ pub struct IncrementalGlobal {
     groups: Vec<Group>,
     short: bool,
     field: usize,
+    // Words of all queries, without the padding of shorter lanes.
+    live: usize,
+    // Fewer live words than this can be cheaper to follow one by one.
+    sparse: usize,
     advance: lanes::Advance,
 }
 
@@ -138,7 +142,8 @@ impl IncrementalGlobal {
             index,
             len: q.len(),
         }));
-        let (limit, mut advance) = lanes::select(queries.len());
+        let mut kernel = lanes::select(queries.len());
+        let limit = kernel.lanes;
         let longest = order.iter().map(|q| q.len).max().unwrap_or(0);
         let short = longest <= BITS;
         let mut groups = buffer(if short { 1 } else { order.len() })?;
@@ -163,7 +168,7 @@ impl IncrementalGlobal {
             // Eight staggered queries might only form pairs. Don't pay for
             // wide-vector code when no group can use it.
             if widest < queries.len().min(8) {
-                advance = lanes::select(widest).1;
+                kernel = lanes::select(widest);
             }
         }
         let width = groups
@@ -192,6 +197,7 @@ impl IncrementalGlobal {
             }
             offset += g.words * g.lanes;
         }
+        let live = Self::words(order.iter());
         Ok(Self {
             indices: layout.indices,
             masks,
@@ -204,7 +210,9 @@ impl IncrementalGlobal {
                 9..=16 => 16,
                 _ => 0,
             },
-            advance,
+            live,
+            sparse: width / kernel.speedup,
+            advance: kernel.advance,
         })
     }
 
@@ -217,7 +225,7 @@ impl IncrementalGlobal {
             profile: Profile::Borrowed(self),
             data: self.initial_data()?,
             len: 0,
-            active: self.queries.len(),
+            active: self.live,
         })
     }
 
@@ -234,8 +242,23 @@ impl IncrementalGlobal {
             profile: Profile::Shared(Arc::clone(self)),
             data: self.initial_data()?,
             len: 0,
-            active: self.queries.len(),
+            active: self.live,
         })
+    }
+
+    // An empty query needs no words and is settled from the start: its
+    // distance is the target length.
+    fn words<'a>(queries: impl Iterator<Item = &'a Query>) -> usize {
+        queries.map(|q| q.words()).sum()
+    }
+
+    // Following only the live queries gives up the vector column and inspects
+    // every query once per call. Both costs have to fit in the column's.
+    #[inline]
+    fn sparse(&self, active: usize, bytes: usize) -> bool {
+        active == 0
+            || active < self.sparse
+                && active < self.sparse.saturating_sub(self.queries.len() / bytes.max(1))
     }
 
     fn initial_data(&self) -> Result<Vec<usize>, AlignError> {
@@ -269,10 +292,12 @@ impl IncrementalGlobal {
     }
 
     #[inline]
-    fn advance(&self, data: &mut [usize], byte: u8) {
-        let offset = self.indices[byte as usize] as usize * self.width;
-        let row = &self.masks[offset..offset + self.width];
-        (self.advance)(self, data, row);
+    fn advance(&self, data: &mut [usize], bytes: &[u8]) {
+        for &byte in bytes {
+            let offset = self.indices[byte as usize] as usize * self.width;
+            let row = &self.masks[offset..offset + self.width];
+            (self.advance)(self, data, row);
+        }
     }
 }
 
@@ -302,8 +327,9 @@ pub struct IncrementalGlobalState<'a> {
     profile: Profile<'a>,
     data: Vec<usize>,
     len: usize,
-    // Count at the last checkpoint. Scores identify the individual lanes,
-    // so cloning a branch needs no separate list or mutable profile.
+    // Words of the queries still live at the last count. Scores identify the
+    // individual lanes, so cloning a branch needs no separate list or mutable
+    // profile. A settled query stays settled, so an old count is only high.
     active: usize,
 }
 
@@ -360,13 +386,12 @@ impl IncrementalGlobalState<'_> {
             .checked_add(bytes.len())
             .ok_or(AlignError::InputTooLong)?;
         let profile = self.profile.get();
-        // A dense extension ending before the next checkpoint needs no
-        // scheduling. This also keeps push on the ordinary column path.
-        if self.active == profile.queries.len() && bytes.len() < CHECKPOINT - self.len % CHECKPOINT
+        // An extension ending before the next checkpoint needs no scheduling
+        // unless few words are live. The column leaves settled lanes unchanged.
+        if bytes.len() < CHECKPOINT - self.len % CHECKPOINT
+            && !profile.sparse(self.active, bytes.len())
         {
-            for &byte in bytes {
-                profile.advance(&mut self.data, byte);
-            }
+            profile.advance(&mut self.data, bytes);
         } else {
             self.append(bytes);
         }
@@ -396,22 +421,17 @@ impl IncrementalGlobalState<'_> {
                 rest = &rest[n..];
                 continue;
             }
-            if self.active < profile.queries.len() {
+            if profile.sparse(self.active, rest.len()) {
                 self.active = lanes::remaining(profile, &mut self.data, self.len, rest);
                 break;
             }
             let n = rest.len().min(CHECKPOINT - self.len % CHECKPOINT);
-            for &byte in &rest[..n] {
-                profile.advance(&mut self.data, byte);
-            }
+            profile.advance(&mut self.data, &rest[..n]);
             self.len += n;
             rest = &rest[n..];
             if self.len.is_multiple_of(CHECKPOINT) {
-                self.active = profile
-                    .queries
-                    .iter()
-                    .filter(|q| self.len.checked_sub(q.len) != Some(self.data[q.index]))
-                    .count();
+                let live = |q: &&Query| self.len.checked_sub(q.len) != Some(self.data[q.index]);
+                self.active = IncrementalGlobal::words(profile.queries.iter().filter(live));
             }
         }
     }

@@ -191,7 +191,9 @@ panel spans 16–10,000 query bytes and 1–128 queries, not every combination.
 at a requested 5%, then restore each requested length. `staggered` varies
 the lengths while preserving the total query bytes. `variable` uses 0.5%
 and retains length changes. There are also independent DNA sequences,
-arbitrary bytes, periodic strings and interrupted repeats.
+arbitrary bytes, periodic strings and interrupted repeats. `settled-K` embeds
+`K` of the queries early in the target. Their distances then grow by one per
+byte, while the rest stay live.
 
 - `distance` makes a fresh global call per query at each requested endpoint.
   `scalar` is a separate, straightforward 64-bit incremental Myers control.

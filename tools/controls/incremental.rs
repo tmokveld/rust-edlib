@@ -472,6 +472,8 @@ enum Pattern {
     Repeat,
     Interrupted,
     Binary,
+    // This many queries embed in the target and only gain gaps from then on.
+    Settled(usize),
 }
 
 fn binary(n: usize, mut seed: u32) -> Vec<u8> {
@@ -496,7 +498,7 @@ impl Pattern {
         };
         let seed = 0x937a_245b;
         let mut target = match self {
-            Repeat | Interrupted => periodic(n, 0),
+            Repeat | Interrupted | Settled(_) => periodic(n, 0),
             Binary => binary(n, seed),
             Divergent => dna_reference(n, seed),
             _ => dna_reference(n.max(m + (count - 1) * delta), seed),
@@ -522,6 +524,15 @@ impl Pattern {
                 }
                 Divergent => dna_reference(m, seed),
                 Binary => binary(m, seed),
+                // Spread the settled queries over the groups. The others end
+                // in a byte that the target never supplies.
+                Settled(k) => {
+                    let mut q = target[..m].to_vec();
+                    if (i + 1) * k / count == i * k / count {
+                        q[m - 1] = b'N';
+                    }
+                    q
+                }
                 Repeat | Interrupted => {
                     let mut q = periodic(m, i);
                     if self == Interrupted {
@@ -558,6 +569,7 @@ pub(super) fn run(columns: &str, smoke: bool, filter: &str) {
             Repeat => "repeat",
             Interrupted => "interrupted",
             Binary => "binary",
+            Settled(k) => &format!("settled-{k}"),
         };
         let name = format!("{label}-{m}x{count}");
         if !name.contains(filter) {
@@ -619,6 +631,12 @@ pub(super) fn run(columns: &str, smoke: bool, filter: &str) {
     case(Binary, 256, 32, 256, &[], &[]);
     case(Variable, 129, 64, 128, &[], &[]);
     case(Similar, 32, 128, 128, &[], &[]);
+    // Pushes, 32-byte and whole extensions, mostly past the settling point.
+    for (m, count) in [(32, 128), (129, 32)] {
+        for settled in [1, count / 2, count - 1, count] {
+            case(Settled(settled), m, count, 512, &[16], &[]);
+        }
+    }
     case(Similar, 10_000, 1, 1024, &[], &[]);
     case(Similar, 10_000, 4, 1024, &[], &[]);
 }
