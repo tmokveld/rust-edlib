@@ -49,6 +49,8 @@ pub struct IncrementalGlobal {
     live: usize,
     // Fewer live words than this can be cheaper to follow one by one.
     sparse: usize,
+    // Up to this many live one-word queries can be cheaper to repack.
+    packed: usize,
     advance: lanes::Advance,
 }
 
@@ -212,6 +214,7 @@ impl IncrementalGlobal {
             },
             live,
             sparse: width / kernel.speedup,
+            packed: width / kernel.repack,
             advance: kernel.advance,
         })
     }

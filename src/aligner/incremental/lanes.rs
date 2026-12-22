@@ -20,6 +20,8 @@ pub(super) struct Kernel {
     /// Assumed cost of a scalar word relative to one in the column. Err on
     /// the high side: staying in the column costs no more than a dense group.
     pub speedup: usize,
+    /// The same for a word in the packed loop, which interleaves four.
+    pub repack: usize,
     pub advance: Advance,
 }
 
@@ -37,6 +39,7 @@ pub(super) fn select(_count: usize) -> Kernel {
     Kernel {
         lanes: 8,
         speedup: 4,
+        repack: 2,
         advance: column::<0>,
     }
 }
@@ -62,6 +65,7 @@ mod x86 {
             return Some(Kernel {
                 lanes: 16,
                 speedup: 16,
+                repack: 4,
                 advance: |p, d, r| unsafe { wide(p, d, r) },
             });
         }
@@ -75,6 +79,7 @@ mod x86 {
             return Some(Kernel {
                 lanes: 16,
                 speedup: 8,
+                repack: 4,
                 advance: |p, d, r| unsafe { narrow(p, d, r) },
             });
         }

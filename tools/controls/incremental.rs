@@ -633,7 +633,7 @@ pub(super) fn run(columns: &str, smoke: bool, filter: &str) {
     case(Similar, 32, 128, 128, &[], &[]);
     // Pushes, 32-byte and whole extensions, mostly past the settling point.
     for (m, count) in [(32, 128), (129, 32)] {
-        for settled in [1, count / 2, count - 1, count] {
+        for settled in [1, count / 2, count * 3 / 4, count - 1, count] {
             case(Settled(settled), m, count, 512, &[16], &[]);
         }
     }

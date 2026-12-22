@@ -14,9 +14,9 @@ pub(super) fn capacity(profile: &IncrementalGlobal, active: usize, bytes: usize)
             2 * BITS / profile.field
         }
         // Keep independent chains in flight when only part of a wider
-        // group survives. The vectorized loop over a dense group is ahead
-        // until about half of its queries have settled.
-        0 if active >= 3 && active <= profile.width / 2 => 4,
+        // group survives. Until enough queries have settled, the vectorized
+        // loop over the dense group stays ahead.
+        0 if active >= 3 && active <= profile.packed => 4,
         _ => return None,
     };
     (bytes >= 4 * (profile.masks.len() / profile.width)).then_some(count)
