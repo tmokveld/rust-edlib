@@ -4,6 +4,7 @@ on:
   pull_request:
     paths: &python-paths
       - .github/workflows/python.yml
+      - .github/workflows/wheels.yml
       - .github/workflows/release.yml
       - rust-edlib-py/**
       - rust-edlib-c/tests/masked-x86.sh
@@ -19,7 +20,7 @@ on:
   push:
     branches: [main, master]
     paths: *python-paths
-  # Rehearse every platform without publishing or modifying the GitHub release.
+  # Build every platform without publishing or modifying the GitHub release.
   workflow_dispatch:
   release:
     types: [published]
@@ -27,69 +28,44 @@ on:
 permissions:
   contents: read
 
-env:
-  RUSTUP_TOOLCHAIN: 1.91.1
-  MATURIN_VERSION: 1.16.0
-  MYPY_VERSION: 2.4.1
-
 jobs:
-  sdist:
-    if: github.event_name != 'release' || !github.event.release.prerelease
+  wheels:
+    if: github.event_name != 'release'
+    uses: ./.github/workflows/wheels.yml
+    with:
+      all: ${{ github.event_name == 'workflow_dispatch' }}
+
+  publish:
+    # Publishing the reviewed draft is the only PyPI trigger. PyPI trusts this file name and environment.
+    if: github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-24.04
-    outputs:
-      version: ${{ steps.package.outputs.version }}
+    environment:
+      name: pypi
+      url: https://pypi.org/project/rust-edlib/
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.14'
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
-      - name: Match the bindings, library and release tag
-        id: package
-        run: bash tools/check-version.sh
-      - name: Check the binding crate
-        working-directory: rust-edlib-py
-        run: |
-          cmp ../LICENSE LICENSE-MIT
-          cargo fmt --check
-          cargo fetch --locked
-          python ../tools/check-notices.py
-          cargo clippy --locked --tests -- -D warnings
-          cargo test --locked --lib
-      - name: Build and install the source distribution outside the checkout
+      - name: Fetch and verify the files that were tested before the draft
         env:
-          VERSION: ${{ steps.package.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install "maturin==$MATURIN_VERSION" "mypy==$MYPY_VERSION"
-          maturin sdist --manifest-path rust-edlib-py/Cargo.toml --out dist
-          cd "$RUNNER_TEMP"
-          archive="$GITHUB_WORKSPACE/dist/rust_edlib-$VERSION.tar.gz"
-          python -m pip install --no-cache-dir "$archive"
-          tar -xzf "$archive"
-          for file in LICENSE-MIT THIRD-PARTY-NOTICES PYTHON-NOTICES; do
-            cmp "$GITHUB_WORKSPACE/rust-edlib-py/$file" "rust_edlib-$VERSION/$file"
-          done
-          python -I -m unittest discover -s "rust_edlib-$VERSION/rust-edlib-py/tests"
-          python -m mypy --strict "rust_edlib-$VERSION/rust-edlib-py/tests/check_types.py"
-          python -m mypy.stubtest rust_edlib
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir release
+          python3 tools/release.py verify release --python pypi
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          name: python-sdist
-          path: dist/rust_edlib-${{ steps.package.outputs.version }}.tar.gz
-          if-no-files-found: error
+          packages-dir: pypi/
 
-  wheels:
-    needs: sdist
+  installed:
+    name: Install from PyPI
+    needs: publish
     strategy:
       fail-fast: false
       matrix:
-        runner: >-
-          ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.event_name == 'release')
-            && '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15-intel", "macos-15", "windows-2025"]'
-            || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]') }}
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-2025]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -97,59 +73,14 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
-      - name: Build the portable stable ABI wheel
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          working-directory: rust-edlib-py
-          rust-toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-          maturin-version: v${{ env.MATURIN_VERSION }}
-          manylinux: '2_28'
-          args: >-
-            --release --locked --compatibility pypi --out ../dist
-            --interpreter ${{ runner.os == 'Linux' && 'python3.11' || 'python' }}
-      - name: Install and test the wheel on its native platform
+          python-version: '3.14'
+      - name: Install the released wheel and run its tests
         shell: bash
-        env:
-          VERSION: ${{ needs.sdist.outputs.version }}
         run: |
-          python -m pip install --no-index dist/rust_edlib-"$VERSION"-cp311-abi3-*.whl
-          python -m pip install "mypy==$MYPY_VERSION"
+          # The index can lag behind the upload.
+          for delay in 0 15 30 60 120 240; do
+            sleep "$delay"
+            if python -m pip install --no-cache-dir --only-binary :all: "rust-edlib==${GITHUB_REF_NAME#v}"; then break; fi
+          done
+          python -c 'import rust_edlib, sys; assert rust_edlib.__version__ == sys.argv[1]' "${GITHUB_REF_NAME#v}"
           python -m unittest discover -s rust-edlib-py/tests
-          python -m mypy --strict rust-edlib-py/tests/check_types.py
-          python -m mypy.stubtest rust_edlib
-      - name: Test the installed abi3 wheel with masked x86 features
-        if: runner.os == 'Linux' && runner.arch == 'X64'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
-          bash rust-edlib-c/tests/masked-x86.sh "$(command -v python)" -I -m unittest discover \
-            -s rust-edlib-py/tests -p test_search.py -v
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
-        with:
-          name: python-${{ matrix.runner }}
-          path: dist/rust_edlib-${{ needs.sdist.outputs.version }}-cp311-abi3-*.whl
-          if-no-files-found: error
-
-  native-avx512:
-    if: github.event_name == 'release' && !github.event.release.prerelease
-    needs: sdist
-    uses: ./.github/workflows/native-avx512.yml
-
-  publish:
-    if: github.event_name == 'release' && !github.event.release.prerelease
-    needs: [sdist, wheels, native-avx512]
-    runs-on: ubuntu-24.04
-    environment:
-      name: pypi
-      url: https://pypi.org/project/rust-edlib/${{ needs.sdist.outputs.version }}/
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: python-*
-          path: dist
-          merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
