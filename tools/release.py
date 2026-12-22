@@ -1,8 +1,11 @@
-"""Prepare a release, start it, and check its files.
+"""Prepare a release, tag it, and check its files.
 
-    python3 tools/release.py prepare 1.2.3        change versions, run the checks, commit
-    python3 tools/release.py start notes.md       show what would be pushed and tagged
-    python3 tools/release.py start notes.md --yes push main, wait for CI, tag, wait for the draft
+    python3 tools/release.py prepare 1.2.3       change versions, run the checks, commit
+    python3 tools/release.py push --yes          push main and wait for CI
+    python3 tools/release.py tag notes.md --yes  push a tag with the notes and wait for the draft
+
+push and tag are separate so that somebody can look at the CI results and the notes in between. Without
+--yes they only show what they would do.
 
 The tag carries the notes. Keep each paragraph on one line, because GitHub shows every line break. GitHub
 builds and tests every file, then drafts the release. Publishing that draft is the sign-off: it uploads the
@@ -156,7 +159,7 @@ def prepare(new):
     print(f"Committed {git('log', '-1', '--oneline')}. Nothing was pushed.")
 
 
-# Starting: pushes main and the tag.
+# Publishing the commit, then the tag.
 
 def checked_notes(text, number):
     lines = [line for line in text.splitlines() if line.strip()]
@@ -167,7 +170,7 @@ def checked_notes(text, number):
 
 def tag_notes(tag):
     if git("cat-file", "-t", f"refs/tags/{tag}") != "tag":
-        raise SystemExit(f"{tag} has no message. Tag releases with tools/release.py start")
+        raise SystemExit(f"{tag} has no message. Tag releases with tools/release.py tag")
     return git("for-each-ref", "--format=%(contents)", f"refs/tags/{tag}")
 
 
@@ -185,7 +188,7 @@ def wait(find, what, otherwise):
         failed = [run["url"] for run in found if run["status"] == "completed" and run["conclusion"] != "success"]
         if failed:
             raise SystemExit(f"{what} failed: {' '.join(failed)}\nNothing was published. If the cause was temporary, "
-                             f"use gh run rerun --failed, then start again. Otherwise {otherwise}")
+                             f"use gh run rerun --failed, then repeat this command. Otherwise {otherwise}")
         if found and all(run["status"] == "completed" for run in found):
             print(f"{what} passed", flush=True)
             return
@@ -194,37 +197,53 @@ def wait(find, what, otherwise):
         time.sleep(20)
 
 
-def start(path, yes):
-    ready()
-    number, head = version(), git("rev-parse", "HEAD")
-    tag = f"v{number}"
-    notes = checked_notes(path.read_text(), number)
-    tagged = bool(git("tag", "--list", tag))
-    if tagged and (git("rev-parse", f"{tag}^{{commit}}") != head or tag_notes(tag) != notes.strip()):
-        raise SystemExit(f"{tag} already exists with another commit or other notes")
-    outgoing = git("log", "--oneline", "origin/main..main")
-    print(f"Push to main:\n{outgoing or 'nothing, it is up to date'}\n\nTag {head[:7]} as {tag} with these notes:\n\n{notes}", flush=True)
-    if not yes:
-        print("Nothing was pushed. Add --yes to do this.")
-        return
-    if outgoing:
-        git("push", "--quiet", "origin", f"{head}:refs/heads/main")
-
-    def ci():
+def ci(head):
+    def find():
         found = runs("--commit", head, "--branch", "main")
         return found if any(run["workflowName"] == CI for run in found) else []
 
-    wait(ci, "CI on main", "commit a fix to main and start again.")
+    wait(find, f"CI on {head[:7]}", "commit a fix to main and push again.")
+
+
+def push(yes):
+    ready()
+    head = git("rev-parse", "HEAD")
+    outgoing = git("log", "--oneline", "origin/main..main")
+    print(f"Push to main:\n{outgoing or 'nothing, it is up to date'}", flush=True)
+    if not yes:
+        print("\nNothing was pushed. Add --yes to do this.")
+        return
+    if outgoing:
+        git("push", "--quiet", "origin", f"{head}:refs/heads/main")
+    ci(head)
+    print(f"Version {version()} is ready to tag")
+
+
+def tag(path, yes):
+    ready()
+    number, head = version(), git("rev-parse", "HEAD")
+    if git("log", "--oneline", "origin/main..main"):
+        raise SystemExit("main has commits that are not on GitHub. Push them and look at CI first")
+    name = f"v{number}"
+    notes = checked_notes(path.read_text(), number)
+    tagged = bool(git("tag", "--list", name))
+    if tagged and (git("rev-parse", f"{name}^{{commit}}") != head or tag_notes(name) != notes.strip()):
+        raise SystemExit(f"{name} already exists with another commit or other notes")
+    print(f"Tag {git('log', '-1', '--oneline')} as {name} with these notes:\n\n{notes}", flush=True)
+    if not yes:
+        print("Nothing was tagged. Add --yes to do this.")
+        return
+    ci(head)
     if not tagged:
         # Git would otherwise drop every line that starts with #.
-        git("tag", "--annotate", "--cleanup=verbatim", f"--file={path.resolve()}", tag, head)
-    if not git("ls-remote", "origin", f"refs/tags/{tag}"):
-        git("push", "--quiet", "origin", f"refs/tags/{tag}")
-    wait(lambda: runs("--workflow", "release.yml", "--branch", tag, "--limit", "1"), "The release build",
+        git("tag", "--annotate", "--cleanup=verbatim", f"--file={path.resolve()}", name, head)
+    if not git("ls-remote", "origin", f"refs/tags/{name}"):
+        git("push", "--quiet", "origin", f"refs/tags/{name}")
+    wait(lambda: runs("--workflow", "release.yml", "--branch", name, "--limit", "1"), "The release build",
          # A rerun uses the workflow in the tagged commit, so a fix needs the tag to move.
-         f"commit a fix to main, delete the unpublished tag and start again:\n"
-         f"  git tag -d {tag} && git push origin :refs/tags/{tag}")
-    url = subprocess.check_output(["gh", "release", "view", tag, "--repo", REPOSITORY, "--json", "url", "--jq", ".url"], text=True)
+         f"commit a fix to main, delete the unpublished tag, then push and tag again:\n"
+         f"  git tag -d {name} && git push origin :refs/tags/{name}")
+    url = subprocess.check_output(["gh", "release", "view", name, "--repo", REPOSITORY, "--json", "url", "--jq", ".url"], text=True)
     print(f"Ready for sign-off: {url.strip()}")
 
 
@@ -271,9 +290,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("prepare", help="change versions, run the checks and commit").add_argument("version")
-    command = commands.add_parser("start", help="push main and a tag with the notes, then wait for the draft")
+    commands.add_parser("push", help="push main and wait for CI").add_argument("--yes", action="store_true", help="push; without it, only show the plan")
+    command = commands.add_parser("tag", help="push a tag with the notes and wait for the draft")
     command.add_argument("notes", type=Path)
-    command.add_argument("--yes", action="store_true", help="push; without it, only show the plan")
+    command.add_argument("--yes", action="store_true", help="tag; without it, only show the plan")
     commands.add_parser("notes", help="print the notes in this version's tag")
     commands.add_parser("sums", help="check the set of files and write SHA256SUMS").add_argument("directory", type=Path)
     command = commands.add_parser("verify", help="check the files against SHA256SUMS")
@@ -282,7 +302,8 @@ def main():
     args = parser.parse_args()
     match args.command:
         case "prepare": prepare(args.version)
-        case "start": start(args.notes, args.yes)
+        case "push": push(args.yes)
+        case "tag": tag(args.notes, args.yes)
         case "notes": print(checked_notes(tag_notes(f"v{version()}"), version()))
         case "sums": sums(args.directory)
         case "verify": verify(args.directory, args.python)
