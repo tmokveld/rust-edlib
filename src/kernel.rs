@@ -710,6 +710,11 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
+    #[cfg(test)]
+    pub(crate) fn block_capacity(&self) -> usize {
+        self.blocks.capacity()
+    }
+
     pub fn leaf(blocks: usize, columns: usize) -> Result<Self, AlignError> {
         if blocks == 1 {
             Ok(Self {

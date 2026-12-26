@@ -33,6 +33,30 @@ fn configured_zero_saved_recovery() {
     );
 }
 
+#[test]
+fn widened_literal_traces_reserve_only_the_active_band() {
+    // The first open pass uses 128. Cross each doubling boundary and
+    // finish with a distance that needs the full rectangle.
+    let query = [b'A'; 1000];
+    let profile = Profile::new(Sequence::new(&query), &[]).unwrap();
+    let n = query.len();
+    let budget = Budget::global(n, n, None);
+    for d in [128usize, 129, 256, 257, 512, 513, n] {
+        let mut target = query;
+        target[n - d..].fill(b'C');
+        let (score, recorded) = score_for_traceback(&query, &target, &profile, budget, true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(score, d);
+        let Recorded::Trace(trace) = recorded else {
+            panic!("expected a recorded leaf");
+        };
+        let limit = d.next_power_of_two().min(n);
+        let words = crate::kernel::trace_capacity(&profile, n, limit).words;
+        assert_eq!(trace.block_capacity(), words * n, "distance {d}");
+    }
+}
+
 /// A monomorphized output of the same forward traversal and backward leaves.
 pub(crate) trait Output: Sized {
     // Unit paths preserve the historical placement across Hirschberg leaves.
@@ -462,13 +486,15 @@ fn score_for_traceback(
             };
             budget
                 .trace_leaf(slack, |k| {
-                    // Release a missed narrow history before buying a full
-                    // leaf. Reuse that leaf through all subsequent retries.
-                    if std::mem::take(&mut compact)
-                        && let Some(narrow) = compact_leaf(profile, n, k)
-                    {
-                        trace = narrow;
-                    } else if let Err(err) = trace.reset_leaf(profile.blocks, n) {
+                    // A miss widens the band, often still well short of
+                    // the rectangle. Ask the selected kernel for its new
+                    // width. reset_leaf releases the previous allocation
+                    // before growing it. Once full, reuse it on every retry.
+                    if compact {
+                        let width = crate::kernel::trace_capacity(profile, n, k).words;
+                        compact = width < profile.blocks && trace.reset_leaf(width, n).is_ok();
+                    }
+                    if !compact && let Err(err) = trace.reset_leaf(profile.blocks, n) {
                         return Some(Err(err));
                     }
                     global(profile, seq, k, n, &mut blocks, Some(&mut trace))?
