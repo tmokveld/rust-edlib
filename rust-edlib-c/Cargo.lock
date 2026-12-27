@@ -55,11 +55,11 @@ dependencies = [
 
 [[package]]
 name = "rust-edlib"
-version = "0.13.1"
+version = "0.13.2"
 
 [[package]]
 name = "rust-edlib-c"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "rayon",
  "rust-edlib",
